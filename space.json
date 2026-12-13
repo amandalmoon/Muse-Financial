@@ -1,0 +1,8 @@
+{
+  "description": "미국 증시, 거시경제, 정치와 국제정세를 검증된 뉴스와 공식 데이터로 보여주는 개인 금융 정보 서비스입니다.",
+  "entry": "client/dist/index.html",
+  "name": "Financial Monitor",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "financial-intelligence-space"
+}

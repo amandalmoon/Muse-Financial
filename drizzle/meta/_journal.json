@@ -1,0 +1,97 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1797091593895,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797091593895,
+      "tag": "0002_sec_filings_storage",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797092737424,
+      "tag": "0003_financial_intelligence_service_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797094896960,
+      "tag": "0004_fred_bea_secure_vault_connectors",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797095751240,
+      "tag": "0005_analysis_release_dates_and_news_data_checks",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797097204235,
+      "tag": "0006_bills_calendar_vintages",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797097792490,
+      "tag": "0007_finnhub_quotes_and_news_runs",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797102614256,
+      "tag": "0008_operations_monitoring",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1797103506351,
+      "tag": "0009_historical_data_expansion",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1797105562140,
+      "tag": "0010_xbrl_fact_identity_and_provenance",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1797125889434,
+      "tag": "0011_research_reports",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1797137277195,
+      "tag": "0012_institute_research_engine",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1797138314180,
+      "tag": "0013_research_intelligence_memory_benchmark",
+      "breakpoints": true
+    }
+  ]
+}
