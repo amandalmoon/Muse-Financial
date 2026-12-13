@@ -368,16 +368,34 @@ const SCORE_INPUTS = [
 function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: string) => void }) {
   const queryClient = useQueryClient();
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["intelligenceWorkspace"] });
-  const [runLabel, setRunLabel] = useState("");
+  const [runLabel, setRunLabel] = useState("2026-12-13 파일럿 v3 (기존 독립 평가 6문항)");
   const [seed, setSeed] = useState("");
   const [preparedIds, setPreparedIds] = useState<string[]>([]);
   const [formError, setFormError] = useState("");
   const [manual, setManual] = useState({
     runLabel: "", problemId: "", system: "A" as "A" | "B" | "C" | "D" | "E",
-    answer: "", numericAnswer: "", expectedValue: "", tolerance: "", graderNote: "",
+    graderNote: "",
   });
   const [scores, setScores] = useState<Record<string, string>>({});
+  const [candidateForm, setCandidateForm] = useState({
+    id: "", status: "dev_testing" as
+      "proposed" | "dev_testing" | "dev_no_improvement" | "eval_testing"
+      | "supported" | "rejected" | "inconclusive",
+    result: "",
+  });
 
+  const pilot = useMutation({
+    mutationFn: () => api.runBenchmarkPilot({ runLabel: runLabel.trim() }),
+    onSuccess: (result) => {
+      invalidate();
+      setNotice(
+        result.status === "complete"
+          ? `파일럿 완료: ${result.completedCells}/${result.expectedCells}셀, 기준일 ${result.asOf}. 동일 회차·동일 문제 쌍비교로 기여도를 계산했습니다.`
+          : `파일럿 ${result.completedCells}/${result.expectedCells}셀 기록, 실패 ${result.failures.length}건은 재개 대상입니다. 불완전한 회차에서는 기여도를 산출하지 않습니다.`,
+      );
+    },
+    onError: (e) => setNotice(`파일럿 실패: ${e instanceof Error ? e.message : "알 수 없는 오류"}`),
+  });
   const prepare = useMutation({
     mutationFn: () => api.prepareBenchmarkSet({
       seed: Number(seed), setType: "eval", count: 6,
@@ -385,43 +403,23 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
     onSuccess: (result) => {
       setPreparedIds(result.problems.map((p) => p.id));
       invalidate();
-      setNotice(`독립 평가 문제 ${result.problems.length}개를 생성했습니다. 기존 문제와 조합이 겹치는 항목은 제외됐고, 기대값은 비공개로 동결됐습니다.`);
+      setNotice(`미사용 독립 평가 문제 ${result.problems.length}개를 생성했습니다. 개선 후보를 개발 문제에서 먼저 검증한 뒤 이 문제들로 평가하세요.`);
     },
     onError: (e) => setNotice(`문제 생성 실패: ${e instanceof Error ? e.message : "알 수 없는 오류"}`),
   });
-  const experiment = useMutation({
+  const generatedExperiment = useMutation({
     mutationFn: async () => {
-      const v2Ids = preparedIds.length > 0
-        ? preparedIds
-        : data.problems.filter((p) => p.id.startsWith("V2-EVAL-")).map((p) => p.id).slice(-6);
-      if (v2Ids.length === 0) throw new Error("먼저 V2 평가 문제 세트를 생성하세요.");
-      const results: { system: string; correct: boolean; draftCorrect: boolean }[] = [];
-      let failures = 0;
-      for (const system of ["A", "B", "C", "D", "E"] as const) {
-        for (const problemId of v2Ids) {
-          try {
-            results.push(await api.runBenchmarkCell({ runLabel: runLabel.trim(), problemId, system }));
-          } catch {
-            failures += 1;
-          }
-          setNotice(`V2 벤치마크 진행 중: 시스템 ${system} · ${problemId} (${results.length + failures}/${v2Ids.length * 5}${failures ? `, 실패 ${failures}건은 기록되지 않음` : ""})`);
-        }
-      }
-      return results;
+      if (preparedIds.length === 0) throw new Error("먼저 미사용 평가 문제 세트를 생성하세요.");
+      const started = await api.startBenchmarkExperiment({
+        runLabel: runLabel.trim(), problemIds: preparedIds,
+      });
+      return api.runBenchmarkExperiment({ experimentId: started.experimentId });
     },
-    onSuccess: (results) => {
+    onSuccess: (result) => {
       invalidate();
-      const tally = new Map<string, { correct: number; total: number }>();
-      for (const r of results) {
-        const cur = tally.get(r.system) ?? { correct: 0, total: 0 };
-        cur.total += 1;
-        if (r.correct) cur.correct += 1;
-        tally.set(r.system, cur);
-      }
-      const parts = [...tally.entries()].map(([system, v]) => `${system} ${v.correct}/${v.total}`);
-      setNotice(`V2 벤치마크 완료: ${parts.join(" · ")}. 동일 조건에서 데이터·도구·기억·검증 기여도를 분리 측정했습니다.`);
+      setNotice(`동결 실험 ${result.completedCells}/${result.expectedCells}셀 기록 (${result.status}).`);
     },
-    onError: (e) => setNotice(`V2 벤치마크 실패: ${e instanceof Error ? e.message : "알 수 없는 오류"}`),
+    onError: (e) => setNotice(`동결 실험 실패: ${e instanceof Error ? e.message : "알 수 없는 오류"}`),
   });
   const record = useMutation({
     mutationFn: () => {
@@ -434,57 +432,97 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
       }
       return api.recordBenchmarkRun({
         runLabel: manual.runLabel, problemId: manual.problemId, system: manual.system,
-        answer: manual.answer,
-        numericAnswer: manual.numericAnswer.trim() ? Number(manual.numericAnswer) : undefined,
-        expectedValue: manual.expectedValue.trim() ? Number(manual.expectedValue) : undefined,
-        tolerance: manual.tolerance.trim() ? Number(manual.tolerance) : undefined,
         scores: Object.keys(parsedScores).length ? parsedScores : undefined,
         graderNote: manual.graderNote || undefined,
       });
     },
-    onSuccess: () => { invalidate(); setNotice("채점 결과를 기록했습니다."); },
+    onSuccess: () => { invalidate(); setNotice("기존 동결 셀에 독립 채점 기록을 추가했습니다. 답과 기대값은 바뀌지 않았습니다."); },
     onError: (e) => setNotice(`채점 기록 실패: ${e instanceof Error ? e.message : "알 수 없는 오류"}`),
+  });
+  const updateCandidate = useMutation({
+    mutationFn: () => api.updateImprovementCandidate(candidateForm),
+    onSuccess: () => { invalidate(); setNotice("개선 후보 결과를 누적 기록했습니다. 개선되지 않은 변경도 보존됩니다."); },
+    onError: (e) => setNotice(`개선 후보 기록 실패: ${e instanceof Error ? e.message : "알 수 없는 오류"}`),
   });
 
   const summary = data.benchmarkSummary;
+  const experiment = summary.experiment;
   const evalProblems = data.problems.filter((p) => p.setType === "eval");
   const devProblems = data.problems.filter((p) => p.setType === "dev");
+  const busy = pilot.isPending || prepare.isPending || generatedExperiment.isPending;
 
   return (
     <div className="mt-5">
-      <SectionTitle>Muse Intelligence Benchmark (A~E Ablation)</SectionTitle>
+      <SectionTitle>Muse Intelligence Benchmark (누적 A~E)</SectionTitle>
       <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-        동일 문제 집합에서 A 기본 LLM, B LLM+금융 데이터, C B+전문 분석 도구, D C+기억 시스템,
-        E D+연구·검증 시스템을 비교한다. 평가 문제와 개선(개발) 문제를 분리하고, 점수 최적화가 아니라
-        실제 연구 문제 해결 능력 향상을 목표로 한다. {summary.note}
+        A 기본 LLM에 B 동결 금융 데이터, C 분석 도구, D 격리된 기억 검색, E 검증 단계를
+        하나씩 누적한다. C는 서버 허용 목록에서 기억 검색 도구가 제외되고, 모든 시스템은
+        같은 문제·기준일·답변 형식·단계 예산을 받는다. {summary.note}
       </p>
 
-      <DataTable title="시스템별 기록된 성능"
-        columns={["시스템", "기록된 답", "숫자 정답", "숫자 정확도"]}
+      {experiment && (
+        <div className="mt-4 border border-[var(--border)] bg-[var(--surface)] px-4 py-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <h4 className="text-sm font-bold">{experiment.runLabel}</h4>
+            <Badge tone={experiment.status === "complete" ? "ok" : "bad"}>
+              {experiment.status} · {experiment.completedCells}/{experiment.expectedCells}셀
+            </Badge>
+            <Badge>기준일 {experiment.asOf}</Badge>
+          </div>
+          <p className="meta-text mt-2 break-all font-mono">
+            manifest {experiment.manifestHash} · data {experiment.dataHash} ·
+            memory {experiment.memoryHash} · problems {experiment.problemHash} ·
+            expected {experiment.expectedHash}
+          </p>
+          <ul className="mt-2 list-disc space-y-1 pl-5 text-sm leading-relaxed text-[var(--dim)]">
+            {experiment.limitations.map((limitation) => <li key={limitation}>{limitation}</li>)}
+          </ul>
+        </div>
+      )}
+
+      <DataTable title="시스템별 기록된 성능 (완료 회차만)"
+        columns={["시스템", "누적 구성", "셀", "전체 통과", "숫자 정확도", "모델/도구 호출"]}
         rows={summary.systems.map((s) => [
-          s.label, `${s.runs}건`,
-          s.numericTotal ? `${s.numericCorrect}/${s.numericTotal}` : "—",
-          s.numericAccuracy !== null ? `${(s.numericAccuracy * 100).toFixed(0)}%` : "미실행",
+          s.label,
+          s.features.join(" + "),
+          `${s.runs}건`,
+          s.passAccuracy !== null ? `${s.passCorrect}/${s.passTotal} (${(s.passAccuracy * 100).toFixed(0)}%)` : "미측정",
+          s.numericAccuracy !== null ? `${s.numericCorrect}/${s.numericTotal} (${(s.numericAccuracy * 100).toFixed(0)}%)` : "미측정",
+          `${s.modelCalls}/${s.toolCalls}`,
         ])}
-        note="숫자 정확도는 자동 채점된 숫자 평가 문제 기준이다. 실행 기록이 없는 시스템은 미실행으로 표시하며 성능을 추정하지 않는다." />
-      <DataTable title="구성 요소 기여도 (Ablation)"
-        columns={["단계", "숫자 정확도 변화", "의미"]}
+        note="정성 문제는 사전 선언 루브릭 통과 여부, 숫자 문제는 단위까지 일치한 정답 여부를 센다. 불완전한 회차에서는 성능을 표시하지 않는다." />
+      <DataTable title="구성 요소 기여도 (동일 회차·동일 문제 쌍비교)"
+        columns={["단계", "전체 통과 변화", "숫자 정확도 변화", "쌍비교 문제", "의미"]}
         rows={summary.ablation.map((a) => [
           a.step,
           a.deltaAccuracy !== null ? `${a.deltaAccuracy >= 0 ? "+" : ""}${(a.deltaAccuracy * 100).toFixed(0)}%p` : "미측정",
+          a.deltaNumericAccuracy !== null ? `${a.deltaNumericAccuracy >= 0 ? "+" : ""}${(a.deltaNumericAccuracy * 100).toFixed(0)}%p` : "미측정",
+          a.pairedProblems ? `${a.pairedProblems}개` : "—",
           a.note,
         ])}
-        note="표본이 작으면 기여도를 확정하지 않는다. 같은 실행 라벨·같은 문제에서 비교해야 한다." />
+        note="여섯 문제의 반복 측정 비교이므로 독립 표본 수로 해석하지 않는다. 서로 다른 회차나 불완전한 실험을 합쳐 기여도를 만들지 않는다." />
+      <DataTable title="실패 분류와 비용 기록"
+        columns={["항목", "값"]}
+        rows={[
+          ...Object.entries(summary.failureSummary).map(([label, count]) => [
+            `실패 분류 · ${label}`, `${count}셀`,
+          ]),
+          ["모델 호출", `${summary.cost.modelCalls}회`],
+          ["도구 호출", `${summary.cost.toolCalls}회`],
+          ["소요 시간", `${(summary.cost.durationMs / 1000).toFixed(1)}초`],
+          ["토큰·금전 비용", summary.cost.note],
+        ]}
+        note="실패는 지식 부족, 데이터 부족, 기억 검색 실패, 추론 오류, 도구 선택 오류, 검증 오류로 분류한다." />
       <DataTable title="검증 단계 오차 변화 (시스템 E, 초안 → 최종)"
         columns={["측정", "값"]}
         rows={[
           ["검증 셀 수", summary.verification.cells ? `${summary.verification.cells}건` : "미실행"],
-          ["초안 정확도", summary.verification.draftAccuracy !== null ? `${(summary.verification.draftAccuracy * 100).toFixed(0)}%` : "미측정"],
-          ["검증 후 정확도", summary.verification.finalAccuracy !== null ? `${(summary.verification.finalAccuracy * 100).toFixed(0)}%` : "미측정"],
+          ["초안 통과율", summary.verification.draftAccuracy !== null ? `${(summary.verification.draftAccuracy * 100).toFixed(0)}%` : "미측정"],
+          ["검증 후 통과율", summary.verification.finalAccuracy !== null ? `${(summary.verification.finalAccuracy * 100).toFixed(0)}%` : "미측정"],
           ["변화", summary.verification.deltaAccuracy !== null ? `${summary.verification.deltaAccuracy >= 0 ? "+" : ""}${(summary.verification.deltaAccuracy * 100).toFixed(0)}%p (개선 ${summary.verification.improved}건 · 악화 ${summary.verification.worsened}건)` : "미측정"],
         ]}
-        note="검증이 실제로 오류를 줄이는지 초안과 최종 답을 모두 채점해 측정한다. 검증이 답을 악화시킨 셀도 그대로 기록된다." />
-      <DataTable title="9개 차원 평균 점수 (채점자 기록분만, 0~5)"
+        note="검증이 답을 악화시킨 셀도 그대로 기록하고 검증 오류로 분류한다." />
+      <DataTable title="9개 차원 평균 점수 (완료 회차의 채점 기록분만, 0~5)"
         columns={["차원", ...summary.systems.map((s) => s.system)]}
         rows={(summary.systems[0]?.avgScores ?? []).map((dim, i) => [
           dim.label,
@@ -493,52 +531,137 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
             return avg !== null && avg !== undefined ? avg.toFixed(2) : "—";
           }),
         ])}
-        note="자동 실험은 수학적 정확성과 데이터 활용만 자동 점수화한다. 나머지 차원은 채점자가 아래 양식으로 기록한다." />
+        note="자동 채점은 숫자 정확성과 정성 루브릭을 기록한다. 나머지 차원은 독립 채점자가 기존 셀에 추가한다." />
 
       <div className="mt-6 border border-[var(--border)] bg-[var(--surface)] px-4 py-4">
-        <h4 className="text-sm font-bold">V2 벤치마크: 독립 문제 생성 → 동일 조건 A~E 실행</h4>
+        <h4 className="text-sm font-bold">기존 독립 평가 6문항 파일럿</h4>
         <p className="meta-text mt-1">
-          시드로 매개변수화된 평가 문제를 새로 생성한다. 기존 평가·개발 문제와 조합이 겹치면 제외하고,
-          기대값은 도구로 계산해 비공개로 동결한다. 다섯 시스템은 같은 질문·답변 형식·단계 예산을 받고
-          데이터 맥락(B), 도구 선택·실행(C), 기억 검색(D), 검증 단계(E)만 다르다.
-          C부터는 모델이 분석 도구를 직접 고른다. 모델 호출이 문제×시스템만큼 발생한다.
+          숫자 4문항과 메커니즘·반례, 불확실성 판단 정성 2문항을 A~E 모든 시스템에서 실행한다.
+          총 30셀은 여섯 문제의 반복 비교이며 독립 표본이 아니다. 같은 라벨로 다시 실행하면
+          완료 셀은 중복하지 않고 누락 셀만 재개한다.
         </p>
         <div className="mt-3 flex flex-wrap items-end gap-2">
-          <label className={`${labelClass} min-w-40`}>생성 시드 (새 숫자 = 새 문제)
-            <input aria-label="벤치마크 생성 시드" inputMode="numeric" className={inputClass} value={seed}
-              onChange={(e) => setSeed(e.target.value)} {...FIELDS.prepareBenchmarkSet.seed}
-              placeholder="예: 20261214" />
-          </label>
-          <button type="button" disabled={prepare.isPending || experiment.isPending}
-            onClick={() => {
-              if (!seed.trim() || !Number.isInteger(Number(seed)) || Number(seed) < 1) {
-                setFormError("생성 시드는 1 이상의 정수여야 합니다.");
-                return;
-              }
-              setFormError("");
-              prepare.mutate();
-            }}
-            className="border border-[var(--border-strong)] px-4 py-2.5 text-sm font-semibold disabled:opacity-50">
-            {prepare.isPending ? "문제 생성 중…" : "독립 평가 문제 6개 생성"}
-          </button>
-          <label className={`${labelClass} min-w-56 flex-1`}>실행 라벨
+          <label className={`${labelClass} min-w-64 flex-1`}>실행 라벨
             <input aria-label="벤치마크 실행 라벨" className={inputClass} value={runLabel}
-              onChange={(e) => setRunLabel(e.target.value)} {...FIELDS.runBenchmarkCell.runLabel}
-              placeholder="예: V2 1차 실험" />
+              onChange={(e) => setRunLabel(e.target.value)} {...FIELDS.runBenchmarkPilot.runLabel} />
           </label>
-          <button type="button" disabled={experiment.isPending || prepare.isPending}
+          <button type="button" disabled={busy}
             onClick={() => {
               if (!runLabel.trim()) { setFormError("실행 라벨을 입력하세요."); return; }
               setFormError("");
-              experiment.mutate();
+              pilot.mutate();
             }}
             className="bg-[var(--text)] px-4 py-2.5 text-sm font-bold text-[var(--bg)] disabled:opacity-50">
-            {experiment.isPending ? "실험 실행 중…" : "A~E 동일 조건 실행"}
+            {pilot.isPending ? "파일럿 실행 중…" : "6문항 × A~E 파일럿 실행/재개"}
           </button>
         </div>
-        {preparedIds.length > 0 && (
-          <p className="meta-text mt-2">생성된 문제: {preparedIds.join(", ")}</p>
+        <div className="mt-5 border-t border-[var(--border)] pt-4">
+          <h5 className="text-sm font-bold">개선 후 미사용 평가 문제</h5>
+          <p className="meta-text mt-1">
+            개선 후보는 개발 문제에서 먼저 실험하고, 그 뒤 새 시드의 미사용 평가 문제로 검증한다.
+            생성만으로 실행되지는 않는다.
+          </p>
+          <div className="mt-3 flex flex-wrap items-end gap-2">
+            <label className={`${labelClass} min-w-40`}>생성 시드
+              <input aria-label="벤치마크 생성 시드" inputMode="numeric" className={inputClass} value={seed}
+                onChange={(e) => setSeed(e.target.value)} {...FIELDS.prepareBenchmarkSet.seed}
+                placeholder="예: 20261214" />
+            </label>
+            <button type="button" disabled={busy}
+              onClick={() => {
+                if (!seed.trim() || !Number.isInteger(Number(seed)) || Number(seed) < 1) {
+                  setFormError("생성 시드는 1 이상의 정수여야 합니다.");
+                  return;
+                }
+                setFormError("");
+                prepare.mutate();
+              }}
+              className="border border-[var(--border-strong)] px-4 py-2.5 text-sm font-semibold disabled:opacity-50">
+              {prepare.isPending ? "문제 생성 중…" : "미사용 평가 문제 6개 생성"}
+            </button>
+            <button type="button" disabled={busy || preparedIds.length === 0}
+              onClick={() => generatedExperiment.mutate()}
+              className="border border-[var(--border-strong)] px-4 py-2.5 text-sm font-semibold disabled:opacity-50">
+              {generatedExperiment.isPending ? "동결 실험 실행 중…" : "생성 문제 동결 후 A~E 실행"}
+            </button>
+          </div>
+          {preparedIds.length > 0 && (
+            <p className="meta-text mt-2">생성된 문제: {preparedIds.join(", ")}</p>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-6">
+        <SectionTitle>실패 기반 개선 후보</SectionTitle>
+        {data.improvementCandidates.length === 0 ? (
+          <EmptyState>완료된 파일럿이 없어 개선 후보가 아직 없습니다.</EmptyState>
+        ) : (
+          <div className="mt-3 space-y-3">
+            {data.improvementCandidates.map((candidate) => (
+              <article key={candidate.id} className="border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h4 className="text-sm font-bold">{candidate.title}</h4>
+                  <Badge>{candidate.failureClass}</Badge>
+                  <Badge tone={candidate.status === "supported" ? "ok" : "neutral"}>{candidate.status}</Badge>
+                </div>
+                <p className="mt-2 text-sm leading-relaxed">{candidate.hypothesis}</p>
+                <p className="meta-text mt-1">개발 실험: {candidate.devExperiment}</p>
+                <p className="meta-text mt-1">평가 기준: {candidate.evalCriterion}</p>
+                {candidate.result && (
+                  <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed">{candidate.result}</p>
+                )}
+              </article>
+            ))}
+          </div>
         )}
+        <form className="mt-4 border border-[var(--border)] bg-[var(--surface)] px-4 py-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!candidateForm.id || !candidateForm.result.trim()) {
+              setFormError("개선 후보와 결과를 입력하세요.");
+              return;
+            }
+            setFormError("");
+            updateCandidate.mutate();
+          }}>
+          <h4 className="text-sm font-bold">개선 후보 결과 기록</h4>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <label className={labelClass}>후보
+              <select aria-label="개선 후보" className={inputClass} value={candidateForm.id}
+                onChange={(e) => setCandidateForm({ ...candidateForm, id: e.target.value })}>
+                <option value="">선택하세요</option>
+                {data.improvementCandidates.map((candidate) => (
+                  <option key={candidate.id} value={candidate.id}>{candidate.title}</option>
+                ))}
+              </select>
+            </label>
+            <label className={labelClass}>상태
+              <select aria-label="개선 후보 상태" className={inputClass} value={candidateForm.status}
+                onChange={(e) => setCandidateForm({
+                  ...candidateForm,
+                  status: e.target.value as typeof candidateForm.status,
+                })}>
+                <option value="proposed">제안</option>
+                <option value="dev_testing">개발 문제 실험 중</option>
+                <option value="dev_no_improvement">개발 문제에서 개선 없음</option>
+                <option value="eval_testing">미사용 평가 중</option>
+                <option value="supported">지지됨</option>
+                <option value="rejected">기각됨</option>
+                <option value="inconclusive">결론 보류</option>
+              </select>
+            </label>
+            <label className={`${labelClass} sm:col-span-2`}>결과와 실패 원인
+              <textarea aria-label="개선 후보 결과" className={inputClass} rows={3}
+                value={candidateForm.result}
+                onChange={(e) => setCandidateForm({ ...candidateForm, result: e.target.value })}
+                {...FIELDS.updateImprovementCandidate.result} />
+            </label>
+          </div>
+          <button type="submit" disabled={updateCandidate.isPending}
+            className="mt-4 bg-[var(--text)] px-5 py-2.5 text-sm font-bold text-[var(--bg)] disabled:opacity-50">
+            {updateCandidate.isPending ? "기록 중…" : "결과 누적 기록"}
+          </button>
+        </form>
       </div>
 
       <div className="mt-6 grid gap-x-10 gap-y-6 lg:grid-cols-2">
@@ -573,28 +696,43 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
       <div className="mt-6">
         <SectionTitle>기록된 답 ({data.runs.length}건)</SectionTitle>
         {data.runs.length === 0 ? (
-          <EmptyState>아직 기록된 벤치마크 답이 없습니다. 위 실험을 실행하거나 채점 결과를 직접 기록하세요.</EmptyState>
+          <EmptyState>아직 기록된 벤치마크 답이 없습니다.</EmptyState>
         ) : (
           <div className="mt-3 space-y-2">
-            {data.runs.slice(0, 40).map((r) => (
+            {data.runs.slice(0, 60).map((r) => (
               <details key={r.id} className="border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
                 <summary className="text-sm font-bold leading-relaxed">
                   {r.runLabel} · {r.problemId} · 시스템 {r.system}
-                  <span className="ml-2"><Badge>{r.protocol === "v2" ? "V2" : "기존 템플릿"}</Badge></span>
+                  <span className="ml-2"><Badge>{r.protocol}</Badge></span>
                   {r.numericCorrect !== null && (
                     <span className="ml-2"><Badge tone={r.numericCorrect ? "ok" : "bad"}>
-                      {r.numericCorrect ? "숫자 정답" : "숫자 오답"}
+                      {r.numericCorrect ? "통과" : "실패"}
                     </Badge></span>
                   )}
+                  {r.failureClass && r.failureClass !== "none" && (
+                    <span className="ml-2"><Badge tone="bad">{r.failureClass}</Badge></span>
+                  )}
                   <span className="meta-text mt-0.5 block font-medium">
-                    숫자 답 {r.numericAnswer ?? "없음"} · 기대값 {r.expectedValue ?? "—"}
+                    숫자 답 {r.numericAnswer ?? "없음"} {r.answerUnit ?? ""} · 기대값 {r.expectedValue ?? "루브릭"}
                     {r.draftNumericAnswer !== null && r.draftNumericAnswer !== r.numericAnswer
-                      ? ` · 초안 ${r.draftNumericAnswer} → 검증 후 ${r.numericAnswer ?? "없음"}` : ""}
+                      ? ` · 초안 ${r.draftNumericAnswer} ${r.draftUnit ?? ""} → 최종 ${r.numericAnswer ?? "없음"} ${r.answerUnit ?? ""}` : ""}
                     {r.toolCalls !== null ? ` · 도구 ${r.toolCalls}회` : ""}
+                    {r.modelCalls !== null ? ` · 모델 ${r.modelCalls}회` : ""}
+                    {` · 기억 ${r.memoryHitCount}건`}
                     {" · "}{fmtKstFull(r.createdAt)} 한국 시간
                   </span>
                 </summary>
-                <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed">{r.answer}</p>
+                {r.draftAnswer && (
+                  <div className="mt-3 border-t border-[var(--border)] pt-3">
+                    <h5 className="text-sm font-bold">초안</h5>
+                    <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed">{r.draftAnswer}</p>
+                  </div>
+                )}
+                <div className="mt-3 border-t border-[var(--border)] pt-3">
+                  <h5 className="text-sm font-bold">최종 답과 근거</h5>
+                  <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed">{r.answer}</p>
+                </div>
+                {r.failureDetail && <p className="meta-text mt-2">실패 분류 근거: {r.failureDetail}</p>}
                 {r.graderNote && <p className="meta-text mt-2">{r.graderNote}</p>}
               </details>
             ))}
@@ -605,14 +743,17 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
       <form className="mt-6 border border-[var(--border)] bg-[var(--surface)] px-4 py-4"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!manual.runLabel.trim() || !manual.problemId || !manual.answer.trim()) {
-            setFormError("실행 라벨·문제·답을 입력하세요.");
+          if (!manual.runLabel.trim() || !manual.problemId) {
+            setFormError("실행 라벨과 문제를 입력하세요.");
             return;
           }
           setFormError("");
           record.mutate();
         }}>
-        <h4 className="text-sm font-bold">채점 결과 직접 기록 (정성 문제·9개 차원)</h4>
+        <h4 className="text-sm font-bold">기존 동결 셀에 독립 채점 추가</h4>
+        <p className="meta-text mt-1">
+          새 셀을 만들거나 답·기대값·자동 판정을 바꿀 수 없다. 이전 수동 채점도 보존된다.
+        </p>
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           <label className={labelClass}>실행 라벨
             <input aria-label="채점 실행 라벨" className={inputClass} value={manual.runLabel}
@@ -635,22 +776,6 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
               ))}
             </select>
           </label>
-          <label className={labelClass}>숫자 답 (선택)
-            <input aria-label="숫자 답" inputMode="decimal" className={inputClass} value={manual.numericAnswer}
-              onChange={(e) => setManual({ ...manual, numericAnswer: e.target.value })} />
-          </label>
-          <label className={labelClass}>기대값 (선택)
-            <input aria-label="기대값" inputMode="decimal" className={inputClass} value={manual.expectedValue}
-              onChange={(e) => setManual({ ...manual, expectedValue: e.target.value })} />
-          </label>
-          <label className={labelClass}>허용 오차 (선택)
-            <input aria-label="허용 오차" inputMode="decimal" className={inputClass} value={manual.tolerance}
-              onChange={(e) => setManual({ ...manual, tolerance: e.target.value })} {...FIELDS.recordBenchmarkRun.tolerance} />
-          </label>
-          <label className={`${labelClass} sm:col-span-2`}>답 전문
-            <textarea aria-label="답 전문" className={inputClass} rows={4} value={manual.answer}
-              onChange={(e) => setManual({ ...manual, answer: e.target.value })} {...FIELDS.recordBenchmarkRun.answer} />
-          </label>
         </div>
         <div className="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-5">
           {SCORE_INPUTS.map(([dim, label]) => (
@@ -667,7 +792,7 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
         </label>
         <button type="submit" disabled={record.isPending}
           className="mt-4 bg-[var(--text)] px-5 py-2.5 text-sm font-bold text-[var(--bg)] disabled:opacity-50">
-          {record.isPending ? "기록 중…" : "채점 기록"}
+          {record.isPending ? "기록 중…" : "독립 채점 추가"}
         </button>
       </form>
       {formError && <p className="mt-3 text-sm font-semibold text-[var(--bad)]" role="alert">{formError}</p>}

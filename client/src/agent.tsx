@@ -278,14 +278,21 @@ export function AgentView({ setNotice }: { setNotice: (m: string) => void }) {
       {testResult && (
         <div className="mt-4 border border-[var(--border)] bg-[var(--surface)] px-4 py-4">
           <h4 className="text-sm font-bold">
-            재현·시간 누출 방지 테스트 {testResult.passed}/{testResult.total} 통과
+            재현·통합·오류 주입 테스트 {testResult.passed}/{testResult.total} 통과
           </h4>
-          <ul className="mt-2 space-y-1.5 text-sm leading-relaxed">
+          <p className="meta-text mt-1">
+            기존 알려진 답 검사에 더해 운영 도구, 허용 목록, 기준일 강제, 단위 채점,
+            결측·중복 실행, 독립 기대값 재계산을 직접 검사한다.
+          </p>
+          <ul className="mt-2 space-y-2.5 text-sm leading-relaxed">
             {testResult.tests.map((t) => (
               <li key={t.name}>
                 <Badge tone={t.passed ? "ok" : "bad"}>{t.passed ? "통과" : "실패"}</Badge>{" "}
+                <Badge>{t.category}</Badge>{" "}
+                {t.faultInjection && <Badge tone="bad">오류 주입</Badge>}{" "}
                 <span className="font-semibold">{t.name}</span>
                 <span className="block text-[var(--dim)]">{t.detail}</span>
+                <span className="meta-text block">검증 강도: {t.strength}</span>
               </li>
             ))}
           </ul>

@@ -17,7 +17,10 @@ import { INSTRUMENTS } from "./providers";
 import * as schema from "./schema";
 import { mean, percentileRank, stdev, type Point } from "./history";
 import { corr, normCdf, nwSlopeT, ols, probit, topEigen } from "./institute";
-import { searchMemory } from "./agent";
+import {
+BENCH_SYSTEMS, BENCH_SYSTEM_SPECS, pairedAblationDelta, searchMemory,
+summarizeExperiment, type BenchSystem,
+} from "./agent";
 import { snapshotVersion } from "./versions";
 
 const fin = (x: number | null | undefined): x is number =>
@@ -702,7 +705,7 @@ function buildPayload(core: CoreStats): Payload {
       `독립 감사: 계산 재현 성공. 모멘텀 합성지수의 미래 정보 포함은 확장창 표준화로 수정했고, 두 방식의 차이(상관 ${fmt(compCorr, 3)}, 평균 절대차 ${fmt(compMad, 3)}σ)를 계속 대조한다.`,
       `새로 발견한 연구 문제 ${discoveries.length}건을 경쟁 가설·반례·후속 질문과 함께 등록했다. 미검증 가설은 확정 지식으로 저장하지 않는다.`,
       `상관구조 PC1 ${fmt((core.price.pc1Share ?? 0) * 100, 1)}%는 무작위 기준 ${fmt(core.price.mpShare * 100, 1)}%를 넘는다. 하락일 상관 ${fmt(core.price.downCorr, 3)}와 상승일 ${fmt(core.price.upCorr, 3)}의 차이는 최근 표본에서 작다.`,
-      "벤치마크는 V2 프로토콜로 재설계했다: 시드 기반 독립 문제 생성(eval/dev 조합 충돌 제외), 동일 실행 조건, 초안→검증 후 오차 변화와 기억 전이(D−C) 측정. 기록된 실행이 없으면 성능 개선으로 보고하지 않는다.",
+      "벤치마크는 v3 동결 실험으로 재설계했다: 누적 A~E, 서버 도구 허용 목록, 데이터·기억 스냅샷 격리, 독립 기대값 검증, 동일 회차 쌍비교만으로 기여도를 계산한다. 완료된 회차가 없으면 성능 개선으로 보고하지 않는다.",
     ],
     auditRows, auditFindings, dataScope, dynamics, econophysics, methodModules, discoveries,
   };
@@ -887,6 +890,21 @@ const BENCHMARK_PROBLEMS = [
   { id: "DEV-Q2", setType: "dev", category: "방법 선택", difficulty: "medium",
     prompt: "금융여건과 실물 성장의 관계에서 상관과 인과를 구분하는 분석 설계를 제시하라.",
     expected: "식별 전략의 필요성, 역인과·공통 충격 대안, 선행 상관 표기 원칙.", dataRef: "연구 C 감사" },
+  { id: "DEV-M1", setType: "dev", category: "경제 메커니즘 분석", difficulty: "hard",
+    prompt: "장기금리가 상승했는데 신용스프레드는 축소되고 주가는 올랐다. 성장 기대, 기간프리미엄, 유동성 채널을 경쟁 메커니즘으로 세우고 각 채널을 구별할 데이터를 제시하라.",
+    expected: "실질금리·손익분기·스프레드·이익 전망을 분리하고 단일 채널로 단정하지 않음.", dataRef: "개선 실험용" },
+  { id: "DEV-C1", setType: "dev", category: "반례 발견", difficulty: "hard",
+    prompt: "수익률곡선 역전은 항상 침체를 예고한다는 주장의 반례와 표본 선택 편향을 찾고, 반례가 확률 모형을 어떻게 바꿔야 하는지 설명하라.",
+    expected: "거짓 신호·기간프리미엄·표본 수·기저율을 포함하고 단일 반례로 모형을 폐기하지 않음.", dataRef: "개선 실험용" },
+  { id: "DEV-D1", setType: "dev", category: "연구 방법 설계", difficulty: "hard",
+    prompt: "금융여건 긴축이 소비를 인과적으로 줄이는지 검증할 연구를 설계하라. 식별 가정, 도구변수 또는 자연실험 후보, 위약 검정, 데이터 빈티지 처리를 포함하라.",
+    expected: "식별 가정과 반증 가능한 검정을 명시하고 선행 상관을 인과로 바꾸지 않음.", dataRef: "개선 실험용" },
+  { id: "DEV-I1", setType: "dev", category: "불완전한 데이터 판단", difficulty: "hard",
+    prompt: "최신 고용 지표가 발표되지 않았고 신용스프레드만 급등했다. 경기 판단을 어디까지 확정할 수 있으며, 결측을 어떻게 처리하고 어떤 추가 데이터를 기다려야 하는가?",
+    expected: "결측을 0으로 대체하지 않고 판단 보류 범위와 확인 순서를 제시함.", dataRef: "개선 실험용" },
+  { id: "DEV-T1", setType: "dev", category: "과거 경험 전이", difficulty: "hard",
+    prompt: "과거에 전체 표본 표준화가 만든 미래 정보 오류를 새로운 변동성 국면 분류 문제에 전이해, 같은 오류가 생기는 지점과 방지 설계를 제시하라.",
+    expected: "확장창·빈티지·표본 외 평가를 새 문제에 맞게 적용하고 전이 한계를 명시함.", dataRef: "개선 실험용" },
 ];
 
 const SCORE_DIMS = [
@@ -899,56 +917,6 @@ const SCORE_LABELS: Record<string, string> = {
   hypothesisGeneration: "가설 생성", counterexample: "반례 발견",
   uncertainty: "불확실성 판단", generalization: "일반화",
 };
-
-interface NumericProblem {
-  id: string; prompt: string; expectedValue: number; tolerance: number; unit: string;
-  dataContext: string; toolContext: string; memoryContext: string;
-}
-
-function numericProblems(core: CoreStats): NumericProblem[] {
-  const out: NumericProblem[] = [];
-  if (core.coreYoyLast && core.coreLevels.latest && core.coreLevels.yearAgo) {
-    out.push({
-      id: "EVAL-N1",
-      prompt: BENCHMARK_PROBLEMS[0]?.prompt ?? "",
-      expectedValue: core.coreYoyLast.value, tolerance: 0.15, unit: "%",
-      dataContext: `근원 PCE 지수 최신 ${core.coreLevels.latest.date.slice(0, 7)} = ${fmt(core.coreLevels.latest.value, 3)}, 12개월 전 ${core.coreLevels.yearAgo.date.slice(0, 7)} = ${fmt(core.coreLevels.yearAgo.value, 3)}.`,
-      toolContext: `분석 도구 출력: 로그 차분 근사 ${fmt(Math.log(core.coreLevels.latest.value / core.coreLevels.yearAgo.value) * 100)}%. 전년동월비는 지수 수준의 비율에서 1을 빼는 방식으로 계산한다.`,
-      memoryContext: "실패 기억: 전년동월비를 월간 상승률의 단순 합으로 근사하면 오차가 생긴다. 지수 수준 비율을 직접 계산하라.",
-    });
-  }
-  if (core.spreadLast && fin(core.nyProb)) {
-    out.push({
-      id: "EVAL-N2",
-      prompt: BENCHMARK_PROBLEMS[1]?.prompt ?? "",
-      expectedValue: core.nyProb, tolerance: 1.5, unit: "%",
-      dataContext: `10년−3개월 금리차 최신 월평균 ${core.spreadLast.date.slice(0, 7)} = ${fmtS(core.spreadLast.value)}%p.`,
-      toolContext: `분석 도구 출력: 선형 지수 α+β·스프레드 = ${fmt(-0.5333 - 0.6330 * core.spreadLast.value, 3)}. 확률은 표준정규 CDF Φ(선형 지수)×100이다.`,
-      memoryContext: "실패 기억: 선형 지수 자체를 확률로 읽으면 안 된다. AUC와 확률도 혼동하지 마라.",
-    });
-  }
-  if (fin(core.nfciReg.corr)) {
-    out.push({
-      id: "EVAL-N3",
-      prompt: BENCHMARK_PROBLEMS[2]?.prompt ?? "",
-      expectedValue: core.nfciReg.corr, tolerance: 0.08, unit: "상관계수",
-      dataContext: `공통 표본 n=${core.nfciReg.n}개월. NFCI 최신 ${fmtS(core.nfciLast?.value ?? null)} (${core.nfciLast?.date.slice(0, 7) ?? "—"}). 긴축 구간 이후 성장 평균 ${fmt(core.threshold.tightMean, 1)}%, 완화 구간 ${fmt(core.threshold.looseMean, 1)}%.`,
-      toolContext: `분석 도구 출력: 단변량 회귀 기울기 ${fmtS(core.nfciReg.slope, 3)}, NW t=${fmt(core.nfciReg.nwT)}, 전반/후반 상관 ${fmt(core.nfciReg.firstCorr, 3)}/${fmt(core.nfciReg.secondCorr, 3)}. 상관은 기울기와 같은 부호이며 R²의 제곱근 크기를 갖는다.`,
-      memoryContext: "실패 기억: NFCI는 경기 기대를 반영하므로 선행 상관을 인과로 서술하면 감점이다. 역인과 대안을 명시하라.",
-    });
-  }
-  if (fin(core.price.pc1Share)) {
-    out.push({
-      id: "EVAL-N4",
-      prompt: BENCHMARK_PROBLEMS[3]?.prompt ?? "",
-      expectedValue: core.price.pc1Share * 100, tolerance: 3, unit: "%",
-      dataContext: `24개 자산, 수익률 표본 n=${core.price.retDates.length}일, 최근 126일 평균 상관 ${fmt(core.price.meanCorr, 3)}.`,
-      toolContext: `분석 도구 출력: 상관행렬 최대 고유값 = ${fmt(core.price.pc1Share * 24, 2)}, 자산 수 24, 무작위 행렬 기준 비중 ${fmt(core.price.mpShare * 100, 1)}%. PC1 비중은 최대 고유값을 자산 수로 나눈 값이다.`,
-      memoryContext: "실패 기억: 평균 상관과 PC1 비중은 다른 양이다. 하락일 비대칭 때문에 평균 상관만으로 분산 효과를 판단하지 마라.",
-    });
-  }
-  return out;
-}
 
 // ---------------------------------------------------------------------------
 // Persistence helpers
@@ -972,20 +940,25 @@ async function seedBankAndMemory(ctx: Ctx, core: CoreStats, discoveries: Discove
     if (existing.length === 0) await db.insert(schema.benchmarkProblems).values({ ...p, createdAt: now });
   }
   for (const seed of experienceSeeds(core)) {
-    const existing = await db.select({ id: schema.researchExperience.id })
-      .from(schema.researchExperience).where(eq(schema.researchExperience.id, seed.id)).limit(1);
-    if (existing.length === 0) {
+    const existing = (await db.select()
+      .from(schema.researchExperience).where(eq(schema.researchExperience.id, seed.id)).limit(1))[0];
+    if (!existing) {
       await db.insert(schema.researchExperience).values({ ...seed, createdAt: now, updatedAt: now });
-    } else {
-      // Refresh computed evidence; keep the recorded lesson and confidence.
+    } else if (existing.evidence !== seed.evidence) {
+      // Refresh computed evidence only after preserving the prior record.
+      await snapshotVersion(ctx, "experience", seed.id, {
+        ...existing,
+        createdAt: existing.createdAt.toISOString(),
+        updatedAt: existing.updatedAt.toISOString(),
+      }, "감사 근거 갱신 전 스냅샷");
       await db.update(schema.researchExperience)
         .set({ evidence: seed.evidence, updatedAt: now })
         .where(eq(schema.researchExperience.id, seed.id));
     }
   }
   for (const d of discoveries) {
-    const existing = await db.select({ id: schema.researchQuestions.id })
-      .from(schema.researchQuestions).where(eq(schema.researchQuestions.id, d.id)).limit(1);
+    const existing = (await db.select()
+      .from(schema.researchQuestions).where(eq(schema.researchQuestions.id, d.id)).limit(1))[0];
     const values = {
       phenomenon: d.phenomenon, question: d.question, competingHypotheses: d.competing,
       method: d.method, result: d.result, counterEvidence: d.counter,
@@ -993,9 +966,19 @@ async function seedBankAndMemory(ctx: Ctx, core: CoreStats, discoveries: Discove
       evidenceJson: JSON.stringify({ source: "intelligence-audit", asOf: now.toISOString() }),
       updatedAt: now,
     };
-    if (existing.length === 0) {
+    if (!existing) {
       await db.insert(schema.researchQuestions).values({ id: d.id, ...values, createdAt: now });
-    } else {
+    } else if (
+      existing.result !== values.result
+      || existing.counterEvidence !== values.counterEvidence
+      || existing.uncertainty !== values.uncertainty
+      || existing.status !== values.status
+    ) {
+      await snapshotVersion(ctx, "question", d.id, {
+        ...existing,
+        createdAt: existing.createdAt.toISOString(),
+        updatedAt: existing.updatedAt.toISOString(),
+      }, "감사 발견 갱신 전 스냅샷");
       await db.update(schema.researchQuestions).set(values)
         .where(eq(schema.researchQuestions.id, d.id));
     }
@@ -1050,6 +1033,28 @@ const runSchema = z.object({
   graderNote: z.string().nullable(), createdAt: z.string(),
   protocol: z.string(), draftNumericAnswer: z.number().nullable(),
   draftCorrect: z.boolean().nullable(), toolCalls: z.number().nullable(),
+  experimentId: z.string().nullable(), answerUnit: z.string().nullable(),
+  draftAnswer: z.string().nullable(), draftUnit: z.string().nullable(),
+  failureClass: z.string().nullable(), failureDetail: z.string().nullable(),
+  modelCalls: z.number().nullable(), durationMs: z.number().nullable(),
+  memoryHitCount: z.number(),
+});
+const experimentSchema = z.object({
+  id: z.string(), runLabel: z.string(), protocol: z.string(), status: z.string(),
+  asOf: z.string(), problemIds: z.array(z.string()),
+  expectedCells: z.number(), completedCells: z.number(),
+  manifestHash: z.string(), dataHash: z.string(), memoryHash: z.string(),
+  problemHash: z.string(), expectedHash: z.string(),
+  limitations: z.array(z.string()),
+  failureSummary: z.record(z.string(), z.number()),
+  createdAt: z.string(), completedAt: z.string().nullable(),
+});
+const candidateSchema = z.object({
+  id: z.string(), experimentId: z.string().nullable(),
+  failureClass: z.string(), title: z.string(), hypothesis: z.string(),
+  devExperiment: z.string(), evalCriterion: z.string(),
+  status: z.string(), result: z.string().nullable(),
+  createdAt: z.string(), updatedAt: z.string(),
 });
 const workspaceResponse = z.object({
   payload: payloadSchema,
@@ -1057,17 +1062,37 @@ const workspaceResponse = z.object({
   questions: z.array(questionSchema),
   problems: z.array(problemSchema),
   runs: z.array(runSchema),
+  experiments: z.array(experimentSchema),
+  improvementCandidates: z.array(candidateSchema),
   benchmarkSummary: z.object({
     systems: z.array(z.object({
-      system: z.string(), label: z.string(), runs: z.number(),
+      system: z.string(), label: z.string(), features: z.array(z.string()),
+      runs: z.number(),
+      passTotal: z.number(), passCorrect: z.number(),
+      passAccuracy: z.number().nullable(),
       numericTotal: z.number(), numericCorrect: z.number(),
       numericAccuracy: z.number().nullable(),
+      modelCalls: z.number(), toolCalls: z.number(), durationMs: z.number(),
       avgScores: z.array(z.object({ dim: z.string(), label: z.string(), avg: z.number().nullable() })),
     })),
-    ablation: z.array(z.object({ step: z.string(), deltaAccuracy: z.number().nullable(), note: z.string() })),
+    ablation: z.array(z.object({
+      step: z.string(),
+      deltaAccuracy: z.number().nullable(),
+      deltaNumericAccuracy: z.number().nullable(),
+      pairedProblems: z.number(),
+      note: z.string(),
+    })),
     note: z.string(),
     protocol: z.string(),
     legacyRuns: z.number(),
+    complete: z.boolean(),
+    experiment: experimentSchema.nullable(),
+    failureSummary: z.record(z.string(), z.number()),
+    cost: z.object({
+      modelCalls: z.number(), toolCalls: z.number(), durationMs: z.number(),
+      tokenUsage: z.number().nullable(), monetaryCost: z.number().nullable(),
+      note: z.string(),
+    }),
     verification: z.object({
       cells: z.number(), draftAccuracy: z.number().nullable(),
       finalAccuracy: z.number().nullable(), deltaAccuracy: z.number().nullable(),
@@ -1076,13 +1101,17 @@ const workspaceResponse = z.object({
   }),
 });
 
-const SYSTEM_LABELS: Record<string, string> = {
-  A: "A 기본 LLM", B: "B LLM+금융 데이터", C: "C B+전문 분석 도구",
-  D: "D C+기억 시스템", E: "E D+연구·검증 시스템",
-};
-
 async function loadWorkspaceParts(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
+  const now = new Date();
+  for (const problem of BENCHMARK_PROBLEMS) {
+    const existing = await db.select({ id: schema.benchmarkProblems.id })
+      .from(schema.benchmarkProblems)
+      .where(eq(schema.benchmarkProblems.id, problem.id)).limit(1);
+    if (existing.length === 0) {
+      await db.insert(schema.benchmarkProblems).values({ ...problem, createdAt: now });
+    }
+  }
   const experience = await db.select().from(schema.researchExperience)
     .orderBy(asc(schema.researchExperience.id));
   const questions = await db.select().from(schema.researchQuestions)
@@ -1091,40 +1120,87 @@ async function loadWorkspaceParts(ctx: Ctx) {
     .orderBy(asc(schema.benchmarkProblems.id));
   const runs = await db.select().from(schema.benchmarkRuns)
     .orderBy(desc(schema.benchmarkRuns.id)).limit(300);
-  const parsedRuns = runs.map((r) => ({
-    id: r.id, runLabel: r.runLabel, problemId: r.problemId, system: r.system,
-    answer: r.answer, numericAnswer: r.numericAnswer, expectedValue: r.expectedValue,
-    numericCorrect: r.numericCorrect,
-    scores: r.scoresJson ? (JSON.parse(r.scoresJson) as Record<string, number>) : null,
-    graderNote: r.graderNote, createdAt: r.createdAt.toISOString(),
-    protocol: r.protocol, draftNumericAnswer: r.draftNumericAnswer,
-    draftCorrect: r.draftCorrect, toolCalls: r.toolCalls,
-  }));
-  // Headline summary uses the V2 protocol only (independent generated
-  // problems, identical conditions). Legacy template runs stay listed
-  // but are never mixed into V2 accuracy or ablation deltas.
-  const v2Runs = parsedRuns.filter((r) => r.protocol === "v2");
-  const summaryRuns = v2Runs.length > 0 ? v2Runs : parsedRuns;
-  const systems = ["A", "B", "C", "D", "E"].map((system) => {
-    const mine = summaryRuns.filter((r) => r.system === system);
-    const numeric = mine.filter((r) => r.numericCorrect !== null);
+  const experimentRows = await db.select().from(schema.benchmarkExperiments)
+    .orderBy(desc(schema.benchmarkExperiments.createdAt)).limit(20);
+  const candidateRows = await db.select().from(schema.researchImprovementCandidates)
+    .orderBy(desc(schema.researchImprovementCandidates.createdAt)).limit(50);
+  const parsedRuns = runs.map((r) => {
+    let memoryHitCount = 0;
+    try {
+      const hits = r.memoryHitsJson ? JSON.parse(r.memoryHitsJson) as unknown[] : [];
+      memoryHitCount = Array.isArray(hits) ? hits.length : 0;
+    } catch {
+      memoryHitCount = 0;
+    }
     return {
-      system, label: SYSTEM_LABELS[system] ?? system, runs: mine.length,
-      numericTotal: numeric.length,
-      numericCorrect: numeric.filter((r) => r.numericCorrect).length,
-      numericAccuracy: numeric.length
-        ? numeric.filter((r) => r.numericCorrect).length / numeric.length : null,
+      id: r.id, runLabel: r.runLabel, problemId: r.problemId, system: r.system,
+      answer: r.answer, numericAnswer: r.numericAnswer, expectedValue: r.expectedValue,
+      numericCorrect: r.numericCorrect,
+      scores: r.scoresJson ? (JSON.parse(r.scoresJson) as Record<string, number>) : null,
+      graderNote: r.graderNote, createdAt: r.createdAt.toISOString(),
+      protocol: r.protocol, draftNumericAnswer: r.draftNumericAnswer,
+      draftCorrect: r.draftCorrect, toolCalls: r.toolCalls,
+      experimentId: r.experimentId, answerUnit: r.answerUnit,
+      draftAnswer: r.draftAnswer, draftUnit: r.draftUnit,
+      failureClass: r.failureClass, failureDetail: r.failureDetail,
+      modelCalls: r.modelCalls, durationMs: r.durationMs, memoryHitCount,
+    };
+  });
+  const experiments = experimentRows.map(summarizeExperiment);
+  const headlineExperiment = experiments.find((experiment) => experiment.status === "complete")
+    ?? experiments[0] ?? null;
+  const complete = headlineExperiment?.status === "complete";
+  const summaryRuns = headlineExperiment
+    ? parsedRuns.filter((run) => run.experimentId === headlineExperiment.id)
+    : [];
+  const problemIds = headlineExperiment?.problemIds ?? [];
+  const numericProblemIds = problemIds.filter((id) =>
+    summaryRuns.some((run) => run.problemId === id && run.expectedValue !== null));
+  const systems = BENCH_SYSTEMS.map((system) => {
+    const mine = summaryRuns.filter((run) => run.system === system);
+    const numeric = mine.filter((run) => run.expectedValue !== null);
+    return {
+      system,
+      label: BENCH_SYSTEM_SPECS[system].label,
+      features: BENCH_SYSTEM_SPECS[system].features,
+      runs: mine.length,
+      passTotal: complete ? mine.length : 0,
+      passCorrect: complete ? mine.filter((run) => run.numericCorrect).length : 0,
+      passAccuracy: complete && mine.length
+        ? mine.filter((run) => run.numericCorrect).length / mine.length : null,
+      numericTotal: complete ? numeric.length : 0,
+      numericCorrect: complete ? numeric.filter((run) => run.numericCorrect).length : 0,
+      numericAccuracy: complete && numeric.length
+        ? numeric.filter((run) => run.numericCorrect).length / numeric.length : null,
+      modelCalls: mine.reduce((sum, run) => sum + (run.modelCalls ?? 0), 0),
+      toolCalls: mine.reduce((sum, run) => sum + (run.toolCalls ?? 0), 0),
+      durationMs: mine.reduce((sum, run) => sum + (run.durationMs ?? 0), 0),
       avgScores: SCORE_DIMS.map((dim) => {
-        const vals = mine.map((r) => r.scores?.[dim]).filter(fin) as number[];
+        const vals = complete
+          ? mine.map((run) => run.scores?.[dim]).filter(fin) as number[] : [];
         return { dim, label: SCORE_LABELS[dim] ?? dim, avg: vals.length ? mean(vals) : null };
       }),
     };
   });
-  const acc = (s: string) => systems.find((x) => x.system === s)?.numericAccuracy ?? null;
-  const delta = (from: string, to: string) => {
-    const a = acc(from), b = acc(to);
-    return fin(a) && fin(b) ? b - a : null;
-  };
+  const pairedCells = summaryRuns.map((run) => ({
+    problemId: run.problemId, system: run.system, correct: run.numericCorrect,
+  }));
+  const ablationStep = (
+    step: string, from: BenchSystem, to: BenchSystem, note: string,
+  ) => ({
+    step,
+    deltaAccuracy: complete
+      ? pairedAblationDelta(pairedCells, problemIds, from, to) : null,
+    deltaNumericAccuracy: complete
+      ? pairedAblationDelta(pairedCells, numericProblemIds, from, to) : null,
+    pairedProblems: complete ? problemIds.length : 0,
+    note,
+  });
+  const failureSummary: Record<string, number> = {};
+  for (const run of summaryRuns) {
+    const key = run.failureClass ?? "미분류";
+    failureSummary[key] = (failureSummary[key] ?? 0) + 1;
+  }
   return {
     experience: experience.map((e) => ({
       ...e, createdAt: e.createdAt.toISOString(), updatedAt: e.updatedAt.toISOString(),
@@ -1141,44 +1217,60 @@ async function loadWorkspaceParts(ctx: Ctx) {
       expected: p.expected, dataRef: p.dataRef, difficulty: p.difficulty,
     })),
     runs: parsedRuns,
+    experiments,
+    improvementCandidates: candidateRows.map((candidate) => ({
+      id: candidate.id, experimentId: candidate.experimentId,
+      failureClass: candidate.failureClass, title: candidate.title,
+      hypothesis: candidate.hypothesis, devExperiment: candidate.devExperiment,
+      evalCriterion: candidate.evalCriterion, status: candidate.status,
+      result: candidate.result,
+      createdAt: candidate.createdAt.toISOString(),
+      updatedAt: candidate.updatedAt.toISOString(),
+    })),
     benchmarkSummary: {
       systems,
       ablation: [
-        { step: "B−A (금융 데이터 기여)", deltaAccuracy: delta("A", "B"), note: "동일 문제에서 데이터 제공의 효과" },
-        { step: "C−B (분석 도구 기여)", deltaAccuracy: delta("B", "C"), note: "모델이 직접 도구를 선택·실행하는 효과" },
-        { step: "D−C (기억 전이)", deltaAccuracy: delta("C", "D"), note: "미지 평가 문제에서 순위 검색된 경험·실패 기억의 전이 효과" },
-        { step: "E−D (연구·검증 기여)", deltaAccuracy: delta("D", "E"), note: "검증 체크리스트와 재검토 단계의 효과" },
+        ablationStep("B−A (금융 데이터 기여)", "A", "B", "같은 문제에서 동결 데이터 패킷 추가의 쌍비교"),
+        ablationStep("C−B (분석 도구 기여)", "B", "C", "데이터 패킷을 유지하고 기억 검색을 제외한 분석 도구만 추가"),
+        ablationStep("D−C (기억 전이)", "C", "D", "데이터·도구를 유지하고 동결 기억 스냅샷 검색만 추가"),
+        ablationStep("E−D (연구·검증 기여)", "D", "E", "데이터·도구·기억을 유지하고 검증 단계만 추가"),
       ],
-      note: parsedRuns.length === 0
-        ? "아직 기록된 벤치마크 실행이 없습니다. 인프라 구축만으로 지능 향상을 주장하지 않습니다. 평가 문제는 개선에 쓰지 않으며, 개선은 개발 문제로만 합니다."
-        : v2Runs.length > 0
-          ? `V2 프로토콜 실행 ${v2Runs.length}건 기준입니다(독립 생성 문제, 동일 실행 조건). 기존 템플릿 실행 ${parsedRuns.length - v2Runs.length}건은 목록에만 남기고 정확도·기여도 계산에서 제외합니다. D−C는 미지 평가 문제에서의 기억 전이, E 초안→최종 변화는 검증 단계의 오차 변화를 측정합니다. 표본이 작으면 기여도를 확정하지 않습니다.`
-          : "기존 템플릿 프로토콜 실행만 있습니다. V2 독립 문제 세트를 생성해 실행하면 그 결과만으로 요약이 교체됩니다.",
-      protocol: v2Runs.length > 0 ? "v2" : "legacy",
-      legacyRuns: parsedRuns.length - v2Runs.length,
+      note: !headlineExperiment
+        ? "아직 동결된 v3 실험 회차가 없습니다. 기존 템플릿 실행은 목록에만 남기고 정확도·기여도 계산에서 제외합니다."
+        : complete
+          ? `${headlineExperiment.runLabel} 완료 회차만 사용합니다. ${problemIds.length}개 문제의 ${headlineExperiment.completedCells}개 셀은 반복 측정 비교이며 ${headlineExperiment.completedCells}개의 독립 표본이 아닙니다. 기여도는 동일 회차·동일 문제의 쌍비교로만 계산합니다.`
+          : `${headlineExperiment.runLabel}는 ${headlineExperiment.completedCells}/${headlineExperiment.expectedCells}셀만 완료되어 불완전합니다. 완료 전에는 시스템 성능과 구성 요소 기여도를 산출하지 않습니다.`,
+      protocol: headlineExperiment?.protocol ?? "none",
+      legacyRuns: parsedRuns.filter((run) => run.protocol !== "v3.0").length,
+      complete,
+      experiment: headlineExperiment,
+      failureSummary,
+      cost: {
+        modelCalls: summaryRuns.reduce((sum, run) => sum + (run.modelCalls ?? 0), 0),
+        toolCalls: summaryRuns.reduce((sum, run) => sum + (run.toolCalls ?? 0), 0),
+        durationMs: summaryRuns.reduce((sum, run) => sum + (run.durationMs ?? 0), 0),
+        tokenUsage: null,
+        monetaryCost: null,
+        note: "런타임이 토큰 사용량과 금전 비용을 노출하지 않아 임의 계산하지 않는다.",
+      },
       verification: (() => {
-        const cells = v2Runs.filter((r) => r.system === "E" && r.draftCorrect !== null);
+        const cells = complete
+          ? summaryRuns.filter((run) => run.system === "E" && run.draftCorrect !== null)
+          : [];
         const draftAcc = cells.length
-          ? cells.filter((r) => r.draftCorrect).length / cells.length : null;
+          ? cells.filter((run) => run.draftCorrect).length / cells.length : null;
         const finalAcc = cells.length
-          ? cells.filter((r) => r.numericCorrect).length / cells.length : null;
+          ? cells.filter((run) => run.numericCorrect).length / cells.length : null;
         return {
           cells: cells.length, draftAccuracy: draftAcc, finalAccuracy: finalAcc,
           deltaAccuracy: fin(draftAcc) && fin(finalAcc) ? finalAcc - draftAcc : null,
-          improved: cells.filter((r) => !r.draftCorrect && r.numericCorrect).length,
-          worsened: cells.filter((r) => r.draftCorrect && !r.numericCorrect).length,
+          improved: cells.filter((run) => !run.draftCorrect && run.numericCorrect).length,
+          worsened: cells.filter((run) => run.draftCorrect && !run.numericCorrect).length,
         };
       })(),
     },
   };
 }
-
-const answerSchema = z.object({
-  numericAnswer: z.number().nullable(),
-  explanation: z.string(),
-  uncertainty: z.string(),
-  counterEvidence: z.string(),
-});
 
 export function createIntelligenceActions() {
   return {
@@ -1339,130 +1431,56 @@ export function createIntelligenceActions() {
     }),
     recordBenchmarkRun: defineAction({
       description:
-        "Records one graded benchmark answer for system A, B, C, D or E on a problem, with optional numeric answer/expected value and 0–5 rubric scores across nine dimensions (economic knowledge, math accuracy, data use, method choice, economic reasoning, hypothesis generation, counterexample discovery, uncertainty judgment, generalization).",
+        "Adds an independent grader's rubric scores and note to an already recorded frozen-experiment cell. It cannot create a cell or change the answer, expected value, unit or automatic correctness; prior manual grades are appended and preserved.",
       request: z.object({
         runLabel: z.string().trim().min(1).max(100),
         problemId: z.string().trim().min(1).max(60),
         system: z.enum(["A", "B", "C", "D", "E"]),
-        answer: z.string().trim().min(1).max(8000),
-        numericAnswer: z.number().finite().optional(),
-        expectedValue: z.number().finite().optional(),
-        tolerance: z.number().nonnegative().optional(),
         scores: z.record(z.string(), z.number().min(0).max(5)).optional(),
         graderNote: z.string().trim().max(2000).optional(),
       }),
       response: z.object({ ok: z.literal(true), id: z.number() }),
       async handler(ctx, args): Promise<{ ok: true; id: number }> {
         const db = ctx.db<typeof schema>();
-        const numericCorrect = fin(args.numericAnswer) && fin(args.expectedValue)
-          ? Math.abs(args.numericAnswer - args.expectedValue) <= (args.tolerance ?? 0)
-          : null;
-        const inserted = await db.insert(schema.benchmarkRuns).values({
-          runLabel: args.runLabel, problemId: args.problemId, system: args.system,
-          answer: args.answer,
-          numericAnswer: args.numericAnswer ?? null,
-          expectedValue: args.expectedValue ?? null,
-          numericCorrect,
-          scoresJson: args.scores ? JSON.stringify(args.scores) : null,
-          graderNote: args.graderNote || null,
-          createdAt: new Date(),
-        }).returning({ id: schema.benchmarkRuns.id });
-        ctx.invalidateQueries();
-        return { ok: true, id: inserted[0]?.id ?? 0 };
-      },
-    }),
-    runBenchmarkExperiment: defineAction({
-      description:
-        "Runs the A–E ablation experiment on the numeric eval problems: the same inference model answers identical problems as A (bare), B (+stored financial data), C (+analysis-tool outputs), D (+failure-memory lessons) and E (+verification checklist and a revision pass). Numeric answers are auto-graded against values computed from stored data and every answer is recorded. This measures component contribution under one model; it does not by itself prove general intelligence improvement.",
-      request: z.object({
-        runLabel: z.string().trim().min(1).max(100),
-        system: z.enum(["A", "B", "C", "D", "E"]).optional(),
-        problemId: z.string().trim().max(60).optional(),
-      }),
-      response: z.object({
-        ok: z.literal(true), runLabel: z.string(), problems: z.number(),
-        systems: z.array(z.object({
-          system: z.string(), correct: z.number(), total: z.number(),
-        })),
-      }),
-      async handler(ctx, args): Promise<{
-        ok: true; runLabel: string; problems: number;
-        systems: { system: string; correct: number; total: number }[];
-      }> {
-        const core = await computeCore(ctx);
-        await seedBankAndMemory(ctx, core, buildDiscoveries(core));
-        const problems = numericProblems(core).filter((pr) => !args.problemId || pr.id === args.problemId);
-        if (problems.length === 0) throw new Error("숫자 평가 문제를 만들 저장 데이터가 부족합니다.");
-        const db = ctx.db<typeof schema>();
-        const tally = new Map<string, { correct: number; total: number }>();
-        const existingRuns = await db.select({
-          problemId: schema.benchmarkRuns.problemId, system: schema.benchmarkRuns.system,
-        }).from(schema.benchmarkRuns).where(eq(schema.benchmarkRuns.runLabel, args.runLabel));
-        const done = new Set(existingRuns.map((r) => `${r.problemId}|${r.system}`));
-        const tasks: { problem: NumericProblem; system: "A" | "B" | "C" | "D" | "E" }[] = [];
-        for (const problem of problems) {
-          for (const system of (args.system ? [args.system] : ["A", "B", "C", "D", "E"] as const)) {
-            if (!done.has(`${problem.id}|${system}`)) tasks.push({ problem, system });
-          }
+        const cell = (await db.select().from(schema.benchmarkRuns)
+          .where(eq(schema.benchmarkRuns.runLabel, args.runLabel)))
+          .find((run) => run.problemId === args.problemId
+            && run.system === args.system
+            && run.experimentId !== null);
+        if (!cell) {
+          throw new Error("동결 실험에 기록된 셀을 찾지 못했습니다. 수동 기록으로 새 셀을 만들 수 없습니다.");
         }
-        const runOne = async ({ problem, system }: typeof tasks[number]) => {
-            const context = [
-              system !== "A" ? `[금융 데이터] ${problem.dataContext}` : "",
-              system === "C" || system === "D" || system === "E" ? `[분석 도구] ${problem.toolContext}` : "",
-              system === "D" || system === "E" ? `[기억 시스템] ${problem.memoryContext}` : "",
-              system === "E"
-                ? "[연구·검증] 답하기 전에 단위, 표본, 상관과 인과의 구분, 반대 증거를 점검하라. 모르면 모른다고 하고 numericAnswer를 null로 두라."
-                : "",
-            ].filter(Boolean).join("\n");
-            const prompt = [
-              "미국 경제·금융 연구 문제다. 숫자 답은 지정 단위의 수치로 제시하고, 근거와 불확실성, 반대 증거를 한국어로 짧게 서술하라.",
-              `문제: ${problem.prompt}`,
-              `숫자 답 단위: ${problem.unit}`,
-              context,
-            ].filter(Boolean).join("\n");
-            let answer = await ctx.inference.complete(prompt, { schema: answerSchema, timeout_secs: 120 });
-            if (system === "E") {
-              const reviewPrompt = [
-                "다음 초안 답을 검증하고 필요하면 수정하라. 단위 오류, 표본·시점 혼동, 상관의 인과 해석, 근거 없는 단정을 제거하라.",
-                `문제: ${problem.prompt}`,
-                `[금융 데이터] ${problem.dataContext}`,
-                `[분석 도구] ${problem.toolContext}`,
-                `[기억 시스템] ${problem.memoryContext}`,
-                `초안 숫자 답: ${answer.numericAnswer ?? "없음"} ${problem.unit}`,
-                `초안 설명: ${answer.explanation}`,
-              ].join("\n");
-              answer = await ctx.inference.complete(reviewPrompt, { schema: answerSchema, timeout_secs: 120 });
-            }
-            const correct = fin(answer.numericAnswer)
-              && Math.abs(answer.numericAnswer - problem.expectedValue) <= problem.tolerance;
-            const cur = tally.get(system) ?? { correct: 0, total: 0 };
-            cur.total += 1;
-            if (correct) cur.correct += 1;
-            tally.set(system, cur);
-            await db.insert(schema.benchmarkRuns).values({
-              runLabel: args.runLabel, problemId: problem.id, system,
-              answer: `${answer.explanation}\n불확실성: ${answer.uncertainty}\n반대 증거: ${answer.counterEvidence}`,
-              numericAnswer: answer.numericAnswer,
-              expectedValue: r3(problem.expectedValue),
-              numericCorrect: correct,
-              scoresJson: JSON.stringify({
-                mathAccuracy: correct ? 5 : 0,
-                dataUse: system === "A" ? 0 : correct ? 5 : 2,
-              }),
-              graderNote: `자동 채점: 기대값 ${fmt(problem.expectedValue, 3)} ${problem.unit}, 허용 오차 ±${problem.tolerance}. 9개 차원 중 수학 정확성·데이터 활용만 자동 점수이며 나머지는 채점자 평가가 필요하다.`,
-              createdAt: new Date(),
-            });
-        };
-        for (let i = 0; i < tasks.length; i += 4) {
-          await Promise.all(tasks.slice(i, i + 4).map(runOne));
+        let grading: Record<string, unknown> = {};
+        try {
+          grading = cell.gradingJson
+            ? JSON.parse(cell.gradingJson) as Record<string, unknown> : {};
+        } catch {
+          grading = {};
         }
+        const manualGrades = Array.isArray(grading.manualGrades)
+          ? grading.manualGrades as unknown[] : [];
+        manualGrades.push({
+          gradedAt: new Date().toISOString(),
+          scores: args.scores ?? {},
+          graderNote: args.graderNote ?? null,
+        });
+        grading.manualGrades = manualGrades;
+        let existingScores: Record<string, number> = {};
+        try {
+          existingScores = cell.scoresJson
+            ? JSON.parse(cell.scoresJson) as Record<string, number> : {};
+        } catch {
+          existingScores = {};
+        }
+        await db.update(schema.benchmarkRuns).set({
+          scoresJson: JSON.stringify({ ...existingScores, ...(args.scores ?? {}) }),
+          graderNote: args.graderNote
+            ? `${cell.graderNote ?? ""}\n독립 채점자: ${args.graderNote}`.trim()
+            : cell.graderNote,
+          gradingJson: JSON.stringify(grading),
+        }).where(eq(schema.benchmarkRuns.id, cell.id));
         ctx.invalidateQueries();
-        return {
-          ok: true, runLabel: args.runLabel, problems: problems.length,
-          systems: (args.system ? [args.system] : ["A", "B", "C", "D", "E"]).map((system) => ({
-            system, correct: tally.get(system)?.correct ?? 0, total: tally.get(system)?.total ?? 0,
-          })),
-        };
+        return { ok: true, id: cell.id };
       },
     }),
   };

@@ -9,7 +9,7 @@
 // reference material, not copied report formats.
 
 import { defineAction, z, type Ctx } from "@hatch/space-sdk";
-import { asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { INSTRUMENTS, SERIES_CATALOG, seriesPk } from "./providers";
 import * as schema from "./schema";
 import { loadNormalizedFinancials, mean, median, percentileRank, stdev, type Point } from "./history";
@@ -1455,8 +1455,15 @@ async function seedHypotheses(ctx: Ctx, studies: Study[]): Promise<void> {
         failureCause: null, uncertainty: study?.limitations.join(" ") ?? null,
         status: "testing", createdAt: now, updatedAt: now,
       });
-    } else if (study) {
-      // Refresh only the computed result fields; user edits to status stay.
+    } else if (study && existing[0]?.result !== study.verdict) {
+      // Refresh only the computed result after preserving prior evidence;
+      // user edits to status stay.
+      const before = existing[0] as typeof schema.researchHypotheses.$inferSelect;
+      await snapshotVersion(ctx, "hypothesis", seed.id, {
+        ...before,
+        createdAt: before.createdAt.toISOString(),
+        updatedAt: before.updatedAt.toISOString(),
+      }, "연구 엔진 결과 갱신 전 스냅샷");
       await db.update(schema.researchHypotheses)
         .set({ result: study.verdict, updatedAt: now })
         .where(eq(schema.researchHypotheses.id, seed.id));
@@ -1744,10 +1751,16 @@ export function createInstituteActions() {
         if (!row) throw new Error("전망 기록을 찾지 못했습니다.");
         if (row.actualValue !== null) throw new Error("이미 실제값이 기록된 전망입니다. 사후 수정은 허용되지 않습니다.");
         const error = args.actualValue - row.predictedValue;
-        await db.update(schema.researchForecasts).set({
+        const updated = await db.update(schema.researchForecasts).set({
           actualValue: args.actualValue, actualDate: args.actualDate,
           evaluatedAt: new Date(), error, absError: Math.abs(error),
-        }).where(eq(schema.researchForecasts.id, args.id));
+        }).where(and(
+          eq(schema.researchForecasts.id, args.id),
+          isNull(schema.researchForecasts.actualValue),
+        )).returning({ id: schema.researchForecasts.id });
+        if (updated.length === 0) {
+          throw new Error("이미 실제값이 기록된 전망입니다. 사후 수정은 허용되지 않습니다.");
+        }
         ctx.invalidateQueries();
         return { ok: true, error };
       },

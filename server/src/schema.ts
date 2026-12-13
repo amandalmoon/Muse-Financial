@@ -619,28 +619,92 @@ export const benchmarkProblems = sqliteTable("benchmark_problems", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
 
-export const benchmarkRuns = sqliteTable("benchmark_runs", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  runLabel: text("run_label").notNull(),
-  problemId: text("problem_id").notNull(),
-  system: text("system").notNull(), // A|B|C|D|E
-  answer: text("answer").notNull(),
-  numericAnswer: real("numeric_answer"),
-  expectedValue: real("expected_value"),
-  numericCorrect: integer("numeric_correct", { mode: "boolean" }),
-  scoresJson: text("scores_json"),
-  graderNote: text("grader_note"),
-  // V2 protocol: identical execution conditions across systems, draft
-  // (pre-verification) answer kept so verification error change is
-  // measurable, tool-call count and prompt hash recorded per cell.
-  protocol: text("protocol").notNull().default("legacy"), // legacy|v2
-  draftNumericAnswer: real("draft_numeric_answer"),
-  draftCorrect: integer("draft_correct", { mode: "boolean" }),
-  toolCalls: integer("tool_calls"),
-  durationMs: integer("duration_ms"),
-  promptHash: text("prompt_hash"),
-  conditionsJson: text("conditions_json"),
+// One frozen experiment round. The manifest pins the problem text and
+// expected values/rubrics, the as-of date, the sufficient data packet,
+// the relevant data snapshot, the isolated memory snapshot, system tool
+// allowlists, prompt/tool versions and the independent expected-value
+// check. Cells from different experiments are never pooled for ablation.
+export const benchmarkExperiments = sqliteTable("benchmark_experiments", {
+  id: text("id").primaryKey(),
+  runLabel: text("run_label").notNull().unique(),
+  protocol: text("protocol").notNull(), // v3
+  status: text("status").notNull(), // prepared|running|complete|partial|invalid
+  asOf: text("as_of").notNull(),
+  problemIdsJson: text("problem_ids_json").notNull(),
+  manifestJson: text("manifest_json").notNull(),
+  manifestHash: text("manifest_hash").notNull(),
+  expectedCells: integer("expected_cells").notNull(),
+  completedCells: integer("completed_cells").notNull().default(0),
+  failureSummaryJson: text("failure_summary_json"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  completedAt: integer("completed_at", { mode: "timestamp_ms" }),
+});
+
+export const benchmarkRuns = sqliteTable(
+  "benchmark_runs",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    runLabel: text("run_label").notNull(),
+    problemId: text("problem_id").notNull(),
+    system: text("system").notNull(), // A|B|C|D|E
+    answer: text("answer").notNull(),
+    numericAnswer: real("numeric_answer"),
+    expectedValue: real("expected_value"),
+    numericCorrect: integer("numeric_correct", { mode: "boolean" }),
+    scoresJson: text("scores_json"),
+    graderNote: text("grader_note"),
+    // V2/V3 protocol: identical execution conditions across systems,
+    // draft (pre-verification) answer kept so verification error change
+    // is measurable, tool-call count and prompt hash recorded per cell.
+    protocol: text("protocol").notNull().default("legacy"), // legacy|v2|v3
+    draftNumericAnswer: real("draft_numeric_answer"),
+    draftCorrect: integer("draft_correct", { mode: "boolean" }),
+    toolCalls: integer("tool_calls"),
+    durationMs: integer("duration_ms"),
+    promptHash: text("prompt_hash"),
+    conditionsJson: text("conditions_json"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    // V3 experiment validity fields. The unique index on
+    // (experiment_id, problem_id, system) makes duplicate execution a
+    // database-level impossibility rather than a check-then-insert race.
+    experimentId: text("experiment_id"),
+    agentRunId: text("agent_run_id"),
+    answerUnit: text("answer_unit"),
+    draftAnswer: text("draft_answer"),
+    draftUnit: text("draft_unit"),
+    evidenceJson: text("evidence_json"),
+    memoryHitsJson: text("memory_hits_json"),
+    modelCalls: integer("model_calls"),
+    costJson: text("cost_json"),
+    failureClass: text("failure_class"),
+    failureDetail: text("failure_detail"),
+    gradingJson: text("grading_json"),
+  },
+  (table) => [
+    uniqueIndex("benchmark_runs_experiment_cell_idx").on(
+      table.experimentId, table.problemId, table.system,
+    ),
+  ],
+);
+
+// Improvement candidates derived from classified pilot failures. A
+// candidate is only a proposal until it is tried on dev problems and
+// then evaluated on previously unused eval problems; non-improving
+// changes stay recorded with their failure analysis.
+export const researchImprovementCandidates = sqliteTable("research_improvement_candidates", {
+  id: text("id").primaryKey(),
+  experimentId: text("experiment_id"),
+  failureClass: text("failure_class").notNull(),
+  title: text("title").notNull(),
+  hypothesis: text("hypothesis").notNull(),
+  devExperiment: text("dev_experiment").notNull(),
+  evalCriterion: text("eval_criterion").notNull(),
+  status: text("status").notNull().default("proposed"),
+  // proposed|dev_testing|dev_no_improvement|eval_testing|supported|rejected|inconclusive
+  result: text("result"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
 
 // --- Autonomous research agent runs (append-only, versioned) ---
