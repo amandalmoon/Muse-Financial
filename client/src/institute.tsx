@@ -10,13 +10,14 @@ import type { Actions } from "../../server/src/actions";
 import { fmtKstFull } from "./lib";
 import { EmptyState, MultiSeriesChart, SectionTitle } from "./components";
 import { IntelligenceSection } from "./intelligence";
+import { AgentView } from "./agent";
 
 const FIELDS = actionFields<typeof Actions>();
 
 type Workspace = ApiResponse<typeof api, "getInstituteWorkspace">;
 type Study = Workspace["workspace"]["studies"][number];
 
-type Section = "overview" | "studies" | "methods" | "audit" | "datasets" | "ledger" | "audit-intel" | "discovery" | "benchmark";
+type Section = "overview" | "studies" | "methods" | "audit" | "datasets" | "ledger" | "audit-intel" | "discovery" | "agent" | "benchmark";
 const SECTIONS: { id: Section; label: string }[] = [
   { id: "overview", label: "개요·검증" },
   { id: "studies", label: "연구 과제 A~E" },
@@ -26,6 +27,7 @@ const SECTIONS: { id: Section; label: string }[] = [
   { id: "ledger", label: "가설·전망 관리" },
   { id: "audit-intel", label: "연구 감사·동역학" },
   { id: "discovery", label: "자율 발견·실패 기억" },
+  { id: "agent", label: "자율 연구 에이전트" },
   { id: "benchmark", label: "벤치마크 A~E" },
 ];
 
@@ -613,6 +615,7 @@ export function InstituteView({ setNotice }: { setNotice: (m: string) => void })
       {(section === "audit-intel" || section === "discovery" || section === "benchmark") && (
         <IntelligenceSection section={section} setNotice={setNotice} />
       )}
+      {section === "agent" && <AgentView setNotice={setNotice} />}
     </div>
   );
 }

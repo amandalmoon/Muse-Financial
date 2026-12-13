@@ -612,6 +612,10 @@ export const benchmarkProblems = sqliteTable("benchmark_problems", {
   expected: text("expected").notNull(),
   dataRef: text("data_ref"),
   difficulty: text("difficulty").notNull().default("medium"),
+  // V2 generated problems: template + parameters + seed + tolerance +
+  // frozen expected value. Server-side only — never returned to the
+  // client, so the eval answer cannot leak into the UI or prompts.
+  generatorJson: text("generator_json"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
 
@@ -626,6 +630,58 @@ export const benchmarkRuns = sqliteTable("benchmark_runs", {
   numericCorrect: integer("numeric_correct", { mode: "boolean" }),
   scoresJson: text("scores_json"),
   graderNote: text("grader_note"),
+  // V2 protocol: identical execution conditions across systems, draft
+  // (pre-verification) answer kept so verification error change is
+  // measurable, tool-call count and prompt hash recorded per cell.
+  protocol: text("protocol").notNull().default("legacy"), // legacy|v2
+  draftNumericAnswer: real("draft_numeric_answer"),
+  draftCorrect: integer("draft_correct", { mode: "boolean" }),
+  toolCalls: integer("tool_calls"),
+  durationMs: integer("duration_ms"),
+  promptHash: text("prompt_hash"),
+  conditionsJson: text("conditions_json"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// --- Autonomous research agent runs (append-only, versioned) ---
+// One row per agent execution: the question, every tool call the model
+// chose (with arguments and deterministic results), retrieved memory,
+// the pre-verification draft, the verification critique and the final
+// answer. Rerunning creates a new version linked to its parent; past
+// evidence is never overwritten.
+export const researchAgentRuns = sqliteTable("research_agent_runs", {
+  id: text("id").primaryKey(),
+  mode: text("mode").notNull(), // research|discovery|benchmark|reproduction
+  question: text("question").notNull(),
+  status: text("status").notNull(), // succeeded|failed
+  parentRunId: text("parent_run_id"),
+  version: integer("version").notNull().default(1),
+  asOf: text("as_of"), // point-in-time cutoff YYYY-MM-DD, null = latest
+  traceJson: text("trace_json").notNull(),
+  memoryHitsJson: text("memory_hits_json"),
+  draftAnswer: text("draft_answer"),
+  draftNumeric: real("draft_numeric"),
+  finalAnswer: text("final_answer"),
+  finalNumeric: real("final_numeric"),
+  numericUnit: text("numeric_unit"),
+  verificationJson: text("verification_json"),
+  hypothesesJson: text("hypotheses_json"),
+  toolCalls: integer("tool_calls").notNull().default(0),
+  durationMs: integer("duration_ms"),
+  dataFingerprint: text("data_fingerprint").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// Version history for research entities (hypotheses, questions): a
+// snapshot is stored before every update so past evidence and research
+// state survive later edits.
+export const researchVersions = sqliteTable("research_versions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  entityType: text("entity_type").notNull(), // hypothesis|question
+  entityId: text("entity_id").notNull(),
+  version: integer("version").notNull(),
+  snapshotJson: text("snapshot_json").notNull(),
+  changeNote: text("change_note"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
 

@@ -197,10 +197,6 @@ export function App() {
   );
 }
 
-function byId(data: Dashboard, id: string): Indicator | undefined {
-  return data.indicators.find((i) => i.id === id);
-}
-
 type RangeKey = "1m" | "3m" | "1y" | "5y" | "all";
 type ModeKey = "level" | "rangePct" | "periodPct" | "yoyPct" | "periodDiff";
 interface TsPoint {

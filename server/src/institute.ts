@@ -13,6 +13,7 @@ import { asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { INSTRUMENTS, SERIES_CATALOG, seriesPk } from "./providers";
 import * as schema from "./schema";
 import { loadNormalizedFinancials, mean, median, percentileRank, stdev, type Point } from "./history";
+import { snapshotVersion } from "./versions";
 
 // ---------------------------------------------------------------------------
 // Small statistics toolkit (OLS, probit IRLS, PCA power iteration, NW SE)
@@ -583,7 +584,8 @@ async function studyA(ctx: Ctx): Promise<Study> {
       return vals.every(fin) ? mean(vals as number[]) : null;
     };
     const cur = avg3(p.date);
-    const past = Array.from({ length: 12 }, (_, i) => avg3(shiftMonths(p.date, -i))).filter(fin) as number[];
+    // Official Sahm gap excludes the current month from the minimum.
+    const past = Array.from({ length: 12 }, (_, i) => avg3(shiftMonths(p.date, -(i + 1)))).filter(fin) as number[];
     return fin(cur) && past.length >= 12 ? [{ date: p.date, value: cur - Math.min(...past) }] : [];
   });
   const icsa = monthlyAvg(get("fred:ICSA"));
@@ -596,7 +598,10 @@ async function studyA(ctx: Ctx): Promise<Study> {
   const gdp = get("fred:GDPC1");
   const gdpGrowth: Point[] = gdp.flatMap((p, i) => {
     const prev = gdp[i - 1];
-    return prev && prev.value > 0 ? [{ date: p.date, value: ((p.value / prev.value) ** 4 - 1) * 100 }] : [];
+    // Only consecutive quarters: a missing quarter must not be treated
+    // as a one-quarter change.
+    return prev && prev.value > 0 && shiftMonths(p.date, -3) === prev.date
+      ? [{ date: p.date, value: ((p.value / prev.value) ** 4 - 1) * 100 }] : [];
   });
   const permitYoy = yoy(monthlyLast(get("fred:PERMIT")));
 
@@ -622,8 +627,25 @@ async function studyA(ctx: Ctx): Promise<Study> {
     ];
   });
 
-  // Equal-weight z-score composite on common months (sign-aligned).
-  const zSeries = indicators.map((ind) => {
+  // Equal-weight z-score composite (sign-aligned). Primary series uses
+  // expanding-window standardization: each month's z uses only
+  // observations strictly before it (minimum 60), so historical values
+  // contain no future information. The full-sample version is kept only
+  // as a comparison — it rearranges the past with future data and must
+  // not be read as a real-time signal.
+  const zExpanding = indicators.map((ind) => {
+    const out = new Map<string, number>();
+    const vals: number[] = [];
+    for (const p of ind.points) {
+      if (vals.length >= 60) {
+        const m = mean(vals) ?? 0, sd = stdev(vals) ?? 1;
+        out.set(monthKey(p.date), ind.sign * (p.value - m) / (sd || 1));
+      }
+      vals.push(p.value);
+    }
+    return out;
+  });
+  const zFullSample = indicators.map((ind) => {
     const vals = ind.points.map((p) => p.value);
     const m = mean(vals) ?? 0, sd = stdev(vals) ?? 1;
     return new Map(ind.points.map((p) => [monthKey(p.date), ind.sign * (p.value - m) / (sd || 1)]));
@@ -631,16 +653,23 @@ async function studyA(ctx: Ctx): Promise<Study> {
   // A month enters the composite when at least 5 of 8 indicators are
   // published; requiring all 8 would freeze the index at the slowest
   // release. The available count is reported with the latest value.
-  const allMonths = [...new Set(zSeries.flatMap((m) => [...m.keys()]))].sort();
-  const composite: Point[] = [];
-  let compositeCount = 0;
-  for (const mk of allMonths) {
-    const vals = zSeries.map((m) => m.get(mk)).filter(fin) as number[];
-    if (vals.length >= 5) {
-      composite.push({ date: `${mk}-01`, value: mean(vals) as number });
-      compositeCount = vals.length;
+  const buildComposite = (zMaps: Map<string, number>[]) => {
+    const months = [...new Set(zMaps.flatMap((m) => [...m.keys()]))].sort();
+    const out: Point[] = [];
+    let count = 0;
+    for (const mk of months) {
+      const vals = zMaps.map((m) => m.get(mk)).filter(fin) as number[];
+      if (vals.length >= 5) {
+        out.push({ date: `${mk}-01`, value: mean(vals) as number });
+        count = vals.length;
+      }
     }
-  }
+    return { points: out, count };
+  };
+  const compositeBuilt = buildComposite(zExpanding);
+  const composite = compositeBuilt.points;
+  const compositeCount = compositeBuilt.count;
+  const compositeFullLast = lastOf(buildComposite(zFullSample).points);
   const compLast = lastOf(composite);
   const compRec = mean(composite.filter((p) => rec.has(monthKey(p.date))).map((p) => p.value));
   const compExp = mean(composite.filter((p) => !rec.has(monthKey(p.date))).map((p) => p.value));
@@ -659,20 +688,26 @@ async function studyA(ctx: Ctx): Promise<Study> {
   const spreadLast = lastOf(spreadM);
   const nyProb = spreadLast ? normCdf(-0.5333 - 0.6330 * spreadLast.value) * 100 : null;
   const ownProb = own && spreadLast ? normCdf(own.alpha + own.beta * spreadLast.value) * 100 : null;
-  // Pseudo out-of-sample: estimate through 2009, evaluate after.
-  const splitIdx = probitDates.findIndex((d) => d > "2009-12");
-  const train = splitIdx > 0 ? probit(probitY.slice(0, splitIdx), probitX.slice(0, splitIdx)) : null;
+  // Purged pseudo out-of-sample: training outcomes (predictor + 12m)
+  // must be realized by 2009-12, so training predictors end 2008-12 and
+  // evaluation starts 2010-01. Estimating "through 2009" on predictors
+  // whose outcomes land in 2010 would leak the evaluation period.
+  const trainIdx = probitDates.map((d, i) => (d <= "2008-12" ? i : -1)).filter((i) => i >= 0);
+  const testIdx = probitDates.map((d, i) => (d >= "2010-01" ? i : -1)).filter((i) => i >= 0);
+  const train = trainIdx.length > 60
+    ? probit(trainIdx.map((i) => probitY[i] as number), trainIdx.map((i) => probitX[i] as number))
+    : null;
   let oosBrier: number | null = null, oosBase: number | null = null;
-  if (train && splitIdx > 0) {
-    const testX = probitX.slice(splitIdx), testY = probitY.slice(splitIdx);
-    oosBrier = mean(testX.map((v, i) => (normCdf(train.alpha + train.beta * v) - (testY[i] ?? 0)) ** 2));
-    const baseRate = mean(probitY.slice(0, splitIdx)) ?? 0;
-    oosBase = mean(testY.map((v) => (baseRate - v) ** 2));
+  if (train && testIdx.length > 0) {
+    oosBrier = mean(testIdx.map((i) =>
+      (normCdf(train.alpha + train.beta * (probitX[i] as number)) - (probitY[i] as number)) ** 2));
+    const baseRate = mean(trainIdx.map((i) => probitY[i] as number)) ?? 0;
+    oosBase = mean(testIdx.map((i) => (baseRate - (probitY[i] as number)) ** 2));
   }
 
   const gdpLast = lastOf(gdpGrowth);
   const verdict = compLast
-    ? `모멘텀 합성지수 ${fmtS(compLast.value)}σ (${compLast.date.slice(0, 7)}, 가용 지표 ${compositeCount}/8개), 침체기 평균 ${fmt(compRec)}σ·확장기 평균 ${fmt(compExp)}σ와 비교. 수익률곡선 침체확률(NY Fed 계수) ${fmt(nyProb, 1)}%.`
+    ? `모멘텀 합성지수(확장창 표준화) ${fmtS(compLast.value)}σ (${compLast.date.slice(0, 7)}, 가용 지표 ${compositeCount}/8개), 침체기 평균 ${fmt(compRec)}σ·확장기 평균 ${fmt(compExp)}σ와 비교. 전체 표본 표준화 값은 ${fmtS(compositeFullLast?.value ?? null)}σ로, 과거 값에 미래 정보가 들어가므로 실시간 신호로 쓰지 않는다. 수익률곡선 침체확률(NY Fed 계수) ${fmt(nyProb, 1)}%.`
     : "데이터 부족으로 결론 보류";
   return {
     id: "A", code: "연구 A", title: "미국 경기순환과 경제 모멘텀",
@@ -682,14 +717,14 @@ async function studyA(ctx: Ctx): Promise<Study> {
       { label: "NY Fed 수익률곡선 침체 모형", url: "https://docs.pyeconomics.dev/en/main/reference/models/macro/recession_probability.html" },
       { label: "Chicago Fed CFNAI/NFCI 공통요인 접근", url: "https://www.chicagofed.org/research/data/nfci/about" },
     ],
-    method: "지표별 변환(3개월 연율·3개월 평균 증감·Sahm 갭)을 선언한 뒤 부호 정렬 z-score 동일가중 합성. 수익률곡선은 NY Fed 공개 계수 재현과 자체 프로빗 재추정(AUC·Brier·표본 외 평가)을 병행. 결측은 보간하지 않고 가용 지표 5개 이상인 달만 합성(개수 명시).",
+    method: "지표별 변환(3개월 연율·3개월 평균 증감·Sahm 갭)을 선언한 뒤 부호 정렬 확장창 z-score(과거 관측만으로 표준화, 최소 60개월) 동일가중 합성. 수익률곡선은 NY Fed 공개 계수 재현과 자체 프로빗 재추정(AUC·Brier·표본 외 평가)을 병행. 결측은 보간하지 않고 가용 지표 5개 이상인 달만 합성(개수 명시).",
     sample: `합성지수 공통 표본 ${composite[0]?.date.slice(0, 7) ?? "—"}~${compLast?.date.slice(0, 7) ?? "—"} (n=${composite.length}개월), 프로빗 n=${own?.n ?? 0}개월`,
     verdict,
     findings: [
       `실질 GDP 최신 분기 성장률 ${fmtS(gdpLast?.value ?? null, 1)}% (연율, ${gdpLast?.date.slice(0, 7) ?? "—"} 분기 시작 기준).`,
       `합성 모멘텀은 전체 표본 ${fmt(pctOf(composite, compLast?.value ?? null), 0)}백분위. 침체기 평균과의 거리로 국면을 읽되 단일 지수로 침체를 단정하지 않는다.`,
       own ? `자체 프로빗 α=${fmt(own.alpha, 3)}, β=${fmt(own.beta, 3)} (NY Fed 공개 α=−0.533, β=−0.633), AUC ${fmt(own.auc, 3)}, Brier ${fmt(own.brier, 4)} vs 기저율 ${fmt(own.baseBrier, 4)}.` : "프로빗 추정 불가(표본 부족).",
-      train ? `2009년까지 추정해 이후를 평가한 표본 외 Brier ${fmt(oosBrier, 4)} vs 기저율 기준 ${fmt(oosBase, 4)}.` : "표본 외 평가 불가.",
+      train ? `학습 결과 실현 시점이 평가 구간과 겹치지 않도록 2009년을 비운(purged) 표본 외 Brier ${fmt(oosBrier, 4)} vs 기저율 기준 ${fmt(oosBase, 4)}.` : "표본 외 평가 불가.",
     ],
     tables: [
       { title: "모멘텀 지표와 국면별 평균", columns: ["지표", "최신값", "기준월", "역사 백분위", "침체기 평균", "확장기 평균", "표본"],
@@ -698,12 +733,12 @@ async function studyA(ctx: Ctx): Promise<Study> {
         rows: [
           ["NY Fed 공개 계수", "α=−0.5333, β=−0.6330 (1959~2009 추정)", spreadLast ? `${fmtS(spreadLast.value)}%p (${spreadLast.date.slice(0, 7)} 월평균)` : "—", `${fmt(nyProb, 1)}%`, "고정 계수 재현"],
           ["자체 재추정", own ? `α=${fmt(own.alpha, 3)}, β=${fmt(own.beta, 3)}` : "—", spreadLast ? `${fmtS(spreadLast.value)}%p` : "—", `${fmt(ownProb, 1)}%`, own ? `AUC ${fmt(own.auc, 3)}, Brier ${fmt(own.brier, 4)}` : "—"],
-          ["표본 외 (2010년 이후)", train ? `α=${fmt(train.alpha, 3)}, β=${fmt(train.beta, 3)} (~2009 추정)` : "—", "—", "—", `Brier ${fmt(oosBrier, 4)} vs 기저율 ${fmt(oosBase, 4)}`],
+          ["표본 외 (2010년 이후, purge 적용)", train ? `α=${fmt(train.alpha, 3)}, β=${fmt(train.beta, 3)} (예측월 ~2008-12 추정)` : "—", "—", "—", `Brier ${fmt(oosBrier, 4)} vs 기저율 ${fmt(oosBase, 4)}`],
         ],
         note: "스프레드는 10년−3개월 월평균. 자체 추정은 보유 T10Y3M·USREC의 공통 표본(1976년 이후)이며 NY Fed 원자료(채권등가 환산)와 소폭 다를 수 있다." },
     ],
     charts: [
-      chartFromSeries("모멘텀 합성지수 (z-score 동일가중)", "σ", "8개 지표 부호 정렬 표준화 평균. 음수는 역사 평균 이하의 모멘텀.", [
+      chartFromSeries("모멘텀 합성지수 (확장창 z-score 동일가중)", "σ", "8개 지표 부호 정렬, 과거 관측만으로 표준화한 평균. 음수는 당시까지의 역사 평균 이하의 모멘텀.", [
         { key: "composite", label: "합성 모멘텀", points: composite },
       ]),
       chartFromSeries("실질 GDP 성장률과 고용 증감", "% / 천 명", "분기 GDP 연율 성장률과 비농업 고용 3개월 평균 월 증감(우측 단위 혼합 표기 주의).", [
@@ -712,7 +747,7 @@ async function studyA(ctx: Ctx): Promise<Study> {
       ]),
     ],
     diagnostics: [
-      { check: "미래 정보 편향", result: "주의", detail: "합성지수는 최신 수정치 기준이라 당시 공개값과 다름. 빈티지 보유 시리즈는 제한적이어서 실시간 재현은 GDPNow식 빈티지 패널 도입 후 가능." },
+      { check: "미래 정보 편향", result: "표준화 통제", detail: "합성지수는 확장창 표준화로 과거 값에 미래 관측이 들어가지 않는다. 다만 지표 자체의 수정(revision)은 남아 있어 당시 공개값과 다를 수 있고, 빈티지 보유 시리즈는 제한적이다." },
       { check: "단순 기준 비교", result: "수행", detail: "침체확률은 기저율 Brier와, 모멘텀은 침체기/확장기 평균과 비교." },
       { check: "구조 변화", result: "점검", detail: "프로빗 계수를 2009년 이전/전체로 나눠 비교. 계수 이동이 크면 단일 모형 해석을 제한." },
       { check: "상관·인과", result: "구분", detail: "합성지수와 침체확률은 동행·선행 신호이며 침체의 원인 주장이 아님." },
@@ -805,8 +840,8 @@ async function studyB(ctx: Ctx): Promise<Study> {
       { label: "Cleveland Fed Inflation Nowcasting (단순 기준의 강건성)", url: "https://www.clevelandfed.org/indicators-and-data/inflation-nowcasting" },
       { label: "SPF 전망 평가 방법론", url: "https://www.philadelphiafed.org/-/media/frbp/assets/economy/articles/economic-insights/2019/q4/eiq419-spf-50.pdf" },
     ],
-    method: "전체·근원 CPI/PCE의 전년동월비와 3·6개월 연율을 병기. 근원 PCE 월간 상승률(연율)에 AR(1)을 추정하고 반감기를 계산. 2000년 이후 확장 표본으로 12개월 후 전년동월비를 AR 반복예측·랜덤워크·최근 12개월 평균(Cleveland식) 세 모형으로 표본 외 평가(최신 수정치 기준임을 명시).",
-    sample: `근원 PCE 월간 n=${mm.length}, 표본 외 평가 n=${errors.ar?.length ?? 0}개 시점(중첩 구간)`,
+    method: "전체·근원 CPI/PCE의 전년동월비와 3·6개월 연율을 병기. 근원 PCE 월간 상승률(연율)에 AR(1)을 추정하고 반감기를 계산. 2000년 이후 이동 240개월 추정 창으로 12개월 후 전년동월비를 AR 반복예측·랜덤워크·최근 12개월 평균(Cleveland식) 세 모형으로 표본 외 평가(최신 수정치 기준임을 명시).",
+    sample: `근원 PCE 월간 n=${mm.length}, 표본 외 평가 n=${errors.ar?.length ?? 0}개 시점(중첩 구간, 이동 240개월 추정 창)`,
     verdict: `근원 PCE 전년동월비 ${fmt(coreLast?.value ?? null, 2)}% (${coreLast?.date.slice(0, 7) ?? "—"}), AR(1) ρ=${fmt(rho, 3)}, 반감기 약 ${fmt(halfLife, 1)}개월. 표본 외 RMSE는 AR ${fmt(rmse(errors.ar ?? []), 2)}%p, 랜덤워크 ${fmt(rmse(errors.rw ?? []), 2)}%p, 12개월 평균 ${fmt(rmse(errors.avg ?? []), 2)}%p.`,
     findings: [
       `단기 연율(3개월)과 전년동월비의 괴리가 방향 전환의 1차 신호이며, 두 지표를 함께 봐야 한다.`,
@@ -837,7 +872,7 @@ async function studyB(ctx: Ctx): Promise<Study> {
     diagnostics: [
       { check: "자기상관", result: ar ? `DW ${fmt(ar.dw, 2)}` : "—", detail: "AR 잔차 자기상관이 남으면 표준오차와 반감기 해석을 제한한다." },
       { check: "단순 기준 비교", result: "수행", detail: "랜덤워크와 12개월 평균을 벤치마크로 강제. 복잡 모형이 이기지 못하면 결론을 보류한다." },
-      { check: "미래 정보 편향", result: "주의", detail: "최신 수정치로 평가해 실시간보다 유리할 수 있음. 빈티지 패널 도입 시 재평가 필요." },
+      { check: "미래 정보 편향", result: "주의", detail: "추정 창은 예측 시점까지만 쓰지만 최신 수정치로 평가해 실시간보다 유리할 수 있음. 빈티지 패널 도입 시 재평가 필요." },
       { check: "구조 변화", result: "점검 필요", detail: "2021~2023년 인플레이션 국면이 ρ 추정을 지배할 수 있어 부분 표본 비교가 필요." },
     ],
     limitations: ["식품·휘발유 세부 지수와 주별 휘발유 가격이 없어 Cleveland식 구성요소 나우캐스트는 재현 불가", "기대인플레이션 서베이(SPF) 미보유"],
@@ -966,8 +1001,12 @@ async function studyD(ctx: Ctx): Promise<Study> {
   // Log returns on common dates.
   const returns = new Map<string, number[]>(symbols.map((s) => [s, []]));
   const retDates: string[] = [];
+  let excludedGapReturns = 0;
   for (let i = 1; i < commonDates.length; i += 1) {
     const prev = commonDates[i - 1] as string, cur = commonDates[i] as string;
+    // A return spanning more than a long weekend is a multi-day move;
+    // treating it as one day distorts correlation and volatility.
+    if ((Date.parse(cur) - Date.parse(prev)) / 86400000 > 4) { excludedGapReturns += 1; continue; }
     retDates.push(cur);
     for (const s of symbols) {
       const a = closes.get(s)?.get(prev) ?? 0, b = closes.get(s)?.get(cur) ?? 0;
@@ -1041,7 +1080,9 @@ async function studyD(ctx: Ctx): Promise<Study> {
   for (const ev of events.slice(-14)) {
     const idx = retDates.findIndex((d) => d >= ev.eventDate);
     if (idx < 65 || idx + 5 >= retDates.length) continue;
-    const base = mean(spyRet.slice(idx - 60, idx)) ?? 0;
+    // Base window ends before the event window starts; including the
+    // pre-event days in the base would contaminate the benchmark.
+    const base = mean(spyRet.slice(idx - 65, idx - 5)) ?? 0;
     const window = spyRet.slice(idx - 5, idx + 6);
     const cum = window.reduce((s, v) => s + (v - base), 0) * 100;
     eventAbnormals.push(cum);
@@ -1056,7 +1097,7 @@ async function studyD(ctx: Ctx): Promise<Study> {
       { label: "Kenneth French 요인 구성 규칙", url: "https://mba.tuck.dartmouth.edu/pages/faculty/Ken.french/Data_Library/f-f_5_factors_2x3.html" },
       { label: "Chicago Fed NFCI 공통요인", url: "https://www.chicagofed.org/research/data/nfci/about" },
     ],
-    method: "24개 자산 공통 거래일 로그수익률(가격수익률, 배당 제외). 126거래일 이동 상관행렬의 평균 상관·최대 고유값 비중(PC1)·중앙값 변동성을 추적하고, 국면별 구조와 SPY 대비 베타·R²·최대 낙폭을 계산. 사건 반응은 저장된 역사 사건 전후 ±5거래일 누적 초과수익률(직전 60일 평균 차감).",
+    method: "24개 자산 공통 거래일 로그수익률(가격수익률, 배당 제외, 4일 초과 간격 수익률 제외). 126거래일 이동 상관행렬의 평균 상관·최대 고유값 비중(PC1)·중앙값 변동성을 추적하고, 국면별 구조와 SPY 대비 베타·R²·최대 낙폭을 계산. 사건 반응은 저장된 역사 사건 전후 ±5거래일 누적 초과수익률(직전 60일 평균 차감).",
     sample: `공통 거래일 ${commonDates[0] ?? "—"}~${lastDate} (수익률 n=${retDates.length}일, 자산 ${symbols.length}개)`,
     verdict: `최근 126일 평균 상관 ${fmt(recent?.meanCorr ?? null, 3)}, PC1 비중 ${fmt((recent?.pc1Share ?? 0) * 100, 1)}%. 전체 표본 평균 상관 ${fmt(full?.meanCorr ?? null, 3)}, PC1 ${fmt((full?.pc1Share ?? 0) * 100, 1)}%.`,
     findings: [
@@ -1075,7 +1116,7 @@ async function studyD(ctx: Ctx): Promise<Study> {
         note: "배당 제외 가격수익률. ETF는 지수 자체가 아니며 추종 오차·비용이 포함된다. 표본은 현재 상장 자산만으로 생존자 편향이 있다." },
       ...(eventRows.length ? [{
         title: "역사 사건 전후 SPY 누적 초과수익률 (±5거래일)", columns: ["사건일", "사건", "누적 초과수익률"], rows: eventRows,
-        note: "기준 수익률은 직전 60거래일 평균. 사건일과 최초 공개일이 다를 수 있어 반응 시점 해석에 주의.",
+        note: "기준 수익률은 사건 창과 겹치지 않는 직전 60거래일 평균. 사건일과 최초 공개일이 다를 수 있어 반응 시점 해석에 주의.",
       }] : []),
     ],
     charts: [
@@ -1121,27 +1162,44 @@ async function studyE(ctx: Ctx): Promise<Study> {
     const revLast = rev[rev.length - 1] ?? null;
     const cagr = (years: number) => {
       const past = rev[rev.length - 1 - years];
-      return revLast && past && past.value > 0 ? ((revLast.value / past.value) ** (1 / years) - 1) * 100 : null;
+      if (!revLast || !past || past.value <= 0) return null;
+      // Verify the entries really span `years` fiscal years.
+      const spanYears = (Date.parse(revLast.periodEnd) - Date.parse(past.periodEnd)) / (365.25 * 86400000);
+      return Math.abs(spanYears - years) < 0.6
+        ? ((revLast.value / past.value) ** (1 / years) - 1) * 100 : null;
     };
     const margin = (id: string) => {
       const v = latestAnnual(id);
       return v && revLast && v.periodEnd === revLast.periodEnd && revLast.value !== 0
         ? (v.value / revLast.value) * 100 : null;
     };
-    const ocf = latestAnnual("operating_cash_flow")?.value ?? null;
-    const capex = latestAnnual("capex_productive")?.value ?? latestAnnual("capex_ppe")?.value ?? null;
+    // Period matching: ratios only combine facts from the same annual
+    // period end. Mixing the latest value of each concept regardless of
+    // period silently compares different fiscal years.
+    const annualAt = (id: string) =>
+      revLast ? annual(id).find((v) => v.periodEnd === revLast.periodEnd)?.value ?? null : null;
+    const ocf = annualAt("operating_cash_flow");
+    const capex = annualAt("capex_productive") ?? annualAt("capex_ppe");
     const fcf = fin(ocf) && fin(capex) ? ocf - capex : null;
-    const equity = byId.get("equity")?.latestInstant?.value ?? null;
-    const netIncome = latestAnnual("net_income")?.value ?? null;
-    const liabilities = byId.get("liabilities")?.latestInstant?.value ?? null;
-    const sbc = latestAnnual("share_based_comp")?.value ?? null;
+    const equityMetric = byId.get("equity");
+    const equityAtPeriod = revLast && equityMetric?.latestInstant?.periodEnd === revLast.periodEnd
+      ? equityMetric.latestInstant.value : null;
+    const equity = equityAtPeriod;
+    const netIncome = annualAt("net_income");
+    const liabilitiesMetric = byId.get("liabilities");
+    const liabilities = revLast && liabilitiesMetric?.latestInstant?.periodEnd === revLast.periodEnd
+      ? liabilitiesMetric.latestInstant.value : null;
+    const sbc = annualAt("share_based_comp");
     const shares = byId.get("shares_outstanding")?.latestInstant?.value ?? null;
     const price = latestPrice.get(ticker) ?? null;
     const mktCap = price && fin(shares) ? price.value * shares : null;
     const eps = latestAnnual("eps_diluted")?.value ?? null;
     const diluted = annual("diluted_shares");
-    const dilutedChange = diluted.length > 5
-      ? (((diluted[diluted.length - 1]?.value ?? 0) / (diluted[diluted.length - 6]?.value ?? 1)) - 1) * 100 : null;
+    const dilutedLast = diluted[diluted.length - 1];
+    const dilutedPast = diluted[diluted.length - 6];
+    const dilutedChange = dilutedLast && dilutedPast && dilutedPast.value > 0
+      && Math.abs((Date.parse(dilutedLast.periodEnd) - Date.parse(dilutedPast.periodEnd)) / (365.25 * 86400000) - 5) < 0.6
+      ? ((dilutedLast.value / dilutedPast.value) - 1) * 100 : null;
     rows.push([
       ticker,
       revLast ? `${fmt(revLast.value / 1e9, 1)}십억$ (${revLast.periodEnd})` : "—",
@@ -1178,7 +1236,7 @@ async function studyE(ctx: Ctx): Promise<Study> {
       title: "성장·수익성·현금흐름·가치평가",
       columns: ["기업", "연간 매출", "매출 CAGR 5년/10년", "마진 총/영업/순", "FCF (매출 대비)", "ROE", "부채/자본", "주식보상/매출", "희석주식 5년 변화", "시가총액", "P/S", "P/E", "FCF 수익률"],
       rows,
-      note: "FCF는 영업현금흐름에서 생산자산 자본적 지출(없으면 유형자산)을 차감. P/E는 최신 연간 희석 EPS 기준이라 분기 실적 반영 시점과 다를 수 있다. 주식보상은 현금 지출이 아니지만 희석을 통해 주주 비용이 된다.",
+      note: "FCF·ROE·부채비율·주식보상 비중은 매출과 같은 연간 기간말 사실끼리만 결합하고, 기간이 맞지 않으면 —로 표시한다. FCF는 영업현금흐름에서 생산자산 자본적 지출(없으면 유형자산)을 차감. P/E는 최신 연간 희석 EPS 기준이라 분기 실적 반영 시점과 다를 수 있다. 주식보상은 현금 지출이 아니지만 희석을 통해 주주 비용이 된다.",
     }],
     charts: [],
     diagnostics: [
@@ -1451,7 +1509,7 @@ async function generateWorkspace(ctx: Ctx): Promise<Workspace> {
     audit,
     studies,
     validationChecks: [
-      { check: "미래 정보 참조 편향", status: "부분 통제", detail: "빈티지 보유 시리즈는 당시 값 확인 가능하나, 연구 계산은 최신 수정치 기준임을 각 연구에 명시. FRED-MD 빈티지 패널 도입 시 실시간 재현으로 전환." },
+      { check: "미래 정보 참조 편향", status: "통제·명시", detail: "합성지수는 확장창 표준화, 표본 외 평가는 purge 구간 적용, 분석 도구는 기준일(asOf) 이후 관측을 구조적으로 제외하고 빈티지 보유 시리즈는 당시 값을 사용한다. 빈티지 미보유 시리즈의 수정 이력은 각 연구에 명시." },
       { check: "생존자 편향", status: "존재·명시", detail: "24개 자산과 3개 기업은 현재 표본. 상장폐지 데이터가 없어 과거 구조·성과가 과대평가될 수 있음을 연구 D·E에 명시." },
       { check: "허위 회귀(비정상 시계열)", status: "통제", detail: "수준이 아닌 변화율·연율·스프레드로 변환해 회귀. 변환식은 각 연구 방법에 선언." },
       { check: "자기상관", status: "조정", detail: "중첩 구간 회귀는 Newey–West, AR 잔차는 DW로 점검." },
@@ -1619,6 +1677,15 @@ export function createInstituteActions() {
       response: z.object({ ok: z.literal(true) }),
       async handler(ctx, args): Promise<{ ok: true }> {
         const db = ctx.db<typeof schema>();
+        const before = (await db.select().from(schema.researchHypotheses)
+          .where(eq(schema.researchHypotheses.id, args.id)).limit(1))[0];
+        if (before) {
+          await snapshotVersion(ctx, "hypothesis", args.id, {
+            ...before,
+            createdAt: before.createdAt.toISOString(),
+            updatedAt: before.updatedAt.toISOString(),
+          }, `상태 변경 전 스냅샷 (→ ${args.status})`);
+        }
         await db.update(schema.researchHypotheses).set({
           status: args.status,
           ...(args.result !== undefined ? { result: args.result || null } : {}),

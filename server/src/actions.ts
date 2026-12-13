@@ -51,6 +51,7 @@ import { appendCheckpoint, createHistoryActions, loadNormalizedFinancials, setBa
 import { createResearchActions } from "./research";
 import { createInstituteActions } from "./institute";
 import { createIntelligenceActions } from "./intelligence";
+import { createAgentActions } from "./agent";
 
 // Ticker → CIK verified against SEC's company_tickers.json during the build
 // (AAPL 320193, NVDA 1045810, MSFT 789019). Company names are NOT hardcoded:
@@ -1759,6 +1760,7 @@ export const Actions = {
   ...createResearchActions(),
   ...createInstituteActions(),
   ...createIntelligenceActions(),
+  ...createAgentActions(),
   ...createHistoryActions({
     readContactEmail: (ctx) => readContactEmail(ctx),
     refreshSecFilings: async (ctx) => {

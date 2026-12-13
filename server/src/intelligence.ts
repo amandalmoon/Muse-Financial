@@ -17,6 +17,8 @@ import { INSTRUMENTS } from "./providers";
 import * as schema from "./schema";
 import { mean, percentileRank, stdev, type Point } from "./history";
 import { corr, normCdf, nwSlopeT, ols, probit, topEigen } from "./institute";
+import { searchMemory } from "./agent";
+import { snapshotVersion } from "./versions";
 
 const fin = (x: number | null | undefined): x is number =>
   x !== null && x !== undefined && Number.isFinite(x);
@@ -187,7 +189,7 @@ async function computeCore(ctx: Ctx): Promise<CoreStats> {
       return vals.every(fin) ? mean(vals as number[]) : null;
     };
     const cur = avg3(p.date);
-    const past = Array.from({ length: 12 }, (_, i) => avg3(shiftMonths(p.date, -i))).filter(fin) as number[];
+    const past = Array.from({ length: 12 }, (_, i) => avg3(shiftMonths(p.date, -(i + 1)))).filter(fin) as number[];
     return fin(cur) && past.length >= 12 ? [{ date: p.date, value: cur - Math.min(...past) }] : [];
   });
   const cfnai = mLast("fred:CFNAI");
@@ -388,14 +390,11 @@ async function computeCore(ctx: Ctx): Promise<CoreStats> {
   const allDates = [...new Set(priceRows.map((r) => r.date))].sort();
   const commonDates = allDates.filter((d) => symbols.every((s) => closes.get(s)?.has(d)));
   let gapDays = 0;
-  for (let i = 1; i < commonDates.length; i += 1) {
-    const diff = (Date.parse(commonDates[i] as string) - Date.parse(commonDates[i - 1] as string)) / 86400000;
-    if (diff > 4) gapDays += 1;
-  }
   const returns = new Map<string, number[]>(symbols.map((s) => [s, []]));
   const retDates: string[] = [];
   for (let i = 1; i < commonDates.length; i += 1) {
     const prev = commonDates[i - 1] as string, cur = commonDates[i] as string;
+    if ((Date.parse(cur) - Date.parse(prev)) / 86400000 > 4) { gapDays += 1; continue; }
     retDates.push(cur);
     for (const s of symbols) {
       const a = closes.get(s)?.get(prev) ?? 0, b = closes.get(s)?.get(cur) ?? 0;
@@ -425,8 +424,12 @@ async function computeCore(ctx: Ctx): Promise<CoreStats> {
   const recentWin = windowStats(retDates.length, 126);
   const yearAgoWin = windowStats(Math.max(126, retDates.length - 252), 126);
   const spyRet = returns.get("SPY") ?? [];
-  const downIdx = spyRet.map((v, i) => (v < 0 ? i : -1)).filter((i) => i >= 0).slice(-252);
-  const upIdx = spyRet.map((v, i) => (v >= 0 ? i : -1)).filter((i) => i >= 0).slice(-252);
+  // Same calendar window for both sides: taking the last 252 down days
+  // and last 252 up days compares different periods and confounds the
+  // asymmetry with regime change.
+  const asymWindowStart = Math.max(0, spyRet.length - 504);
+  const downIdx = spyRet.map((v, i) => (v < 0 && i >= asymWindowStart ? i : -1)).filter((i) => i >= 0);
+  const upIdx = spyRet.map((v, i) => (v >= 0 && i >= asymWindowStart ? i : -1)).filter((i) => i >= 0);
   const meanCorrOn = (idx: number[]) => {
     if (idx.length < 40) return null;
     const series = symbols.map((s) => idx.map((i) => returns.get(s)?.[i] ?? 0));
@@ -530,10 +533,10 @@ function buildPayload(core: CoreStats): Payload {
       study: "연구 A", item: "경기 모멘텀 합성지수",
       definition: "8개 변환 지표의 부호 정렬 z-score 동일가중 평균(가용 5개 이상)",
       sample: `${core.compositeFull[0]?.date.slice(0, 7) ?? "—"}~${compFullLast?.date.slice(0, 7) ?? "—"} (n=${core.compositeFull.length})`,
-      original: `${fmtS(compFullLast?.value ?? null)}σ (${compFullLast?.date.slice(0, 7) ?? "—"}, 지표 ${core.compositeCount}/8)`,
-      independent: `확장창 z(과거만 사용) ${fmtS(compExpLast?.value ?? null)}σ, 두 방식 상관 ${fmt(compCorr, 3)}, 평균 절대차 ${fmt(compMad, 3)}σ`,
-      verdict: "주의 — 미래 정보 포함",
-      detail: "원래 방식은 각 지표의 전체 표본 평균·표준편차로 표준화하므로 과거 합성값이 미래 관측을 포함한다. 역사 비교·백분위는 실시간 신호로 해석할 수 없다. 확장창 방식이 실시간 재현 가능한 대안이며, 최신값 차이가 크면 국면 판단이 방식에 민감하다는 뜻이다. 지표별 표본 시작 시점과 가용 개수(5~8개) 변화도 합성값의 시간 비교 가능성을 제한한다.",
+      original: `연구 A 현재값(확장창) ${fmtS(compExpLast?.value ?? null)}σ (${compExpLast?.date.slice(0, 7) ?? "—"}, 지표 ${core.compositeCount}/8)`,
+      independent: `전체 표본 표준화 ${fmtS(compFullLast?.value ?? null)}σ, 두 방식 상관 ${fmt(compCorr, 3)}, 평균 절대차 ${fmt(compMad, 3)}σ`,
+      verdict: "수정됨 — 확장창 표준화",
+      detail: "이전 방식은 전체 표본 평균·표준편차로 표준화해 과거 합성값에 미래 관측이 들어갔다. 연구 A와 분석 도구는 이제 확장창(과거 관측만, 최소 60개월) 표준화를 기본값으로 쓰고 전체 표본 값은 비교용으로만 병기한다. 지표 자체의 수정(revision)과 가용 개수(5~8개) 변화는 여전히 시간 비교 가능성을 제한한다.",
     },
     {
       study: "연구 A", item: "합성지수 구성 민감도",
@@ -604,15 +607,15 @@ function buildPayload(core: CoreStats): Payload {
       definition: "잔차 = DGS10 − DFII10 − T10YIE (공통 관측일)",
       sample: `n=${core.rateResidual.n}일`,
       original: "회계적 근사로 표시, 잔차 원인 단정 금지",
-      independent: `잔차 평균 ${fmtS(core.rateResidual.mean, 3)}%p, 표준편차 ${fmt(core.rateResidual.sd, 3)}%p, 최신 ${fmtS(core.rateResidual.last?.value ?? null, 3)}%p (${core.rateResidual.last?.date ?? "—"})`,
-      verdict: "일치",
-      detail: "손익분기 인플레이션은 기대인플레이션과 인플레이션 위험프리미엄·유동성 차이를 함께 포함하므로 잔차를 기간 프리미엄으로 단정하면 안 된다. ACM 프리미엄 도입 전까지 분해는 근사로만 표기한다.",
+      independent: `잔차 평균 ${fmtS(core.rateResidual.mean, 3)}%p, 표준편차 ${fmt(core.rateResidual.sd, 3)}%p — FRED T10YIE가 명목−실질로 정의되므로 구성상 0이며, 프리미엄에 대한 독립 증거가 아니다`,
+      verdict: "항등식 — 해석 금지",
+      detail: "손익분기 인플레이션은 기대인플레이션과 인플레이션 위험프리미엄·유동성 차이를 함께 포함한다. 잔차가 0인 것은 정의의 결과일 뿐 기간 프리미엄이 없다는 뜻이 아니다. ACM 프리미엄 도입 전까지 분해는 근사로만 표기한다.",
     },
   ];
 
   const auditFindings = [
     "계산 오류로 확정된 항목은 없었다. 프로빗 계수와 인플레이션 표본 외 RMSE는 다른 최적화·재계산 경로로 재현됐다.",
-    "가장 큰 방법론 문제는 모멘텀 합성지수의 전체 표본 표준화가 만드는 미래 정보 포함이다. 역사 백분위와 국면 비교는 확장창 버전으로 다시 읽어야 한다.",
+    "모멘텀 합성지수의 전체 표본 표준화가 만들던 미래 정보 포함은 확장창 표준화로 수정했다. 재현 테스트가 미래 극단값 추가 시 과거 z-score 불변을 검증한다.",
     "근원 PCE 지속성과 NFCI 선행 관계는 부분 표본에서 크기가 달라진다. 단일 계수를 현재 국면에 고정해 쓰는 해석은 제한한다.",
     "상관구조의 PC1은 무작위 행렬 기준을 넘어 공통 요인이 실재한다. 최근 표본의 하락일/상승일 상관 차이는 작아 비대칭 가설은 이 구간에서 지지되지 않았으며, 위기 구간 포함 여부에 따라 결론이 달라질 수 있다.",
     "데이터 부족(빈티지 패널, SLOOS, ACM, 요인 수익률, 배당 조정)과 분석 부족(구조 변화 검정, DM 검정, 확장창 표준화)을 구분했다. 후자는 기존 데이터로 이번에 보완했다.",
@@ -670,7 +673,7 @@ function buildPayload(core: CoreStats): Payload {
       rows: [
         ["최근 126일 평균 상관", fmt(core.price.meanCorr, 3), `1년 전 창 ${fmt(core.price.meanCorrYearAgo, 3)}와 비교`],
         ["PC1/PC2/PC3 비중", `${fmt((core.price.pc1Share ?? 0) * 100, 1)}% / ${fmt((core.price.pc2Share ?? 0) * 100, 1)}% / ${fmt((core.price.pc3Share ?? 0) * 100, 1)}%`, `무작위 행렬 상한 ${fmt(core.price.mpShare * 100, 1)}%`],
-        ["하락일 평균 상관 (최근 하락일)", fmt(core.price.downCorr, 3), `상승일 ${fmt(core.price.upCorr, 3)}와 비대칭 비교`],
+        ["하락일 평균 상관 (최근 504거래일 창)", fmt(core.price.downCorr, 3), `같은 창 상승일 ${fmt(core.price.upCorr, 3)}와 비대칭 비교`],
         ["SPY 변동성 (126일 연율)", `${fmt(core.price.spyVol, 1)}%`, "가격수익률 기준"],
         ["|수익률| 자기상관 (1일/10일)", `${fmt(core.price.absRetAutocorr1, 3)} / ${fmt(core.price.absRetAutocorr10, 3)}`, "변동성 군집의 증거. 방향 예측과는 무관"],
         ["꼬리 지수 Hill α (SPY)", fmt(core.price.hillAlpha), "α가 작을수록 두꺼운 꼬리. 표본·임계값 민감도가 큼"],
@@ -696,10 +699,10 @@ function buildPayload(core: CoreStats): Payload {
   return {
     generatedAt: now.toISOString(), asOf: now.toISOString().slice(0, 10), stale: false,
     headline: [
-      `독립 감사: 계산 재현 성공, 그러나 모멘텀 합성지수는 전체 표본 표준화로 과거 값에 미래 정보를 포함한다(두 방식 상관 ${fmt(compCorr, 3)}, 평균 절대차 ${fmt(compMad, 3)}σ).`,
+      `독립 감사: 계산 재현 성공. 모멘텀 합성지수의 미래 정보 포함은 확장창 표준화로 수정했고, 두 방식의 차이(상관 ${fmt(compCorr, 3)}, 평균 절대차 ${fmt(compMad, 3)}σ)를 계속 대조한다.`,
       `새로 발견한 연구 문제 ${discoveries.length}건을 경쟁 가설·반례·후속 질문과 함께 등록했다. 미검증 가설은 확정 지식으로 저장하지 않는다.`,
       `상관구조 PC1 ${fmt((core.price.pc1Share ?? 0) * 100, 1)}%는 무작위 기준 ${fmt(core.price.mpShare * 100, 1)}%를 넘는다. 하락일 상관 ${fmt(core.price.downCorr, 3)}와 상승일 ${fmt(core.price.upCorr, 3)}의 차이는 최근 표본에서 작다.`,
-      "벤치마크 A~E는 동일 문제·평가/개선 분리·ablation 구조로 준비됐다. 기록된 실행이 없으면 성능 개선으로 보고하지 않는다.",
+      "벤치마크는 V2 프로토콜로 재설계했다: 시드 기반 독립 문제 생성(eval/dev 조합 충돌 제외), 동일 실행 조건, 초안→검증 후 오차 변화와 기억 전이(D−C) 측정. 기록된 실행이 없으면 성능 개선으로 보고하지 않는다.",
     ],
     auditRows, auditFindings, dataScope, dynamics, econophysics, methodModules, discoveries,
   };
@@ -715,7 +718,7 @@ function buildDiscoveries(core: CoreStats): Discovery[] {
       question: "합성지수의 역사 백분위와 침체기 비교는 실시간 신호로 유효한가?",
       competing: "H1: 방식 차이가 작아 결론이 유지된다. H2: 전체 표본 표준화가 과거 국면을 사후적으로 재배열해 신호를 과장한다.",
       method: "확장창 z 재계산, 두 방식의 상관·평균 절대차·국면별 평균 비교",
-      result: `두 방식의 최신값과 역사 분포 차이를 감사 표에 기록했다. 실시간 판단에는 확장창 버전을 기준으로 삼는다.`,
+      result: `연구 A와 분석 도구의 기본값을 확장창 버전으로 교체했고, 재현 테스트로 미래 정보 차단을 검증한다. 두 방식의 차이는 감사 표에 계속 기록한다.`,
       counter: "확장창도 지표 자체의 수정(revision)은 제거하지 못한다. 빈티지 패널이 있어야 완전한 실시간 재현이 된다.",
       uncertainty: "지표별 발표 시차와 수정 이력이 남아 있다.",
       followUp: "빈티지 보유 시리즈만으로 부분 합성지수를 만들어 수정 효과와 표준화 효과를 분리할 수 있는가?",
@@ -1045,6 +1048,8 @@ const runSchema = z.object({
   expectedValue: z.number().nullable(), numericCorrect: z.boolean().nullable(),
   scores: z.record(z.string(), z.number()).nullable(),
   graderNote: z.string().nullable(), createdAt: z.string(),
+  protocol: z.string(), draftNumericAnswer: z.number().nullable(),
+  draftCorrect: z.boolean().nullable(), toolCalls: z.number().nullable(),
 });
 const workspaceResponse = z.object({
   payload: payloadSchema,
@@ -1061,6 +1066,13 @@ const workspaceResponse = z.object({
     })),
     ablation: z.array(z.object({ step: z.string(), deltaAccuracy: z.number().nullable(), note: z.string() })),
     note: z.string(),
+    protocol: z.string(),
+    legacyRuns: z.number(),
+    verification: z.object({
+      cells: z.number(), draftAccuracy: z.number().nullable(),
+      finalAccuracy: z.number().nullable(), deltaAccuracy: z.number().nullable(),
+      improved: z.number(), worsened: z.number(),
+    }),
   }),
 });
 
@@ -1085,9 +1097,16 @@ async function loadWorkspaceParts(ctx: Ctx) {
     numericCorrect: r.numericCorrect,
     scores: r.scoresJson ? (JSON.parse(r.scoresJson) as Record<string, number>) : null,
     graderNote: r.graderNote, createdAt: r.createdAt.toISOString(),
+    protocol: r.protocol, draftNumericAnswer: r.draftNumericAnswer,
+    draftCorrect: r.draftCorrect, toolCalls: r.toolCalls,
   }));
+  // Headline summary uses the V2 protocol only (independent generated
+  // problems, identical conditions). Legacy template runs stay listed
+  // but are never mixed into V2 accuracy or ablation deltas.
+  const v2Runs = parsedRuns.filter((r) => r.protocol === "v2");
+  const summaryRuns = v2Runs.length > 0 ? v2Runs : parsedRuns;
   const systems = ["A", "B", "C", "D", "E"].map((system) => {
-    const mine = parsedRuns.filter((r) => r.system === system);
+    const mine = summaryRuns.filter((r) => r.system === system);
     const numeric = mine.filter((r) => r.numericCorrect !== null);
     return {
       system, label: SYSTEM_LABELS[system] ?? system, runs: mine.length,
@@ -1126,13 +1145,30 @@ async function loadWorkspaceParts(ctx: Ctx) {
       systems,
       ablation: [
         { step: "B−A (금융 데이터 기여)", deltaAccuracy: delta("A", "B"), note: "동일 문제에서 데이터 제공의 효과" },
-        { step: "C−B (분석 도구 기여)", deltaAccuracy: delta("B", "C"), note: "계산 도구 출력 제공의 효과" },
-        { step: "D−C (기억 시스템 기여)", deltaAccuracy: delta("C", "D"), note: "실패 기억·경험 검색 제공의 효과" },
+        { step: "C−B (분석 도구 기여)", deltaAccuracy: delta("B", "C"), note: "모델이 직접 도구를 선택·실행하는 효과" },
+        { step: "D−C (기억 전이)", deltaAccuracy: delta("C", "D"), note: "미지 평가 문제에서 순위 검색된 경험·실패 기억의 전이 효과" },
         { step: "E−D (연구·검증 기여)", deltaAccuracy: delta("D", "E"), note: "검증 체크리스트와 재검토 단계의 효과" },
       ],
       note: parsedRuns.length === 0
         ? "아직 기록된 벤치마크 실행이 없습니다. 인프라 구축만으로 지능 향상을 주장하지 않습니다. 평가 문제는 개선에 쓰지 않으며, 개선은 개발 문제로만 합니다."
-        : "수치 정확도는 자동 채점된 숫자 문제 기준입니다. 9개 차원 점수는 채점자가 기록한 경우에만 평균을 냅니다. 표본이 작으면 구성 요소 기여도를 확정하지 않습니다.",
+        : v2Runs.length > 0
+          ? `V2 프로토콜 실행 ${v2Runs.length}건 기준입니다(독립 생성 문제, 동일 실행 조건). 기존 템플릿 실행 ${parsedRuns.length - v2Runs.length}건은 목록에만 남기고 정확도·기여도 계산에서 제외합니다. D−C는 미지 평가 문제에서의 기억 전이, E 초안→최종 변화는 검증 단계의 오차 변화를 측정합니다. 표본이 작으면 기여도를 확정하지 않습니다.`
+          : "기존 템플릿 프로토콜 실행만 있습니다. V2 독립 문제 세트를 생성해 실행하면 그 결과만으로 요약이 교체됩니다.",
+      protocol: v2Runs.length > 0 ? "v2" : "legacy",
+      legacyRuns: parsedRuns.length - v2Runs.length,
+      verification: (() => {
+        const cells = v2Runs.filter((r) => r.system === "E" && r.draftCorrect !== null);
+        const draftAcc = cells.length
+          ? cells.filter((r) => r.draftCorrect).length / cells.length : null;
+        const finalAcc = cells.length
+          ? cells.filter((r) => r.numericCorrect).length / cells.length : null;
+        return {
+          cells: cells.length, draftAccuracy: draftAcc, finalAccuracy: finalAcc,
+          deltaAccuracy: fin(draftAcc) && fin(finalAcc) ? finalAcc - draftAcc : null,
+          improved: cells.filter((r) => !r.draftCorrect && r.numericCorrect).length,
+          worsened: cells.filter((r) => r.draftCorrect && !r.numericCorrect).length,
+        };
+      })(),
     },
   };
 }
@@ -1182,22 +1218,32 @@ export function createIntelligenceActions() {
     }),
     searchExperience: defineAction({
       description:
-        "Searches structured research experience and failure memory by keyword across title, detail, applicability and tags, so similar problems can retrieve prior methods, failed models, refuted hypotheses, data limits and corrections.",
-      request: z.object({ query: z.string().trim().min(1).max(100) }),
-      response: z.object({ matches: z.array(experienceSchema) }),
-      async handler(ctx, args): Promise<{ matches: z.infer<typeof experienceSchema>[] }> {
+        "Ranked TF-IDF search (word + character-bigram tokens, length-normalized) over structured research experience/failure memory, discovered questions and hypotheses, so a novel problem phrasing retrieves prior methods, failed models, refuted hypotheses, data limits and corrections with relevance scores. Benchmark answers are never indexed.",
+      request: z.object({ query: z.string().trim().min(1).max(200) }),
+      response: z.object({
+        matches: z.array(experienceSchema.extend({
+          score: z.number(), matchedTerms: z.array(z.string()),
+        })),
+      }),
+      async handler(ctx, args): Promise<{
+        matches: (z.infer<typeof experienceSchema> & { score: number; matchedTerms: string[] })[];
+      }> {
         const db = ctx.db<typeof schema>();
-        const all = await db.select().from(schema.researchExperience);
-        const terms = args.query.toLowerCase().split(/\s+/).filter(Boolean);
-        const scored = all.map((e) => {
-          const hay = `${e.title} ${e.detail} ${e.applicability} ${e.tags} ${e.kind}`.toLowerCase();
-          const score = terms.reduce((s, t) => s + (hay.includes(t) ? 1 : 0), 0);
-          return { e, score };
-        }).filter((x) => x.score > 0).sort((a, b) => b.score - a.score).slice(0, 20);
+        const hits = await searchMemory(ctx, args.query, 20);
+        const expHits = hits.filter((h) => h.source === "experience");
+        const rows = expHits.length
+          ? await db.select().from(schema.researchExperience)
+              .where(inArray(schema.researchExperience.id, expHits.map((h) => h.id)))
+          : [];
+        const byId = new Map(rows.map((r) => [r.id, r]));
         return {
-          matches: scored.map(({ e }) => ({
-            ...e, createdAt: e.createdAt.toISOString(), updatedAt: e.updatedAt.toISOString(),
-          })),
+          matches: expHits.flatMap((h) => {
+            const e = byId.get(h.id);
+            return e ? [{
+              ...e, createdAt: e.createdAt.toISOString(), updatedAt: e.updatedAt.toISOString(),
+              score: h.score, matchedTerms: h.matchedTerms,
+            }] : [];
+          }),
         };
       },
     }),
@@ -1244,6 +1290,15 @@ export function createIntelligenceActions() {
       response: z.object({ ok: z.literal(true) }),
       async handler(ctx, args): Promise<{ ok: true }> {
         const db = ctx.db<typeof schema>();
+        const before = (await db.select().from(schema.researchQuestions)
+          .where(eq(schema.researchQuestions.id, args.id)).limit(1))[0];
+        if (before) {
+          await snapshotVersion(ctx, "question", args.id, {
+            ...before,
+            createdAt: before.createdAt.toISOString(),
+            updatedAt: before.updatedAt.toISOString(),
+          }, `상태 변경 전 스냅샷 (→ ${args.status})`);
+        }
         await db.update(schema.researchQuestions).set({
           status: args.status,
           ...(args.result !== undefined ? { result: args.result || null } : {}),

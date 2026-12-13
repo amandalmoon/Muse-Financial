@@ -171,7 +171,7 @@ function DiscoveryMemoryView({ data, setNotice }: { data: Workspace; setNotice: 
   const queryClient = useQueryClient();
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["intelligenceWorkspace"] });
   const [searchQuery, setSearchQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<Workspace["experience"] | null>(null);
+  const [searchResults, setSearchResults] = useState<(Workspace["experience"][number] & { score?: number; matchedTerms?: string[] })[] | null>(null);
   const [formError, setFormError] = useState("");
   const [expForm, setExpForm] = useState({
     kind: "failed_model" as "success_method" | "failed_model" | "refuted_hypothesis" | "data_limit" | "calc_error" | "correction",
@@ -211,7 +211,8 @@ function DiscoveryMemoryView({ data, setNotice }: { data: Workspace; setNotice: 
     addExperience.mutate();
   };
 
-  const experienceList = searchResults ?? data.experience;
+  const experienceList: (Workspace["experience"][number] & { score?: number; matchedTerms?: string[] })[] =
+    searchResults ?? data.experience;
   return (
     <div className="mt-5">
       <SectionTitle>자율 발견 연구 질문</SectionTitle>
@@ -264,7 +265,7 @@ function DiscoveryMemoryView({ data, setNotice }: { data: Workspace; setNotice: 
           setFormError("");
           search.mutate();
         }}>
-          <label className={`${labelClass} min-w-56 flex-1`}>경험 검색 (예: 금리 인하, 표준화, 상관)
+          <label className={`${labelClass} min-w-56 flex-1`}>경험·기억 순위 검색 (예: 금리 인하 뒤 주가 하락)
             <input aria-label="경험 검색어" className={inputClass} value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)} {...FIELDS.searchExperience.query} />
           </label>
@@ -291,6 +292,9 @@ function DiscoveryMemoryView({ data, setNotice }: { data: Workspace; setNotice: 
                   </Badge>
                   <Badge>{CONF_LABELS[exp.confidence] ?? exp.confidence}</Badge>
                   {exp.sourceRef && <span className="meta-text">{exp.sourceRef}</span>}
+                  {"score" in exp && typeof exp.score === "number" && (
+                    <span className="meta-text">검색 점수 {exp.score.toFixed(2)}{exp.matchedTerms?.length ? ` · 일치 ${exp.matchedTerms.join(", ")}` : ""}</span>
+                  )}
                 </div>
                 <h4 className="mt-2 text-[15px] font-bold leading-relaxed">{exp.title}</h4>
                 <p className="mt-1 text-sm leading-relaxed">{exp.detail}</p>
@@ -365,6 +369,8 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
   const queryClient = useQueryClient();
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["intelligenceWorkspace"] });
   const [runLabel, setRunLabel] = useState("");
+  const [seed, setSeed] = useState("");
+  const [preparedIds, setPreparedIds] = useState<string[]>([]);
   const [formError, setFormError] = useState("");
   const [manual, setManual] = useState({
     runLabel: "", problemId: "", system: "A" as "A" | "B" | "C" | "D" | "E",
@@ -372,21 +378,33 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
   });
   const [scores, setScores] = useState<Record<string, string>>({});
 
+  const prepare = useMutation({
+    mutationFn: () => api.prepareBenchmarkSet({
+      seed: Number(seed), setType: "eval", count: 6,
+    }),
+    onSuccess: (result) => {
+      setPreparedIds(result.problems.map((p) => p.id));
+      invalidate();
+      setNotice(`독립 평가 문제 ${result.problems.length}개를 생성했습니다. 기존 문제와 조합이 겹치는 항목은 제외됐고, 기대값은 비공개로 동결됐습니다.`);
+    },
+    onError: (e) => setNotice(`문제 생성 실패: ${e instanceof Error ? e.message : "알 수 없는 오류"}`),
+  });
   const experiment = useMutation({
     mutationFn: async () => {
-      const results = [];
-      const problemIds = data.problems
-        .filter((p) => ["EVAL-N1", "EVAL-N2", "EVAL-N3", "EVAL-N4"].includes(p.id))
-        .map((p) => p.id);
+      const v2Ids = preparedIds.length > 0
+        ? preparedIds
+        : data.problems.filter((p) => p.id.startsWith("V2-EVAL-")).map((p) => p.id).slice(-6);
+      if (v2Ids.length === 0) throw new Error("먼저 V2 평가 문제 세트를 생성하세요.");
+      const results: { system: string; correct: boolean; draftCorrect: boolean }[] = [];
       let failures = 0;
       for (const system of ["A", "B", "C", "D", "E"] as const) {
-        for (const problemId of problemIds) {
+        for (const problemId of v2Ids) {
           try {
-            results.push(await api.runBenchmarkExperiment({ runLabel: runLabel.trim(), system, problemId }));
+            results.push(await api.runBenchmarkCell({ runLabel: runLabel.trim(), problemId, system }));
           } catch {
             failures += 1;
           }
-          setNotice(`벤치마크 실험 진행 중: 시스템 ${system} · ${problemId} (${results.length + failures}/${problemIds.length * 5}${failures ? `, 실패 ${failures}건은 기록되지 않음` : ""})`);
+          setNotice(`V2 벤치마크 진행 중: 시스템 ${system} · ${problemId} (${results.length + failures}/${v2Ids.length * 5}${failures ? `, 실패 ${failures}건은 기록되지 않음` : ""})`);
         }
       }
       return results;
@@ -394,15 +412,16 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
     onSuccess: (results) => {
       invalidate();
       const tally = new Map<string, { correct: number; total: number }>();
-      for (const r of results) for (const s of r.systems) {
-        const cur = tally.get(s.system) ?? { correct: 0, total: 0 };
-        cur.correct += s.correct; cur.total += s.total;
-        tally.set(s.system, cur);
+      for (const r of results) {
+        const cur = tally.get(r.system) ?? { correct: 0, total: 0 };
+        cur.total += 1;
+        if (r.correct) cur.correct += 1;
+        tally.set(r.system, cur);
       }
       const parts = [...tally.entries()].map(([system, v]) => `${system} ${v.correct}/${v.total}`);
-      setNotice(`벤치마크 실험 완료: ${parts.join(" · ")}. 수치 정확도만 자동 채점했습니다.`);
+      setNotice(`V2 벤치마크 완료: ${parts.join(" · ")}. 동일 조건에서 데이터·도구·기억·검증 기여도를 분리 측정했습니다.`);
     },
-    onError: (e) => setNotice(`벤치마크 실험 실패: ${e instanceof Error ? e.message : "알 수 없는 오류"}`),
+    onError: (e) => setNotice(`V2 벤치마크 실패: ${e instanceof Error ? e.message : "알 수 없는 오류"}`),
   });
   const record = useMutation({
     mutationFn: () => {
@@ -456,6 +475,15 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
           a.note,
         ])}
         note="표본이 작으면 기여도를 확정하지 않는다. 같은 실행 라벨·같은 문제에서 비교해야 한다." />
+      <DataTable title="검증 단계 오차 변화 (시스템 E, 초안 → 최종)"
+        columns={["측정", "값"]}
+        rows={[
+          ["검증 셀 수", summary.verification.cells ? `${summary.verification.cells}건` : "미실행"],
+          ["초안 정확도", summary.verification.draftAccuracy !== null ? `${(summary.verification.draftAccuracy * 100).toFixed(0)}%` : "미측정"],
+          ["검증 후 정확도", summary.verification.finalAccuracy !== null ? `${(summary.verification.finalAccuracy * 100).toFixed(0)}%` : "미측정"],
+          ["변화", summary.verification.deltaAccuracy !== null ? `${summary.verification.deltaAccuracy >= 0 ? "+" : ""}${(summary.verification.deltaAccuracy * 100).toFixed(0)}%p (개선 ${summary.verification.improved}건 · 악화 ${summary.verification.worsened}건)` : "미측정"],
+        ]}
+        note="검증이 실제로 오류를 줄이는지 초안과 최종 답을 모두 채점해 측정한다. 검증이 답을 악화시킨 셀도 그대로 기록된다." />
       <DataTable title="9개 차원 평균 점수 (채점자 기록분만, 0~5)"
         columns={["차원", ...summary.systems.map((s) => s.system)]}
         rows={(summary.systems[0]?.avgScores ?? []).map((dim, i) => [
@@ -468,27 +496,49 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
         note="자동 실험은 수학적 정확성과 데이터 활용만 자동 점수화한다. 나머지 차원은 채점자가 아래 양식으로 기록한다." />
 
       <div className="mt-6 border border-[var(--border)] bg-[var(--surface)] px-4 py-4">
-        <h4 className="text-sm font-bold">A~E 실험 실행 (숫자 평가 문제, 자동 채점)</h4>
+        <h4 className="text-sm font-bold">V2 벤치마크: 독립 문제 생성 → 동일 조건 A~E 실행</h4>
         <p className="meta-text mt-1">
-          같은 모델이 동일 문제를 다섯 구성으로 풀고, 숫자 답을 저장 데이터에서 계산한 기대값과 대조한다.
-          E는 검증 체크리스트와 수정 단계를 거친다. 모델 호출이 문제×시스템만큼 발생한다.
+          시드로 매개변수화된 평가 문제를 새로 생성한다. 기존 평가·개발 문제와 조합이 겹치면 제외하고,
+          기대값은 도구로 계산해 비공개로 동결한다. 다섯 시스템은 같은 질문·답변 형식·단계 예산을 받고
+          데이터 맥락(B), 도구 선택·실행(C), 기억 검색(D), 검증 단계(E)만 다르다.
+          C부터는 모델이 분석 도구를 직접 고른다. 모델 호출이 문제×시스템만큼 발생한다.
         </p>
         <div className="mt-3 flex flex-wrap items-end gap-2">
+          <label className={`${labelClass} min-w-40`}>생성 시드 (새 숫자 = 새 문제)
+            <input aria-label="벤치마크 생성 시드" inputMode="numeric" className={inputClass} value={seed}
+              onChange={(e) => setSeed(e.target.value)} {...FIELDS.prepareBenchmarkSet.seed}
+              placeholder="예: 20261214" />
+          </label>
+          <button type="button" disabled={prepare.isPending || experiment.isPending}
+            onClick={() => {
+              if (!seed.trim() || !Number.isInteger(Number(seed)) || Number(seed) < 1) {
+                setFormError("생성 시드는 1 이상의 정수여야 합니다.");
+                return;
+              }
+              setFormError("");
+              prepare.mutate();
+            }}
+            className="border border-[var(--border-strong)] px-4 py-2.5 text-sm font-semibold disabled:opacity-50">
+            {prepare.isPending ? "문제 생성 중…" : "독립 평가 문제 6개 생성"}
+          </button>
           <label className={`${labelClass} min-w-56 flex-1`}>실행 라벨
             <input aria-label="벤치마크 실행 라벨" className={inputClass} value={runLabel}
-              onChange={(e) => setRunLabel(e.target.value)} {...FIELDS.runBenchmarkExperiment.runLabel}
-              placeholder="예: 2026-12-13 1차 실험" />
+              onChange={(e) => setRunLabel(e.target.value)} {...FIELDS.runBenchmarkCell.runLabel}
+              placeholder="예: V2 1차 실험" />
           </label>
-          <button type="button" disabled={experiment.isPending}
+          <button type="button" disabled={experiment.isPending || prepare.isPending}
             onClick={() => {
               if (!runLabel.trim()) { setFormError("실행 라벨을 입력하세요."); return; }
               setFormError("");
               experiment.mutate();
             }}
             className="bg-[var(--text)] px-4 py-2.5 text-sm font-bold text-[var(--bg)] disabled:opacity-50">
-            {experiment.isPending ? "실험 실행 중…" : "A~E 실험 실행"}
+            {experiment.isPending ? "실험 실행 중…" : "A~E 동일 조건 실행"}
           </button>
         </div>
+        {preparedIds.length > 0 && (
+          <p className="meta-text mt-2">생성된 문제: {preparedIds.join(", ")}</p>
+        )}
       </div>
 
       <div className="mt-6 grid gap-x-10 gap-y-6 lg:grid-cols-2">
@@ -530,13 +580,18 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
               <details key={r.id} className="border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
                 <summary className="text-sm font-bold leading-relaxed">
                   {r.runLabel} · {r.problemId} · 시스템 {r.system}
+                  <span className="ml-2"><Badge>{r.protocol === "v2" ? "V2" : "기존 템플릿"}</Badge></span>
                   {r.numericCorrect !== null && (
                     <span className="ml-2"><Badge tone={r.numericCorrect ? "ok" : "bad"}>
                       {r.numericCorrect ? "숫자 정답" : "숫자 오답"}
                     </Badge></span>
                   )}
                   <span className="meta-text mt-0.5 block font-medium">
-                    숫자 답 {r.numericAnswer ?? "없음"} · 기대값 {r.expectedValue ?? "—"} · {fmtKstFull(r.createdAt)} 한국 시간
+                    숫자 답 {r.numericAnswer ?? "없음"} · 기대값 {r.expectedValue ?? "—"}
+                    {r.draftNumericAnswer !== null && r.draftNumericAnswer !== r.numericAnswer
+                      ? ` · 초안 ${r.draftNumericAnswer} → 검증 후 ${r.numericAnswer ?? "없음"}` : ""}
+                    {r.toolCalls !== null ? ` · 도구 ${r.toolCalls}회` : ""}
+                    {" · "}{fmtKstFull(r.createdAt)} 한국 시간
                   </span>
                 </summary>
                 <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed">{r.answer}</p>
