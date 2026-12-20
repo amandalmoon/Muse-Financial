@@ -34,6 +34,7 @@ deriveBillStage,
 easternToUtcIso,
 markProviderAttempt,
 recordProviderOutcome,
+  cleanErrorText,
 runProvider,
 saveCalendarEvents,
 saveSeries,
@@ -47,22 +48,74 @@ type ProviderRunResult,
 } from "./providers";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
-import { appendCheckpoint, createHistoryActions, loadNormalizedFinancials, setBackfillJob } from "./history";
+import {
+  collectFinancialsBatch,
+  createHistoryActions,
+  loadNormalizedFinancials,
+  markBackfillChunkDone,
+  recordBackfillChunkFailure,
+} from "./history";
 import { createResearchActions } from "./research";
 import { createInstituteActions } from "./institute";
 import { createIntelligenceActions } from "./intelligence";
 import { createAgentActions } from "./agent";
+import { createEmpiricalActions } from "./empirical";
+import { createUniverseActions } from "./universe";
+import { createAlertActions } from "./alerts";
+import { createTerminalActions } from "./terminal";
+import {
+  createPractitionerActions,
+  createPractitionerMarketActions,
+} from "./practitioner";
+import { createOptimizationActions } from "./optimization";
 
-// Ticker → CIK verified against SEC's company_tickers.json during the build
-// (AAPL 320193, NVDA 1045810, MSFT 789019). Company names are NOT hardcoded:
-// they come from each submissions payload and are stored on refresh.
-const COMPANIES = [
+// Core tracked companies. Ticker → CIK verified against SEC's
+// company_tickers.json during the build (AAPL 320193, NVDA 1045810,
+// MSFT 789019). These are only the always-tracked seed: filings
+// collection is generic — any watchlist or top-500 constituent ticker
+// resolves its CIK from stored rows (resolveSecCompanies below).
+// Company names are NOT hardcoded: they come from each submissions
+// payload and are stored on refresh.
+const CORE_COMPANIES: Company[] = [
   { ticker: "AAPL", cik: "0000320193" },
   { ticker: "NVDA", cik: "0001045810" },
   { ticker: "MSFT", cik: "0000789019" },
-] as const;
+];
 
-type Company = (typeof COMPANIES)[number];
+interface Company {
+  ticker: string;
+  cik: string;
+}
+
+// Generic SEC target resolution, shared by the scheduled SEC job, the
+// manual refresh action and backfill. With a ticker: that company only
+// (core, previously stored, or top-500 constituent CIK). Without: the
+// core companies plus every watchlist ticker whose CIK is known.
+async function resolveSecCompanies(ctx: Ctx, ticker?: string): Promise<Company[]> {
+  const db = ctx.db<typeof schema>();
+  const byTicker = new Map<string, Company>(CORE_COMPANIES.map((c) => [c.ticker, c]));
+  const [stored, universe, watch] = await Promise.all([
+    db.select().from(schema.companies),
+    db.select().from(schema.universeMembers),
+    db.select().from(schema.watchlist),
+  ]);
+  for (const row of stored) byTicker.set(row.ticker, { ticker: row.ticker, cik: row.cik.padStart(10, "0") });
+  for (const member of universe) {
+    if (member.cik && !byTicker.has(member.symbol)) {
+      byTicker.set(member.symbol, { ticker: member.symbol, cik: member.cik.padStart(10, "0") });
+    }
+  }
+  if (ticker) {
+    const found = byTicker.get(ticker.trim().toUpperCase());
+    return found ? [found] : [];
+  }
+  const targets = new Map(CORE_COMPANIES.map((c) => [c.ticker, c]));
+  for (const row of watch) {
+    const found = byTicker.get(row.ticker);
+    if (found) targets.set(found.ticker, found);
+  }
+  return [...targets.values()];
+}
 
 // Filings are collected by period (last 10 years), not by count: the old
 // latest-120 cap covered only weeks for Form-4-heavy issuers.
@@ -208,9 +261,10 @@ type IndicatorSummary = z.infer<typeof indicatorSummarySchema>;
 async function loadIndicatorSummaries(ctx: Ctx): Promise<IndicatorSummary[]> {
   const db = ctx.db<typeof schema>();
   const seriesRows = await db.select().from(schema.indicatorSeries);
-  // Only the most recent 450 observations per series are needed for
-  // latest/change/YoY/sparkline; full history stays in the table for
-  // historical analysis instead of being loaded on every dashboard read.
+  // Only the most recent 120 observations per series are needed for
+  // latest/change/YoY (weekly YoY needs 53) and a 45-point sparkline;
+  // full history stays in the table for historical analysis instead of
+  // being loaded on every dashboard read.
   const obsRows = await db.all<{
     series_pk: string;
     period_date: string;
@@ -221,7 +275,7 @@ async function loadIndicatorSummaries(ctx: Ctx): Promise<IndicatorSummary[]> {
       SELECT series_pk, period_date, period_label, value,
              ROW_NUMBER() OVER (PARTITION BY series_pk ORDER BY period_date DESC) AS rn
       FROM indicator_observations
-    ) WHERE rn <= 450 ORDER BY period_date DESC
+    ) WHERE rn <= 120 ORDER BY period_date DESC
   `);
   const bySeries = new Map<string, { periodDate: string; periodLabel: string; value: number }[]>();
   for (const row of obsRows) {
@@ -260,7 +314,7 @@ async function loadIndicatorSummaries(ctx: Ctx): Promise<IndicatorSummary[]> {
           ? ((latest.value - yoyBase.value) / Math.abs(yoyBase.value)) * 100
           : null,
       spark: obs
-        .slice(0, 90)
+        .slice(0, 45)
         .reverse()
         .map((o) => ({ date: o.periodDate, value: o.value })),
       updatedAt: stored?.updatedAt?.toISOString() ?? null,
@@ -310,10 +364,20 @@ async function loadQuotes(ctx: Ctx) {
   // Nasdaq daily bars (price_history) backfill symbols whose quote
   // history channel is empty — notably DIA. Price return only; the
   // dividend-adjusted series is not provided and never synthesized.
-  const priceRows = await db
-    .select()
-    .from(schema.priceHistory)
-    .orderBy(schema.priceHistory.date);
+  // Only the tracked quote symbols' most recent 120 bars: selecting the
+  // whole price_history table (1.26M rows incl. the top-500 universe)
+  // here was the dashboard's main loading bottleneck (2026-12-17 audit).
+  const symbols = rows.map((r) => r.symbol);
+  const priceRows = symbols.length === 0 ? [] : await db.all<{
+    symbol: string; date: string; close: number;
+  }>(sql`
+    SELECT symbol, date, close FROM (
+      SELECT symbol, date, close,
+             ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
+      FROM price_history
+      WHERE symbol IN (${sql.join(symbols.map((sym) => sql`${sym}`), sql`, `)})
+    ) WHERE rn <= 120 ORDER BY date
+  `);
   const barsBySymbol = new Map<string, { date: string; close: number }[]>();
   for (const bar of priceRows) {
     const list = barsBySymbol.get(bar.symbol) ?? [];
@@ -826,7 +890,7 @@ type JobKey =
 const JOB_DEFS: {
   key: JobKey; labelKo: string; cadenceKo: string; scheduleKo: string; callsKo: string;
 }[] = [
-  { key: "quotes", labelKo: "주식·ETF 시세 (Finnhub)", cadenceKo: "미국 정규장 중 5분, 마감 직후 최종 1회", scheduleKo: "fm-quotes-5m · 5분 간격 확인", callsKo: "실행당 약 26회 (종목 24 + 장 상태 + 실적 1), 분당 60회 한도 내" },
+  { key: "quotes", labelKo: "주식·ETF 시세 (Finnhub) · 상위 500종목 일봉 (Nasdaq)", cadenceKo: "미국 정규장 중 5분, 마감 직후 최종 1회 (상위 500종목 일봉·구성종목 목록은 마감 수집에 포함)", scheduleKo: "fm-quotes-5m · 5분 간격 확인", callsKo: "Finnhub 실행당 약 26회 (종목 24 + 장 상태 + 실적 1), 분당 60회 한도 내. 마감 시 Nasdaq 일봉 추적 24종목 + 상위 500종목(소급 중에는 60종목씩, 완료 후 최근 45일 전 종목)" },
   { key: "news", labelKo: "주요 뉴스 수집·검증·편집", cadenceKo: "장중 1시간 · 장외 3시간 · 휴장일 4시간, 지표 발표·마감 시 별도", scheduleKo: "fm-news-hourly · 1시간 간격 확인", callsKo: "에이전트 작업 1회 (탐색·검증·편집·감사), 새 사실 없으면 기사 생성 안 함" },
   { key: "fed-rss", labelKo: "연준 RSS", cadenceKo: "30분", scheduleKo: "fm-ops-30m · 30분 간격 확인", callsKo: "실행당 3회 (RSS 2 + FOMC 일정 페이지)" },
   { key: "politics", labelKo: "정치·입법 (Congress.gov·Federal Register)", cadenceKo: "2시간", scheduleKo: "fm-ops-30m · 30분 간격 확인 후 2시간 게이트", callsKo: "실행당 약 133회 (Congress 약 130 + Federal Register 3)" },
@@ -834,7 +898,7 @@ const JOB_DEFS: {
   { key: "quality-audit", labelKo: "데이터 품질 감사", cadenceKo: "하루 1회", scheduleKo: "fm-ops-30m · 하루 1회 게이트", callsKo: "외부 호출 없음 (저장 데이터 점검)" },
   { key: "fred", labelKo: "FRED 금융지표", cadenceKo: "하루 최대 2회 (동부 09:00·17:00 이후)", scheduleKo: "fm-releases-15m · 15분 간격 확인", callsKo: "실행당 30회 (시리즈별), 수동 실행도 일일 횟수에 포함" },
   { key: "releases", labelKo: "BEA·BLS 공식 발표 수집", cadenceKo: "공식 발표 일정 기반 (발표 5분 후)", scheduleKo: "fm-releases-15m · 15분 간격 확인", callsKo: "BLS 실행당 1회, BEA 실행당 4회 (발표일에만)" },
-  { key: "sec", labelKo: "SEC 공시", cadenceKo: "평일 30분 (실제 연락 이메일 입력 전 비활성화)", scheduleKo: "fm-ops-30m · 30분 간격 확인 후 게이트", callsKo: "실행당 3회 (기업별), SEC 초당 10회 한도 내 간격 호출" },
+  { key: "sec", labelKo: "SEC 공시", cadenceKo: "평일 30분 (실제 연락 이메일 입력 전 비활성화)", scheduleKo: "fm-ops-30m · 30분 간격 확인 후 게이트", callsKo: "실행당 핵심·관심 기업 공시 + 상위 500종목 재무 10개 기업, SEC 초당 10회 한도 내 간격 호출" },
   { key: "weekly", labelKo: "주간 종합 분석", cadenceKo: "일요일 한국 시간 오후 6시", scheduleKo: "fm-weekly-sun · 매주 일요일 18:00 KST", callsKo: "저장 데이터 스냅샷 + 서술 에이전트 작업 1회" },
 ];
 
@@ -1042,13 +1106,24 @@ async function finishOperationRun(
     status: ok ? "succeeded" : "failed", finishedAt: new Date(),
     summary: opts.summary ?? null, inserted: opts.inserted ?? null,
     updated: opts.updated ?? null, excluded: opts.excluded ?? null,
-    error: opts.error ? opts.error.slice(0, 400) : null,
+    error: opts.error ? cleanErrorText(opts.error) : null,
     detailJson: opts.detail !== undefined ? JSON.stringify(opts.detail).slice(0, 8000) : null,
   }).where(eq(schema.operationRuns.id, runId));
   const state = await ensureJobState(ctx, key);
   if (ok) {
     await db.update(schema.operationJobState).set({
       consecutiveFailures: 0, autoPaused: false, pausedUntil: null, updatedAt: new Date(),
+    }).where(eq(schema.operationJobState.jobKey, key));
+  } else if (/used all your credits|크레딧/i.test(opts.error ?? "")) {
+    // Credit exhaustion at agent-task start is not a provider failure:
+    // quotes/news auto-paused in Dec 2026 purely because credits ran
+    // out, then stayed paused after refill. Back off for an hour
+    // without counting toward auto-pause, so collection resumes on its
+    // own once credits are available again.
+    await db.update(schema.operationJobState).set({
+      autoPaused: false,
+      pausedUntil: new Date(Date.now() + 3600_000),
+      updatedAt: new Date(),
     }).where(eq(schema.operationJobState.jobKey, key));
   } else {
     const failures = state.consecutiveFailures + 1;
@@ -1062,7 +1137,7 @@ async function finishOperationRun(
   }
 }
 // Ingest actions finish the running operation run for their job. When no
-// run is open (bootstrap, older manual path), the ingest itself is
+// run is open (initial load, older manual path), the ingest itself is
 // recorded so call volume and outcomes stay complete.
 async function finishLatestOperationRun(
   ctx: Ctx, keys: JobKey[], ok: boolean,
@@ -1412,13 +1487,31 @@ async function runSecJob(ctx: Ctx, trigger: string, opts: { force?: boolean } = 
   }
   const since = await minutesSinceLastRun(ctx, "sec");
   if (!opts.force && since !== null && since < 25) return opsSkip("sec", "SEC 평일 30분 간격이 지나지 않았습니다.");
-  const runId = await startOperationRun(ctx, "sec", trigger, { apiCalls: 3, summary: "SEC 공시 수집" });
-  const result = await refreshCompanies(ctx, [...COMPANIES], false);
-  await finishOperationRun(ctx, runId, "sec", result.ok, {
-    summary: result.ok ? "SEC 공시 수집 완료" : "SEC 공시 수집 일부 실패 (기존 공시 유지)",
-    error: result.ok ? null : "기업별 실패 사유는 호출 기록 참조",
+  const companies = await resolveSecCompanies(ctx);
+  const runId = await startOperationRun(ctx, "sec", trigger, { apiCalls: companies.length + 10, summary: "SEC 공시·재무 수집" });
+  const result = await refreshCompanies(ctx, companies, false);
+  // Financials are not limited to the core/watchlist filings targets:
+  // each SEC run also collects the next 10 listed-equity companies' XBRL
+  // facts grade-first (core, extended, watch, excluded; never-collected
+  // first), so the full listed universe is covered over time and then
+  // kept fresh stalest-first within grade priority.
+  let finNote = "";
+  let finOk = true;
+  try {
+    const fin = await collectFinancialsBatch(ctx, email, 10);
+    finOk = fin.failures.length === 0;
+    finNote = ` 재무 ${fin.attempted}개 기업 ${fin.total.toLocaleString("ko-KR")}건 (보유 ${fin.withFinancials}/${fin.memberCount})`;
+    if (!finOk) finNote += `, 실패 ${fin.failures.length}건`;
+  } catch (error) {
+    finOk = false;
+    finNote = ` 재무 배치 실패: ${error instanceof Error ? error.message : String(error)}`.slice(0, 160);
+  }
+  const ok = result.ok && finOk;
+  await finishOperationRun(ctx, runId, "sec", ok, {
+    summary: `${result.ok ? "SEC 공시 수집 완료" : "SEC 공시 수집 일부 실패 (기존 공시 유지)"}.${finNote}`,
+    error: ok ? null : "기업별 실패 사유는 호출 기록·재무 커버리지 참조",
   });
-  return { jobKey: "sec", ok: result.ok, skipped: false, message: result.ok ? "SEC 공시를 수집했습니다." : "SEC 수집 일부 실패, 기존 공시는 유지됩니다.", runId };
+  return { jobKey: "sec", ok, skipped: false, message: `${result.ok ? "SEC 공시를 수집했습니다." : "SEC 수집 일부 실패, 기존 공시는 유지됩니다."}${finNote}`, runId };
 }
 
 // --- Quality audit & evaluation (stored records only) ---
@@ -1524,7 +1617,7 @@ async function computeQualityAudit(ctx: Ctx): Promise<{ checks: AuditCheck[]; me
     const parts: string[] = [];
     let xbrlOk = true;
     let conflictTotal = 0;
-    for (const company of COMPANIES) {
+    for (const company of CORE_COMPANIES) {
       const { metrics } = await loadNormalizedFinancials(ctx, company.ticker);
       const revenue = metrics.find((m) => m.id === "revenue");
       conflictTotal += metrics.reduce((n, m) => n + m.audit.conflicts.length, 0);
@@ -1756,34 +1849,64 @@ async function runJobByKey(ctx: Ctx, key: JobKey, trigger: string, force: boolea
   }
 }
 
+
+// Summarizes zod validation issues (path + code, never payload values)
+// so a format rejection is diagnosable from the run log alone. The Dec
+// 2026 FRED outage was exactly this: the catalog grew to 86 series
+// while the ingest schema capped the series array at 80, and the log
+// only said "형식이 예상과 다릅니다".
+function formatIssueDetail(error: { issues: { path: PropertyKey[]; code: string }[] }): string {
+  const parts = error.issues.slice(0, 3).map((issue) =>
+    `${issue.path.map(String).join(".") || "(root)"}: ${issue.code}`);
+  return parts.length ? ` (${parts.join(", ")})` : "";
+}
+
 export const Actions = {
   ...createResearchActions(),
   ...createInstituteActions(),
   ...createIntelligenceActions(),
   ...createAgentActions(),
+  ...createEmpiricalActions(),
+  ...createUniverseActions({
+    readContactEmail: (ctx) => readContactEmail(ctx),
+    defaultContactEmail: DEFAULT_CONTACT_EMAIL,
+  }),
+  ...createAlertActions({ marketState: () => marketState() }),
+  ...createTerminalActions(),
+  ...createPractitionerActions(),
+  ...createPractitionerMarketActions(),
+  ...createOptimizationActions(),
   ...createHistoryActions({
     readContactEmail: (ctx) => readContactEmail(ctx),
     refreshSecFilings: async (ctx) => {
-      await refreshCompanies(ctx, [...COMPANIES], false);
+      await refreshCompanies(ctx, await resolveSecCompanies(ctx), false);
     },
     defaultContactEmail: DEFAULT_CONTACT_EMAIL,
   }),
   getState: defineAction({
     description:
-      "Returns the stored SEC filings for AAPL, NVDA and MSFT, per-company connection/save state, the recent API call log, and refresh status. Reads only local storage; never calls SEC.",
-    request: z.object({}),
+      "Returns stored SEC filings and per-company connection/save state for every tracked company (core, watchlist and any company collected on demand), the recent API call log, and refresh status. Pass ticker to return only that company's recent filings. Reads only local storage; never calls SEC.",
+    request: z.object({ ticker: z.string().trim().min(1).max(12).optional() }),
     response: stateResponse,
-    async handler(ctx): Promise<z.infer<typeof stateResponse>> {
+    async handler(ctx, args): Promise<z.infer<typeof stateResponse>> {
       const db = ctx.db<typeof schema>();
+      const onlyTicker = args.ticker?.toUpperCase();
       const [companyRows, filingRows, filingCounts, logRows, contactEmail, status] = await Promise.all([
         db.select().from(schema.companies),
+        onlyTicker
+          ? db
+              .select()
+              .from(schema.filings)
+              .where(eq(schema.filings.ticker, onlyTicker))
+              .orderBy(desc(schema.filings.acceptanceDatetime), desc(schema.filings.filingDate), desc(schema.filings.id))
+              .limit(60)
+          : db
+              .select()
+              .from(schema.filings)
+              .orderBy(desc(schema.filings.acceptanceDatetime), desc(schema.filings.filingDate), desc(schema.filings.id))
+              .limit(360),
         db
-          .select()
-          .from(schema.filings)
-          .orderBy(desc(schema.filings.acceptanceDatetime), desc(schema.filings.filingDate), desc(schema.filings.id))
-          .limit(360),
-        db
-          .select({ ticker: schema.filings.ticker, n: sql<number>`count(*)`, oldest: sql<string>`min(${schema.filings.filingDate})` })
+          .select({ ticker: schema.filings.ticker, n: sql<number>`count(*)`, latest: sql<string>`max(${schema.filings.filingDate})` })
           .from(schema.filings)
           .groupBy(schema.filings.ticker),
         db.select().from(schema.fetchLogs).orderBy(desc(schema.fetchLogs.id)).limit(LOGS_SHOWN),
@@ -1791,7 +1914,11 @@ export const Actions = {
         refreshStatus(ctx, REFRESH_KEY),
       ]);
 
-      const companies = COMPANIES.map((company) => {
+      // Core seed first, then every other stored company — the list is
+      // whatever has actually been collected, not a fixed trio.
+      const known = new Map<string, Company>(CORE_COMPANIES.map((c) => [c.ticker, c]));
+      for (const row of companyRows) known.set(row.ticker, { ticker: row.ticker, cik: row.cik });
+      const companies = [...known.values()].map((company) => {
         const stored = companyRows.find((row) => row.ticker === company.ticker);
         const own = filingRows.filter((row) => row.ticker === company.ticker);
         const lastLog = logRows.find((row) => row.ticker === company.ticker);
@@ -1802,7 +1929,7 @@ export const Actions = {
           exchanges: parseStringArray(stored?.exchanges ?? null),
           sicDescription: stored?.sicDescription ?? null,
           storedCount: Number(filingCounts.find((c) => c.ticker === company.ticker)?.n ?? own.length),
-          latestFilingDate: own[0]?.filingDate ?? null,
+          latestFilingDate: filingCounts.find((c) => c.ticker === company.ticker)?.latest ?? own[0]?.filingDate ?? null,
           lastFetchedAt: stored?.lastFetchedAt?.toISOString() ?? null,
           lastCall: lastLog
             ? {
@@ -1849,14 +1976,18 @@ export const Actions = {
 
   refreshFilings: defineAction({
     description:
-      "Calls the SEC EDGAR submissions API for AAPL, NVDA and MSFT (server-side, declared User-Agent, spaced under SEC's 10 req/s limit), logs each HTTP status and call time, and replaces stored filings per company only where the call succeeded.",
-    request: z.object({}),
+      "Calls the SEC EDGAR submissions API (server-side, declared User-Agent, spaced under SEC's 10 req/s limit), logs each HTTP status and call time, and replaces stored filings per company only where the call succeeded. With ticker: that one company (core, watchlist or any top-500 constituent). Without: core plus watchlist companies.",
+    request: z.object({ ticker: z.string().trim().min(1).max(12).optional() }),
     response: refreshResponse,
-    async handler(ctx): Promise<z.infer<typeof refreshResponse>> {
+    async handler(ctx, args): Promise<z.infer<typeof refreshResponse>> {
+      const companies = await resolveSecCompanies(ctx, args.ticker);
+      if (companies.length === 0) {
+        throw new Error(`${args.ticker?.toUpperCase() ?? ""}: CIK를 찾지 못했습니다. 상위 500종목 목록에 있는 티커인지 확인하세요.`);
+      }
       const runId = await startOperationRun(ctx, "sec", "manual", {
-        apiCalls: 3, summary: "SEC 공시 수동 새로고침",
+        apiCalls: companies.length, summary: "SEC 공시 수동 새로고침",
       });
-      const result = await refreshCompanies(ctx, [...COMPANIES], false);
+      const result = await refreshCompanies(ctx, companies, args.ticker !== undefined);
       await finishOperationRun(ctx, runId, "sec", result.ok, {
         summary: result.ok ? "SEC 공시 수동 수집 완료" : "SEC 공시 수동 수집 일부 실패 (기존 공시 유지)",
         error: result.ok ? null : "기업별 실패 사유는 호출 기록 참조",
@@ -1866,18 +1997,6 @@ export const Actions = {
     },
   }),
 
-  refreshOne: defineAction({
-    description:
-      "Re-calls the SEC EDGAR submissions API for one ticker and replaces its stored filings on success; on failure the stored filings are kept and the attempt is logged.",
-    request: z.object({ ticker: z.enum(["AAPL", "NVDA", "MSFT"]) }),
-    response: refreshResponse,
-    async handler(ctx, args): Promise<z.infer<typeof refreshResponse>> {
-      const company = COMPANIES.find((c) => c.ticker === args.ticker) ?? COMPANIES[0];
-      const result = await refreshCompanies(ctx, [company], true);
-      ctx.invalidateQueries();
-      return result;
-    },
-  }),
 
   setContactEmail: defineAction({
     description:
@@ -1940,8 +2059,8 @@ export const Actions = {
             .select()
             .from(schema.newsEvents)
             .orderBy(desc(schema.newsEvents.updatedAt))
-            .limit(60),
-          db.select({ id: schema.newsEvents.id }).from(schema.newsEvents),
+            .limit(30),
+          db.all<{ n: number }>(sql`SELECT count(*) AS n FROM news_events`),
           loadIndicatorSummaries(ctx),
           loadQuotes(ctx),
           db
@@ -1960,7 +2079,7 @@ export const Actions = {
       const majorForms = new Set(["10-K", "10-Q", "8-K", "DEF 14A", "20-F", "6-K", "S-1"]);
       return {
         news: await loadNewsItems(ctx, newsRows),
-        newsTotal: allNews.length,
+        newsTotal: Number(allNews[0]?.n ?? 0),
         indicators,
         quotes,
         policy: policyRows.map(toPolicyEvent),
@@ -2341,7 +2460,7 @@ export const Actions = {
     description:
       "Re-calls one data provider's official source now and stores the result (FRED/BEA through their Secure Vault connectors); on failure the last good data is kept and the error is logged.",
     request: z.object({
-      provider: z.enum(["bls", "fred", "treasury", "fedreg", "fedrss", "quotes", "congress", "bea", "calendar", "finnhub", "nasdaq"]),
+      provider: z.enum(["bls", "fred", "treasury", "fedreg", "fedrss", "quotes", "congress", "bea", "calendar", "finnhub", "nasdaq", "fred-vintages"]),
       force: z.boolean().default(true),
     }),
     response: z.object({ result: providerRunSchema }),
@@ -2351,16 +2470,16 @@ export const Actions = {
       const jobByProvider: Record<string, JobKey> = {
         bls: "releases", fred: "fred", treasury: "calendar", fedreg: "politics",
         fedrss: "fed-rss", quotes: "quotes", congress: "politics", bea: "releases",
-        calendar: "calendar", finnhub: "quotes", nasdaq: "quotes",
+        calendar: "calendar", finnhub: "quotes", nasdaq: "quotes", "fred-vintages": "fred",
       };
       const jobKey = jobByProvider[args.provider] ?? "calendar";
-      const connector = ["fred", "bea", "congress", "finnhub"].includes(args.provider);
+      const connector = ["fred", "bea", "congress", "finnhub", "fred-vintages"].includes(args.provider);
       const runId = await startOperationRun(ctx, jobKey, "manual", {
         agentTasks: connector || args.provider === "calendar" ? 1 : 0,
         summary: `${args.provider} 수동 새로고침`,
       });
       let result: ProviderRunResult;
-      if (args.provider === "fred" || args.provider === "bea" || args.provider === "congress" || args.provider === "finnhub") {
+      if (args.provider === "fred" || args.provider === "bea" || args.provider === "congress" || args.provider === "finnhub" || args.provider === "fred-vintages") {
         result = await startConnectorRefresh(ctx, args.provider);
         if (!result.ok) {
           await finishOperationRun(ctx, runId, jobKey, false, {
@@ -2419,6 +2538,10 @@ export const Actions = {
         .limit(1);
       const startedAt = statusRows[0]?.lastAttemptAt ?? new Date();
       const fail = async (error: string, httpStatus: number | null): Promise<ProviderRunResult> => {
+        if (args.backfillJob && args.chunkLabel) {
+          await recordBackfillChunkFailure(ctx, args.backfillJob, provider, args.chunkLabel, error)
+            .catch(() => undefined);
+        }
         await recordProviderOutcome(ctx, provider, {
           endpoint,
           httpStatus,
@@ -2465,12 +2588,15 @@ export const Actions = {
                     .max(60000),
                 }),
               )
-              .max(80),
-            failures: z.array(z.string().max(300)).max(80),
+              // The catalog holds 86 FRED series; this cap must stay
+              // above the catalog size or routine collection (which
+              // sends every series in one file) is rejected wholesale.
+              .max(200),
+            failures: z.array(z.string().max(300)).max(200),
           })
           .safeParse(payload);
         if (!parsed.success) {
-          return { result: await fail("FRED 수집 결과 형식이 예상과 다릅니다.", null) };
+          return { result: await fail(`FRED 수집 결과 형식이 예상과 다릅니다.${formatIssueDetail(parsed.error)}`, null) };
         }
         httpStatus = parsed.data.httpStatus;
         failures = parsed.data.failures;
@@ -2497,7 +2623,7 @@ export const Actions = {
           })
           .safeParse(payload);
         if (!parsed.success) {
-          return { result: await fail("BEA 수집 결과 형식이 예상과 다릅니다.", null) };
+          return { result: await fail(`BEA 수집 결과 형식이 예상과 다릅니다.${formatIssueDetail(parsed.error)}`, null) };
         }
         httpStatus = parsed.data.httpStatus;
         failures = parsed.data.failures;
@@ -2564,10 +2690,8 @@ export const Actions = {
         startedAt,
       });
       if (args.backfillJob && args.chunkLabel) {
-        await appendCheckpoint(ctx, args.backfillJob, provider, args.chunkLabel);
-        await setBackfillJob(ctx, args.backfillJob, provider, {
-          status: "running",
-          counts: { lastChunk: args.chunkLabel, lastChunkSaved: total, at: new Date().toISOString() },
+        await markBackfillChunkDone(ctx, args.backfillJob, provider, args.chunkLabel, {
+          total, failures,
         });
       }
       await finishLatestOperationRun(ctx, [provider === "fred" ? "fred" : "releases"], true, {
@@ -2822,10 +2946,33 @@ export const Actions = {
 
   refreshAllData: defineAction({
     description:
-      "Refreshes every connected data provider (BLS, FRED and BEA through their Secure Vault connectors, Treasury, Federal Register, Federal Reserve RSS, market quotes, SEC EDGAR, and Congress.gov when a key is configured). Each provider succeeds or fails independently; failures keep last good data.",
-    request: z.object({ force: z.boolean().default(true) }),
-    response: z.object({ results: z.array(providerRunSchema), secOk: z.boolean() }),
+      "The single full-collection entry point: refreshes every connected data provider (BLS, FRED and BEA through their Secure Vault connectors, Treasury, Federal Register, Federal Reserve RSS, market quotes, SEC EDGAR for core+watchlist companies, and Congress.gov). Each provider succeeds or fails independently; failures keep last good data. initial=true is the first-load variant: it also starts FRED release dates, ALFRED vintages and the schedule check, and starts verified-news collection when no news is stored or the last ingest is over 6 hours old.",
+    request: z.object({
+      force: z.boolean().default(true),
+      initial: z.boolean().default(false),
+    }),
+    response: z.object({
+      results: z.array(providerRunSchema),
+      secOk: z.boolean(),
+      newsStarted: z.boolean(),
+    }),
     async handler(ctx, args) {
+      // One full refresh starts four connector agent tasks; repeating it
+      // within minutes only burns credits (a root cause of the Dec 2026
+      // auto-pauses). Guard repeats for 5 minutes.
+      const lastRefreshAll = await readSettingValue(ctx, "refresh_all_last_at");
+      if (lastRefreshAll && Date.now() - new Date(lastRefreshAll).getTime() < 5 * 60_000) {
+        return {
+          results: [{
+            provider: "all" as unknown as ProviderId, ok: true, skipped: true,
+            httpStatus: null, itemCount: null, error: null,
+            message: "전체 새로고침을 5분 안에 이미 실행했습니다. 커넥터 수집이 끝나면 자동 반영됩니다.",
+          }],
+          secOk: true,
+          newsStarted: false,
+        };
+      }
+      await writeSettingValue(ctx, "refresh_all_last_at", new Date().toISOString());
       const base: ProviderId[] = ["bls", "treasury", "fedreg", "fedrss", "quotes", "calendar"];
       const [results, sec] = await Promise.all([
         Promise.all([
@@ -2834,39 +2981,33 @@ export const Actions = {
           startConnectorRefresh(ctx, "bea"),
           startConnectorRefresh(ctx, "congress"),
           startConnectorRefresh(ctx, "finnhub"),
+          ...(args.initial
+            ? [
+                startConnectorRefresh(ctx, "fred-releases"),
+                startConnectorRefresh(ctx, "fred-vintages"),
+                startScheduleRefresh(ctx),
+              ]
+            : []),
         ]),
-        refreshCompanies(ctx, [...COMPANIES], false),
+        resolveSecCompanies(ctx).then((companies) => refreshCompanies(ctx, companies, false)),
       ]);
+      let newsStarted = false;
+      if (args.initial) {
+        const lastIngest = await readSettingValue(ctx, "news_last_ingest_at");
+        const runRows = await ctx.db<typeof schema>()
+          .select({ id: schema.newsRuns.id }).from(schema.newsRuns).limit(1);
+        const stale =
+          !lastIngest ||
+          runRows.length === 0 ||
+          Date.now() - new Date(lastIngest).getTime() > 6 * 3600 * 1000;
+        if (stale) newsStarted = (await startNewsSpawn(ctx)).ok;
+      }
       ctx.invalidateQueries();
-      return { results, secOk: sec.ok };
+      return { results, secOk: sec.ok, newsStarted };
     },
   }),
 
-  simulateFailure: defineAction({
-    description:
-      "Runs a mock HTTP 500 failure drill for one provider through the same logging/status path, proving stored data is retained and the error surfaces. Does not call the real source.",
-    request: z.object({
-      provider: z.enum(["bls", "fred", "treasury", "fedreg", "fedrss", "quotes", "bea", "congress", "calendar", "finnhub"]),
-    }),
-    response: z.object({ result: providerRunSchema }),
-    async handler(ctx, args) {
-      const result = await runProvider(ctx, args.provider, { force: true, mockFailure: true });
-      ctx.invalidateQueries();
-      return { result };
-    },
-  }),
 
-  refreshNews: defineAction({
-    description:
-      "Starts the verified-news collection pipeline (discovery, claim-level verification, deduplication, Korean editing, quality audit) as a background agent task that writes results back through ingestNews. No article is created when there is no new fact.",
-    request: z.object({}),
-    response: z.object({ ok: z.boolean(), message: z.string() }),
-    async handler(ctx) {
-      const result = await runNewsJob(ctx, "manual", { force: true });
-      ctx.invalidateQueries();
-      return { ok: result.ok, message: result.message };
-    },
-  }),
 
   ingestNews: defineAction({
     description:
@@ -3060,31 +3201,6 @@ export const Actions = {
   }),
 
 
-  getQuoteSeries: defineAction({
-    description:
-      "Returns the full stored daily close history for one quote symbol (index ETF, sector ETF, macro ETF or watchlist ticker) for range/mode charting and download.",
-    request: z.object({ symbol: z.string().min(1).max(12) }),
-    response: z.object({
-      symbol: z.string(),
-      labelKo: z.string(),
-      points: z.array(z.object({ date: z.string(), value: z.number() })),
-    }),
-    async handler(ctx, args) {
-      const rows = await ctx
-        .db<typeof schema>()
-        .select()
-        .from(schema.quotes)
-        .where(eq(schema.quotes.symbol, args.symbol))
-        .limit(1);
-      const row = rows[0];
-      if (!row) throw new Error("해당 시세를 찾을 수 없습니다.");
-      return {
-        symbol: row.symbol,
-        labelKo: row.labelKo,
-        points: parseHistory(row.historyJson).map((h) => ({ date: h.date, value: h.close })),
-      };
-    },
-  }),
 
   getDataCatalog: defineAction({
     description:
@@ -3975,7 +4091,7 @@ export const Actions = {
         .safeParse(payload);
       if (!parsed.success) {
         return {
-          result: { provider: "fred", ok: false, skipped: false, httpStatus: null, itemCount: null, error: "빈티지 수집 결과 형식이 예상과 다릅니다.", message: null } as ProviderRunResult,
+          result: { provider: "fred", ok: false, skipped: false, httpStatus: null, itemCount: null, error: `빈티지 수집 결과 형식이 예상과 다릅니다.${formatIssueDetail(parsed.error)}`, message: null } as ProviderRunResult,
         };
       }
       const now = new Date();
@@ -4020,12 +4136,10 @@ export const Actions = {
         startedAt,
       });
       if (args.backfillJob && args.chunkLabel && total > 0) {
-        await appendCheckpoint(ctx, args.backfillJob, "fred", args.chunkLabel);
-        await setBackfillJob(ctx, args.backfillJob, "fred", {
-          status: parsed.data.failures.length ? "partial" : "succeeded",
-          finished: true,
+        await markBackfillChunkDone(ctx, args.backfillJob, "fred", args.chunkLabel, {
+          total,
+          failures: parsed.data.failures,
           counts: { vintageRows: total },
-          error: parsed.data.failures.join("; ") || null,
         });
       }
       ctx.invalidateQueries();
@@ -4040,17 +4154,6 @@ export const Actions = {
     },
   }),
 
-  refreshVintages: defineAction({
-    description:
-      "Starts ALFRED vintage-history collection for revised series (GDP, industrial production, retail sales, housing starts, M2, sentiment, jobless claims, Fed balance sheet, financial conditions) through the custom.fred connector.",
-    request: z.object({}),
-    response: z.object({ result: providerRunSchema }),
-    async handler(ctx) {
-      const result = await startConnectorRefresh(ctx, "fred-vintages");
-      ctx.invalidateQueries();
-      return { result };
-    },
-  }),
 
   getVintages: defineAction({
     description:
@@ -4336,158 +4439,6 @@ export const Actions = {
     },
   }),
 
-  getAcceptance: defineAction({
-    description:
-      "Live acceptance checks computed from stored data: news counts and verification mix, quote coverage, indicator coverage, bills by stage, upcoming calendar events, vintage coverage, bookmarks, and per-provider last success. Evidence for the V1.0 acceptance test, not a static claim.",
-    request: z.object({}),
-    response: z.object({
-      checks: z.array(
-        z.object({ label: z.string(), ok: z.boolean(), evidence: z.string() }),
-      ),
-    }),
-    async handler(ctx) {
-      const db = ctx.db<typeof schema>();
-      const [news, quotes, bills, calendar, vintages, filings, states, providers, newsRuns, gdpObs] = await Promise.all([
-        db.select().from(schema.newsEvents),
-        db.select().from(schema.quotes),
-        db.select().from(schema.bills),
-        db.select().from(schema.calendarEvents),
-        db.select({ seriesPk: schema.indicatorVintages.seriesPk }).from(schema.indicatorVintages),
-        db.select({ id: schema.filings.id }).from(schema.filings),
-        db.select().from(schema.userState),
-        loadProviderStatuses(ctx),
-        db.select().from(schema.newsRuns).orderBy(desc(schema.newsRuns.id)).limit(1),
-        db
-          .select()
-          .from(schema.indicatorObservations)
-          .where(
-            inArray(schema.indicatorObservations.seriesPk, [
-              "bea:GDP_GROWTH_Q",
-              "bea:GDP_CONTRIB_INVEST_Q",
-              "bea:GDP_CONTRIB_STRUCTURES_Q",
-              "bea:GDP_CONTRIB_EQUIP_Q",
-              "bea:GDP_CONTRIB_IP_Q",
-              "bea:GDP_CONTRIB_RESIDENTIAL_Q",
-              "bea:GDP_CONTRIB_INVENTORY_Q",
-            ]),
-          ),
-      ]);
-      const today = new Date().toISOString().slice(0, 10);
-      const upcoming = calendar.filter((c) => c.eventDate >= today);
-      const vintageSeries = new Set(vintages.map((v) => v.seriesPk));
-      const pricedQuotes = quotes.filter((q) => q.price !== null);
-      const categories = new Set(news.map((n) => n.category));
-      const stageCounts = bills.reduce<Record<string, number>>((acc, b) => {
-        acc[b.stage] = (acc[b.stage] ?? 0) + 1;
-        return acc;
-      }, {});
-      const lastRun = newsRuns[0];
-      const finnhubQuotes = quotes.filter((q) => q.source === "finnhub" && q.price !== null);
-      const dia = quotes.find((q) => q.symbol === "DIA");
-      const sectorQuotes = quotes.filter((q) => q.groupName === "sector" && q.price !== null);
-      const stockQuotes = quotes.filter(
-        (q) => (q.groupName === "stock" || q.groupName === "watchlist") && q.price !== null,
-      );
-      const earningsUpcoming = calendar.filter((c) => c.kind === "earnings" && c.eventDate >= today);
-      const gdpPeriod = gdpObs
-        .filter((row) => row.seriesPk === "bea:GDP_GROWTH_Q")
-        .sort((a, b) => a.periodDate.localeCompare(b.periodDate))
-        .at(-1);
-      const gdpValue = (seriesPk: string) =>
-        gdpPeriod
-          ? (gdpObs.find((row) => row.seriesPk === seriesPk && row.periodDate === gdpPeriod.periodDate)?.value ?? null)
-          : null;
-      const gdpDetailIds = [
-        "bea:GDP_CONTRIB_STRUCTURES_Q",
-        "bea:GDP_CONTRIB_EQUIP_Q",
-        "bea:GDP_CONTRIB_IP_Q",
-        "bea:GDP_CONTRIB_RESIDENTIAL_Q",
-        "bea:GDP_CONTRIB_INVENTORY_Q",
-      ];
-      const gdpDetailValues = gdpDetailIds.map(gdpValue);
-      const gdpInvestment = gdpValue("bea:GDP_CONTRIB_INVEST_Q");
-      const gdpDetailSum = gdpDetailValues.every((value) => value !== null)
-        ? gdpDetailValues.reduce((sum, value) => sum + (value ?? 0), 0)
-        : null;
-      const levelCounts = news.reduce<Record<string, number>>((acc, n) => {
-        acc[n.verificationLevel] = (acc[n.verificationLevel] ?? 0) + 1;
-        return acc;
-      }, {});
-      const checks = [
-        {
-          label: "오늘의 주요 뉴스 (검증 라벨 포함)",
-          ok: news.length > 0,
-          evidence: `저장 기사 ${news.length}건, 분야 ${categories.size}개 (${[...categories].join(", ") || "없음"}), 검증 수준 ${Object.entries(levelCounts).map(([k, v]) => `${k} ${v}`).join(" · ") || "없음"}`,
-        },
-        {
-          label: "뉴스 신규 수집 실행 기록 (신규·갱신·제외)",
-          ok: lastRun !== undefined,
-          evidence: lastRun
-            ? `마지막 수집 ${lastRun.finishedAt.toISOString()}: 신규 ${lastRun.inserted}건, 기존 사건 갱신 ${lastRun.updated}건, 출처 링크 없어 제외 ${lastRun.excluded}건, 저장 총 ${lastRun.totalAfter}건`
-            : "수집 실행 기록이 아직 없습니다. 뉴스 수집·검증을 실행하세요.",
-        },
-        {
-          label: "GDP 민간 국내투자 세부 기여도 합계 (구조물 포함)",
-          ok:
-            gdpDetailSum !== null &&
-            gdpInvestment !== null &&
-            Math.abs(gdpDetailSum - gdpInvestment) < 0.005,
-          evidence:
-            gdpPeriod && gdpDetailSum !== null && gdpInvestment !== null
-              ? `${gdpPeriod.periodLabel} 구조물 ${gdpDetailValues[0]} + 설비 ${gdpDetailValues[1]} + 지식재산 ${gdpDetailValues[2]} + 주거 ${gdpDetailValues[3]} + 재고 ${gdpDetailValues[4]} = ${gdpDetailSum.toFixed(2)}%p, 민간 국내투자 총계 ${gdpInvestment.toFixed(2)}%p`
-              : "같은 분기의 비주거 구조물 기여도가 아직 저장되지 않았습니다. BEA 새로고침이 필요합니다.",
-        },
-        {
-          label: "Finnhub 시세 (ETF 대리지표·업종·개별 종목, DIA 포함)",
-          ok: finnhubQuotes.length >= 20 && dia?.price !== null && dia?.price !== undefined,
-          evidence: `Finnhub 현재가 ${finnhubQuotes.length}종목, DIA ${dia?.price ?? "미확보"} (다우존스 산업평균 추종 ETF 가격, 지수 수준 아님), 업종 ETF ${sectorQuotes.length}/11, 개별 종목 ${stockQuotes.length}종목 (${stockQuotes.map((q) => q.symbol).join(", ") || "없음"})`,
-        },
-        {
-          label: "실적 캘린더 (Finnhub 일정·EPS 예상)",
-          ok: earningsUpcoming.length > 0,
-          evidence: `다가오는 실적 일정 ${earningsUpcoming.length}건 (Finnhub ${earningsUpcoming.filter((c) => c.source === "finnhub").length}건, EPS 예상 포함 ${earningsUpcoming.filter((c) => c.consensusValue !== null).length}건). 벤더 일정이라 IR 확정 전에는 미확정으로 표시`,
-        },
-        {
-          label: "미국 증시 상황 (지수 대리지표·업종 ETF)",
-          ok: pricedQuotes.length >= 10,
-          evidence: `시세 ${pricedQuotes.length}/${quotes.length}종목 확보${quotes.filter((q) => q.price === null).length ? `, 미확보: ${quotes.filter((q) => q.price === null).map((q) => q.symbol).join(", ")}` : ""}`,
-        },
-        {
-          label: "입법·정책 동향 (Congress.gov 법안 단계)",
-          ok: bills.length > 0,
-          evidence: `법안 ${bills.length}건, 단계 분포 ${Object.entries(stageCounts).map(([k, v]) => `${BILL_STAGE_LABELS[k as keyof typeof BILL_STAGE_LABELS] ?? k} ${v}`).join(" · ") || "없음"}`,
-        },
-        {
-          label: "관심 기업 공시 (SEC EDGAR)",
-          ok: filings.length > 0,
-          evidence: `공시 ${filings.length}건 저장`,
-        },
-        {
-          label: "발표 예정 지표·정치 일정 (캘린더)",
-          ok: upcoming.length > 0,
-          evidence: `예정 일정 ${upcoming.length}건 (출처: ${[...new Set(upcoming.map((c) => c.source))].join(", ") || "없음"})`,
-        },
-        {
-          label: "수정치 이력 (ALFRED 빈티지)",
-          ok: vintageSeries.size > 0,
-          evidence: `빈티지 시리즈 ${vintageSeries.size}개, 행 ${vintages.length}건`,
-        },
-        {
-          label: "사용자 상태 유지 (읽음·북마크)",
-          ok: true,
-          evidence: `읽음 ${states.filter((s) => s.read).length}건, 북마크 ${states.filter((s) => s.bookmarked).length}건이 DB에 저장됨`,
-        },
-        {
-          label: "제공처 연결 상태",
-          ok: providers.every((p) => p.lastSuccessAt !== null),
-          evidence: providers
-            .map((p) => `${p.provider}: ${p.lastSuccessAt ? "성공 기록 있음" : "성공 기록 없음"}${p.lastError ? ` (최근 오류: ${p.lastError.slice(0, 60)})` : ""}`)
-            .join(" / "),
-        },
-      ];
-      return { checks };
-    },
-  }),
 
   getOperations: defineAction({
     description:
@@ -4550,12 +4501,15 @@ export const Actions = {
         await Promise.all([
           db.select().from(schema.operationJobState),
           db.select().from(schema.operationRuns).orderBy(desc(schema.operationRuns.id)).limit(500),
-          db.select().from(schema.providerLogs),
+          db.select().from(schema.providerLogs)
+            .where(sql`${schema.providerLogs.calledAt} >= ${Date.now() - 7 * 24 * 3600_000}`),
           loadProviderStatuses(ctx),
           loadIndicatorSummaries(ctx),
           db.select().from(schema.quotes),
-          db.select().from(schema.bills),
-          db.select().from(schema.filings),
+          db.all<{ n: number; maxFetched: number | null }>(
+            sql`SELECT count(*) AS n, max(fetched_at) AS maxFetched FROM bills`),
+          db.all<{ n: number; latest: string | null }>(
+            sql`SELECT count(*) AS n, max(acceptance_datetime) AS latest FROM filings`),
           db.select().from(schema.weeklyReports).orderBy(desc(schema.weeklyReports.id)).limit(1),
         ]);
       const audit = await computeQualityAudit(ctx);
@@ -4621,8 +4575,8 @@ export const Actions = {
           return asOf ? `시세 기준 시각 ${asOf}` : "시세 기준 시각 없음";
         }
         if (provider === "congress") {
-          const fetched = bills.map((b) => b.fetchedAt.getTime()).sort((a, b) => a - b).at(-1);
-          return `법안 ${bills.length}건${fetched ? `, 수집 ${new Date(fetched).toISOString()}` : ""}`;
+          const fetched = bills[0]?.maxFetched ?? null;
+          return `법안 ${Number(bills[0]?.n ?? 0)}건${fetched ? `, 수집 ${new Date(fetched).toISOString()}` : ""}`;
         }
         if (provider === "calendar") return "일정 원본 동부시간 기준";
         const own = summaries.filter((s) => s.provider === provider && s.latestPeriod);
@@ -4667,14 +4621,14 @@ export const Actions = {
         provider: "sec", labelKo: "SEC EDGAR",
         runs24h: secRuns24h,
         runs7d: secRuns7d,
-        apiCalls24h: secRuns24h * 3,
-        apiCalls7d: secRuns7d * 3,
-        callsPerRunKo: "실행당 3회 (기업별)",
+        apiCalls24h: secRuns24h * 13,
+        apiCalls7d: secRuns7d * 13,
+        callsPerRunKo: "실행당 약 13회 (핵심·관심 공시 + 재무 10개 기업)",
         failures7d: runs.filter((r) => r.jobKey === "sec" && r.status === "failed" && r.startedAt.getTime() >= weekAgo).length,
         lastSuccessAt: runs.find((r) => r.jobKey === "sec" && r.status === "succeeded")?.finishedAt?.toISOString() ?? null,
         lastAttemptAt: runs.find((r) => r.jobKey === "sec")?.startedAt.toISOString() ?? null,
         lastError: runs.find((r) => r.jobKey === "sec" && r.error)?.error ?? null,
-        observationKo: `공시 ${filings.length}건, 최신 접수 ${filings.map((f) => f.acceptanceDatetime ?? "").sort().at(-1) || "없음"}`,
+        observationKo: `공시 ${Number(filings[0]?.n ?? 0)}건, 최신 접수 ${filings[0]?.latest || "없음"}`,
       });
 
       const runs7dAll = runs.filter((r) => r.startedAt.getTime() >= weekAgo);
@@ -4910,60 +4864,6 @@ export const Actions = {
     },
   }),
 
-  bootstrap: defineAction({
-    description:
-      "First-load population: refreshes all connected providers (FRED/BEA through their Secure Vault connectors) and SEC, and starts the verified-news collection if no news is stored yet or the last ingest is over 6 hours old.",
-    request: z.object({}),
-    response: z.object({
-      results: z.array(providerRunSchema),
-      secOk: z.boolean(),
-      newsStarted: z.boolean(),
-    }),
-    async handler(ctx) {
-      const base: ProviderId[] = ["bls", "treasury", "fedreg", "fedrss", "quotes", "calendar"];
-      const [results, sec] = await Promise.all([
-        Promise.all([
-          ...base.map((p) => runProvider(ctx, p, { force: false })),
-          startConnectorRefresh(ctx, "fred"),
-          startConnectorRefresh(ctx, "bea"),
-          startConnectorRefresh(ctx, "congress"),
-          startConnectorRefresh(ctx, "finnhub"),
-          startConnectorRefresh(ctx, "fred-releases"),
-          startConnectorRefresh(ctx, "fred-vintages"),
-          startScheduleRefresh(ctx),
-        ]),
-        refreshCompanies(ctx, [...COMPANIES], false),
-      ]);
-      const lastIngest = await readSettingValue(ctx, "news_last_ingest_at");
-      const runRows = await ctx.db<typeof schema>().select({ id: schema.newsRuns.id }).from(schema.newsRuns).limit(1);
-      const stale =
-        !lastIngest ||
-        runRows.length === 0 ||
-        Date.now() - new Date(lastIngest).getTime() > 6 * 3600 * 1000;
-      let newsStarted = false;
-      if (stale) {
-        const db = ctx.db<typeof schema>();
-        const existing = await db
-          .select()
-          .from(schema.newsEvents)
-          .orderBy(desc(schema.newsEvents.updatedAt))
-          .limit(80);
-        const hourBucket = new Date().toISOString().slice(0, 16);
-        const summaries = await loadIndicatorSummaries(ctx);
-        const snapshot = summaries
-          .filter((i) => i.latestValue !== null)
-          .map((i) => `- ${i.id} = ${i.latestValue} (${i.unit}, ${i.latestPeriod})`)
-          .join("\n");
-        const spawn = await ctx.agent.spawnTask(buildNewsTaskMessage(existing, snapshot), {
-          expectsAction: "ingestNews",
-          dedupeKey: `news-refresh-${hourBucket}`,
-        });
-        newsStarted = spawn.ok;
-      }
-      ctx.invalidateQueries();
-      return { results, secOk: sec.ok, newsStarted };
-    },
-  }),
 } satisfies ActionsModule;
 
 async function readContactEmail(ctx: Ctx): Promise<string> {

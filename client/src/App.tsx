@@ -33,15 +33,16 @@ SectionTitle,
 VerificationBadge,
 } from "./components";
 import {
-AcceptancePanel,
 AutoRefreshPlanPanel,
 SectorReturnsTable,
 VintagePanel,
 } from "./v1panels";
 import { OperationsPanel } from "./operations";
+import { OptimizationPanel } from "./optimization";
 import { FinancialMonitorShell } from "./design";
 import type { ResearchReportId } from "./research";
 import { CoveragePanel, HistoricalStatsPanel, RegimePanel } from "./history";
+import { MarketImpact, has, marketRowImpact, sPct } from "./impact";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -52,7 +53,13 @@ export function App() {
   const [researchReportId, setResearchReportId] = useState<ResearchReportId>("daily");
   const autoTried = useRef(false);
 
-  const dashboard = useQuery({ queryKey: ["dashboard"], queryFn: () => api.getDashboard({}) });
+  // Stage 2: re-read stored data every minute while the page is open so
+  // 5-minute quote / hourly news collections appear without a reload.
+  const dashboard = useQuery({
+    queryKey: ["dashboard"],
+    queryFn: () => api.getDashboard({}),
+    refetchInterval: 60_000,
+  });
   const invalidate = () => queryClient.invalidateQueries();
 
   const refreshAll = useMutation({
@@ -70,14 +77,14 @@ export function App() {
   });
 
   const refreshNews = useMutation({
-    mutationFn: () => api.refreshNews({}),
-    onSuccess: (result) => setNotice(result.message),
+    mutationFn: () => api.runOperationJob({ jobKey: "news" }),
+    onSuccess: (result) => setNotice(result.result.message),
     onError: () => setNotice("뉴스 수집 작업을 시작하지 못했습니다."),
     onSettled: invalidate,
   });
 
   const bootstrap = useMutation({
-    mutationFn: () => api.bootstrap({}),
+    mutationFn: () => api.refreshAllData({ force: false, initial: true }),
     onSettled: invalidate,
   });
 
@@ -612,6 +619,33 @@ function AnalysisEconomy() {
         </div>
       </div>
 
+      <MarketImpact
+        title="GDP 기여도 결과의 시장 영향"
+        items={[
+          has(a.gdp.growth) ? {
+            label: `실질 GDP ${sPct(a.gdp.growth, 2)} (분기 연율)`,
+            text: a.gdp.growth >= 2.5
+              ? "성장 속도가 강해 매출·이익 전망에는 우호적입니다. 다만 물가 압력이 남으면 완화 기대 후퇴로 할인율 부담이 함께 커질 수 있습니다."
+              : a.gdp.growth >= 0
+                ? "성장이 완만해 침체 신호는 아니지만 이익 상향 동력도 약합니다. 물가 둔화에 따른 금리 하락이 주가 지지가 되는 경우가 많습니다."
+                : "실질 성장이 음수라 이익 전망 하향과 신용 스프레드 확대가 금리 하락 기대를 압도하기 쉬운 구간입니다.",
+          } : null,
+          (() => {
+            const top = [...a.gdp.contributions]
+              .filter((c) => has(c.value))
+              .sort((x, y) => Math.abs(y.value ?? 0) - Math.abs(x.value ?? 0))[0];
+            const detailTop = [...a.gdp.detail]
+              .filter((c) => has(c.value))
+              .sort((x, y) => Math.abs(y.value ?? 0) - Math.abs(x.value ?? 0))[0];
+            return top ? {
+              label: `최대 기여 ${top.label} ${fmtSigned(top.value, 2, "%p")}`,
+              text: `성장의 방향을 이 부문이 좌우했습니다. 소비·설비투자처럼 지속성 있는 수요에서 왔으면 이익 전망에 우호적이고, 재고·순수출처럼 되돌려지기 쉬운 항목이면 시장은 할인해 읽습니다.${detailTop ? ` 민간투자 세부에서는 ${detailTop.label}(${fmtSigned(detailTop.value, 2, "%p")})의 기여가 가장 커, 관련 섹터의 수주·자본 지출 전망에 직접 연결됩니다.` : ""}`,
+            } : null;
+          })(),
+        ]}
+        caution="GDP는 관측 분기가 지난 뒤 발표되고 수정됩니다. 시장 영향은 수치 자체보다 발표 시점의 예상과의 차이와 기여 구성의 지속성에 달려 있습니다."
+      />
+
       <SectionTitle
         right={<span className="text-xs text-[var(--dim)]">BEA <span className="nowrap font-mono">{a.income.period ?? "—"}</span></span>}
       >
@@ -628,6 +662,33 @@ function AnalysisEconomy() {
         />
       </div>
       <p className="mt-2 text-[11px] leading-relaxed text-[var(--dim)]">{a.income.formula}</p>
+      <MarketImpact
+        title="소득·소비 결과의 시장 영향"
+        items={[
+          has(a.income.pce3mAnn) ? {
+            label: `개인소비 3개월 연율 ${sPct(a.income.pce3mAnn)}`,
+            text: a.income.pce3mAnn >= 3
+              ? "소비 모멘텀이 강해 기업 매출 전망을 지지합니다. 다만 수요가 강하면 물가 압력이 남아 완화 기대가 후퇴할 수 있습니다."
+              : a.income.pce3mAnn >= 0
+                ? "소비 모멘텀이 완만합니다. 매출 전망의 상향 동력은 약하지만 침체 신호도 아닙니다."
+                : "소비가 줄고 있어 매출 전망 하향 압력이 커집니다. 금리 하락 기대만으로 상쇄하기 어려운 구간입니다.",
+          } : null,
+          has(a.income.savingRate) ? {
+            label: `개인저축률 ${fmtNumber(a.income.savingRate, 1)}%`,
+            text: a.income.savingRate < 3
+              ? "저축 여력이 얇아 소득 충격이 오면 소비가 빠르게 꺾일 수 있는 구조입니다. 신용 연체와 소비재 섹터에 먼저 전달됩니다."
+              : a.income.savingRate > 7
+                ? "저축 여력이 두꺼워 소비 하방이 지지됩니다. 다만 저축률 상승이 불안 심리 때문이면 소비 둔화 신호일 수도 있습니다."
+                : "저축률이 중간 수준이라 소비 완충은 보통 수준입니다.",
+          } : null,
+          has(a.income.disposableMoM) && has(a.income.pceMoM) ? {
+            label: `가처분소득 전월비 ${sPct(a.income.disposableMoM, 2)} vs 소비 전월비 ${sPct(a.income.pceMoM, 2)}`,
+            text: a.income.pceMoM > a.income.disposableMoM
+              ? "소비가 소득보다 빠르게 늘어 저축을 헐거나 차입으로 메우는 구조입니다. 단기 매출에는 우호적이지만 지속 가능성은 소득 회복에 달려 있습니다."
+              : "소득이 소비보다 빠르게 늘어 가계 재무 여력이 회복되는 구조입니다. 소비의 지속 가능성을 높입니다.",
+          } : null,
+        ]}
+      />
 
       <SectionTitle
         right={<span className="text-xs text-[var(--dim)]">PCE <span className="nowrap font-mono">{a.inflation.period ?? "—"}</span> · CPI <span className="nowrap font-mono">{a.inflation.cpiPeriod ?? "—"}</span></span>}
@@ -641,6 +702,23 @@ function AnalysisEconomy() {
         <MetricCell label="근원 CPI 전년동월비" value={fmtSigned(a.inflation.coreCpiYoY, 2, "%")} sub="BLS 지수에서 계산" />
       </div>
       <p className="mt-2 text-[11px] leading-relaxed text-[var(--dim)]">{a.inflation.formula}</p>
+      <MarketImpact
+        title="인플레이션 결과의 시장 영향"
+        items={[
+          has(a.inflation.coreYoY) && has(a.inflation.core3mAnn) ? {
+            label: `근원 PCE 전년동월비 ${fmtNumber(a.inflation.coreYoY, 2)}% · 3개월 연율 ${fmtNumber(a.inflation.core3mAnn, 2)}%`,
+            text: a.inflation.core3mAnn > a.inflation.coreYoY + 0.3
+              ? "최근 모멘텀이 전년동월비보다 높아 물가 압력이 다시 가속하는 모습입니다. 이어지면 완화 기대가 후퇴하고 실질금리·달러가 올라 배수에 부담이 될 수 있습니다."
+              : a.inflation.core3mAnn < a.inflation.coreYoY - 0.3
+                ? "최근 모멘텀이 전년동월비보다 낮아 물가 압력이 둔화하는 모습입니다. 이어지면 완화 기대가 할인율을 낮춰 주가에 우호적이지만, 둔화 원인이 수요 위축이면 이익 하향이 상쇄합니다."
+                : "최근 모멘텀과 전년동월비가 비슷해 물가 흐름이 횡보하고 있습니다. 다음 발표의 서프라이즈 방향에 시장이 민감해집니다.",
+          } : null,
+          has(a.inflation.cpiYoY) && has(a.inflation.coreYoY) ? {
+            label: `CPI ${fmtNumber(a.inflation.cpiYoY, 2)}% vs 근원 PCE ${fmtNumber(a.inflation.coreYoY, 2)}%`,
+            text: "격차는 주거비 반영과 가중치 차이에서 옵니다. 연준은 PCE를 기준으로 보므로 CPI만으로 정책 경로를 단정하면 시장 반응을 오독할 수 있습니다.",
+          } : null,
+        ]}
+      />
     </>
   );
 }
@@ -689,6 +767,40 @@ function AnalysisRisk() {
         <MetricCell label="10년−2년 금리차" value={a.rates.spread10y2y !== null ? fmtSigned(a.rates.spread10y2y, 2, "%p") : "—"} />
         <MetricCell label="10년−3개월 금리차" value={a.rates.spread10y3m !== null ? fmtSigned(a.rates.spread10y3m, 2, "%p") : "미수집"} />
       </div>
+      <MarketImpact
+        title="금리 분해·금리차 결과의 시장 영향"
+        items={[
+          has(a.rates.real10) ? {
+            label: `실질금리 10년 ${fmtNumber(a.rates.real10, 2)}%`,
+            text: a.rates.real10 >= 2
+              ? "실질금리 수준이 높아 주식 할인율 부담이 큽니다. 고배수 성장주와 금, 신흥국 자산에 부담이 되고 현금·단기채의 상대 매력이 커집니다."
+              : a.rates.real10 <= 0.5
+                ? "실질금리가 낮아 할인율 부담이 작고 배수 확장에 우호적입니다. 다만 낮은 실질금리가 성장 공포를 반영한 것이라면 이익 하향이 상쇄 요인이 됩니다."
+                : "실질금리가 중간 수준이라, 수준보다 변화 방향과 속도가 주식 반응을 좌우하기 쉽습니다.",
+          } : null,
+          has(a.rates.breakeven) ? {
+            label: `손익분기 인플레이션 ${fmtNumber(a.rates.breakeven, 2)}%`,
+            text: a.rates.breakeven > 2.5
+              ? "시장 내재 인플레이션이 연준 목표를 뚜렷이 웃돌아, 명목금리 하단이 높아지고 배수 확장이 제한될 수 있습니다."
+              : a.rates.breakeven < 1.8
+                ? "시장 내재 인플레이션이 목표를 밑돌아 디스인플레이션이 반영돼 있습니다. 완화 여지가 생기지만 수요 위축 신호일 가능성도 함께 봐야 합니다."
+                : "시장 내재 인플레이션이 목표 부근에서 앵커링된 모습이라, 물가 자체보다 실질금리·이익 전망이 방향을 좌우하기 쉽습니다.",
+          } : null,
+          has(a.rates.spread10y2y) ? {
+            label: `10년−2년 금리차 ${fmtSigned(a.rates.spread10y2y, 2, "%p")}`,
+            text: marketRowImpact({
+              labelKo: "기울기 10년−2년", value: a.rates.spread10y2y * 100, unit: "bp",
+              change1m: null, change1y: null, percentile: null,
+            }),
+          } : null,
+          has(a.rates.spread10y3m) ? {
+            label: `10년−3개월 금리차 ${fmtSigned(a.rates.spread10y3m, 2, "%p")}`,
+            text: a.rates.spread10y3m < 0
+              ? "단기금리가 장기금리보다 높은 역전 상태로, 긴축이 성장에 부담을 주는 국면에서 나타나 왔습니다. 역전이 단기금리 하락으로 풀리는지, 장기금리 급등으로 풀리는지에 따라 주식 반응이 정반대가 됩니다."
+              : "정상 기울기로, 역전 해소 방식이 성장 기대인지 기간 프리미엄인지가 주식 반응을 가릅니다.",
+          } : null,
+        ]}
+      />
 
       <SectionTitle
         right={<span className="text-xs text-[var(--dim)]">하이일드 기준 <span className="nowrap font-mono">{a.credit.date ?? "—"}</span> · 투자등급 기준 <span className="nowrap font-mono">{a.credit.igDate ?? "—"}</span></span>}
@@ -713,6 +825,34 @@ function AnalysisRisk() {
         ))}
       </div>
 
+      <MarketImpact
+        title="신용 스프레드 결과의 시장 영향"
+        items={[
+          {
+            label: "하이일드 OAS",
+            text: marketRowImpact({
+              labelKo: "하이일드 OAS", value: a.credit.hy, unit: "%p",
+              change1m: a.credit.hyChange1m, change1y: null, percentile: a.credit.hyPercentile,
+            }),
+          },
+          {
+            label: "투자등급 OAS",
+            text: marketRowImpact({
+              labelKo: "투자등급 OAS", value: a.credit.ig, unit: "%p",
+              change1m: a.credit.igChange1m, change1y: null, percentile: a.credit.igPercentile,
+            }),
+          },
+          ...a.credit.longTerm.map((item) => ({
+            label: item.labelKo,
+            text: marketRowImpact({
+              labelKo: item.labelKo, value: item.value, unit: item.unit,
+              change1m: null, change1y: null, percentile: item.percentile,
+            }),
+          })),
+        ]}
+        caution="ICE OAS 백분위는 약 3년 표본 기준이라 장기 스프레드 백분위와 같은 위험 수준으로 읽으면 안 됩니다. 스프레드가 좁다는 것은 안전하다는 뜻이 아니라 위험 보상이 얇다는 뜻일 수 있습니다."
+      />
+
       <SectionTitle>유동성·금융 스트레스 구성요소</SectionTitle>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
         <MetricCell label="연준 총자산" value={a.liquidity.walclTrillion !== null ? `${fmtNumber(a.liquidity.walclTrillion, 2)}조 달러` : "—"} sub={`4주 변화 ${fmtSigned(a.liquidity.walclChange4wPct, 2, "%")}`} />
@@ -722,6 +862,43 @@ function AnalysisRisk() {
         <MetricCell label="STLFSI 금융스트레스" value={a.liquidity.stlfsi !== null ? fmtSigned(a.liquidity.stlfsi, 3) : "미수집"} sub="0이 정상 수준" />
       </div>
       <p className="mt-2 text-[11px] leading-relaxed text-[var(--dim)]">{a.liquidity.formula}</p>
+      <MarketImpact
+        title="유동성·스트레스 결과의 시장 영향"
+        items={[
+          has(a.liquidity.walclChange4wPct) ? {
+            label: `연준 총자산 4주 변화 ${sPct(a.liquidity.walclChange4wPct, 2)}`,
+            text: a.liquidity.walclChange4wPct < 0
+              ? "대차대조표 축소(QT)가 이어지면 지준이 줄고 기간 프리미엄이 오를 수 있어, 장기금리와 신용 스프레드에 상방 압력이 됩니다. 다만 지준이 풍부한 구간에서는 영향이 완만합니다."
+              : "대차대조표가 늘면 지준 공급이 늘어 자금 여건이 완화되고 위험자산 선호를 지지할 수 있습니다.",
+          } : null,
+          has(a.liquidity.m2YoY) ? {
+            label: `M2 전년동월비 ${sPct(a.liquidity.m2YoY)}`,
+            text: a.liquidity.m2YoY < 0
+              ? "통화량이 줄고 있어 명목 수요와 자산 가격에 하방 압력이 됩니다. 다만 M2와 주가 사이에는 시차와 다른 요인이 많아 단독 신호로 쓰기 어렵습니다."
+              : "통화량이 늘고 있어 명목 수요와 자산 가격을 지지하는 환경입니다. 증가 속도가 물가로 이어지는지가 정책 반응을 정합니다.",
+          } : null,
+          {
+            label: "VIX",
+            text: marketRowImpact({
+              labelKo: "VIX", value: a.liquidity.vix, unit: "지수",
+              change1m: null, change1y: null, percentile: null,
+            }),
+          },
+          {
+            label: "NFCI 금융여건",
+            text: marketRowImpact({
+              labelKo: "금융여건 NFCI", value: a.liquidity.nfci, unit: "지수",
+              change1m: null, change1y: null, percentile: null,
+            }),
+          },
+          has(a.liquidity.stlfsi) ? {
+            label: `STLFSI 금융스트레스 ${fmtSigned(a.liquidity.stlfsi, 3)}`,
+            text: a.liquidity.stlfsi > 0
+              ? "평균보다 스트레스가 높은 상태입니다. 스트레스가 더 오르면 신용 경색과 강제 매도가 겹쳐 낙폭이 증폭될 수 있습니다."
+              : "평균보다 스트레스가 낮은 상태로, 자금 여건이 위험자산을 지지합니다. 낮은 스트레스가 오래가면 레버리지가 쌓일 수 있습니다.",
+          } : null,
+        ]}
+      />
     </>
   );
 }
@@ -772,6 +949,18 @@ function EarningsPanel() {
             </li>
           ))}
         </ul>
+      )}
+      {rows.length > 0 && (
+        <MarketImpact
+          title="실적 일정의 시장 영향"
+          items={[
+            {
+              label: `예정 ${rows.length}건${tracked.length > 0 ? ` · 추적 기업 ${tracked.length}건 포함` : ""}`,
+              text: "실적 발표는 이익 전망이 한꺼번에 수정되는 이벤트라, 발표 전에는 옵션 내재변동성과 헤지 수요가 오르고 발표 직후에는 서프라이즈 방향으로 가격 점프가 나타날 수 있습니다. EPS 예상치 자체보다 가이던스와 전망 수정 방향이 이후 추세와 섹터 자금 흐름을 정하는 경우가 많습니다. 대형주 실적이 몰린 주에는 개별 종목 뉴스가 지수 방향으로 번질 수 있습니다.",
+            },
+          ]}
+          caution="일정은 벤더 예정 일정이라 기업 IR 확정 공지와 다를 수 있고, EPS 예상은 컨센서스이지 실제 결과가 아닙니다."
+        />
       )}
       <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
         추적 기업(AAPL·NVDA·MSFT·관심 기업)의 다음 실적 일정과 가까운 시장 전체 일정입니다. 날짜는 Finnhub
@@ -1151,13 +1340,13 @@ function ImplementationStatusPanel({ data }: { data: Dashboard }) {
       title: "검증된 기능",
       tone: "var(--ok)",
       items: [
-        `SEC EDGAR 공시 수집·저장·원문 링크·수동 새로고침 (AAPL·NVDA·MSFT)`,
+        `SEC EDGAR 공시 수집·저장·원문 링크·수동 새로고침 (핵심·관심·전체 상장종목 범용)`,
         `FRED ${fredStored}/${fredTotal} · BEA ${beaStored}/${beaTotal} 시리즈 저장, Secure Vault 커넥터 경유 (키 비노출)`,
         "경제 분석 계산: GDP 기여도 합 검증, PCE 인플레이션, 명목·실질·손익분기 인플레이션 공통일 비교, 수익률곡선, 신용 스프레드 백분위",
         "시계열 인터페이스: 1개월~전체 기간, 수준/변화율 전환, 복수 지표 비교(정렬 기준 명시), CSV 다운로드, 원자료 열람",
         `뉴스 파이프라인 저장 ${data.newsTotal}건: 주장 단위 검증, 중복 제거, 변경 이력, 관련 지표·SEC 공시 연결`,
         "Finnhub 시세·실적 캘린더 연결 (custom.finnhub 커넥터, DIA 포함 실제 값 표시)",
-        "장애 시 기존 데이터 유지 + 모의 HTTP 500 시험, 시도/성공 시각 분리",
+        "장애 시 기존 데이터 유지, 시도/성공 시각 분리, 실패 백오프와 자동 일시중지",
       ],
     },
     {
@@ -1206,7 +1395,13 @@ function SourcesView({ data, setNotice }: { data: Dashboard; setNotice: (message
   const queryClient = useQueryClient();
   const sources = useQuery({ queryKey: ["sources"], queryFn: () => api.getSources({}) });
   const sec = useQuery({ queryKey: ["sec-state"], queryFn: () => api.getState({}) });
-  const invalidate = () => queryClient.invalidateQueries();
+  // Stage 4: provider refresh invalidates only the datasets it can
+  // change on this screen plus the dashboard, not every mounted query.
+  const invalidate = () => {
+    for (const key of ["sources", "sec-state", "operations", "system-optimization", "dashboard", "coverage"]) {
+      void queryClient.invalidateQueries({ queryKey: [key] });
+    }
+  };
 
   const refreshProvider = useMutation({
     mutationFn: (provider: "bls" | "fred" | "treasury" | "fedreg" | "fedrss" | "quotes" | "congress" | "bea" | "calendar" | "finnhub" | "nasdaq") =>
@@ -1220,17 +1415,7 @@ function SourcesView({ data, setNotice }: { data: Dashboard; setNotice: (message
       ),
     onSettled: invalidate,
   });
-  const drill = useMutation({
-    mutationFn: (provider: "bls" | "fred" | "treasury" | "fedreg" | "fedrss" | "quotes" | "bea" | "congress" | "calendar") =>
-      api.simulateFailure({ provider }),
-    onSuccess: (result) =>
-      setNotice(
-        `장애 시험 완료: ${result.result.provider}에 모의 HTTP 500을 발생시켰고, 기존 저장 데이터는 그대로 유지됐습니다. 아래 상태와 호출 기록에서 실패 표시를 확인하세요.`,
-      ),
-    onSettled: invalidate,
-  });
 
-  const [drillProvider, setDrillProvider] = useState<"bls" | "fred" | "treasury" | "fedreg" | "fedrss" | "quotes" | "bea" | "congress" | "calendar">("bls");
   const providers = sources.data?.providers ?? data.providers;
   const countScope: Record<string, string> = {
     bls: "마지막 성공 실행의 저장 관측값",
@@ -1247,6 +1432,7 @@ function SourcesView({ data, setNotice }: { data: Dashboard; setNotice: (message
   };
   return (
     <>
+      <OptimizationPanel />
       <OperationsPanel setNotice={setNotice} />
       <CoveragePanel setNotice={setNotice} />
       <VintagePanel setNotice={setNotice} />
@@ -1324,42 +1510,7 @@ function SourcesView({ data, setNotice }: { data: Dashboard; setNotice: (message
         </ul>
       </div>
 
-      <details className="mt-4 border border-dashed border-[var(--border-strong)] bg-[var(--surface)] px-3 py-1.5">
-        <summary className="text-sm font-bold">개발자 도구 · 장애 모의 시험</summary>
-        <div className="flex flex-wrap items-end gap-2 py-3">
-          <label className="text-xs font-bold text-[var(--dim)]">
-            시험할 제공처
-            <select
-              aria-label="장애 시험 제공처"
-              value={drillProvider}
-              onChange={(event) => setDrillProvider(event.target.value as typeof drillProvider)}
-              className="mt-1 block min-w-52 border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--text)]"
-            >
-              {providers
-                .filter((provider) => provider.provider !== "finnhub")
-                .map((provider) => (
-                  <option key={provider.provider} value={provider.provider}>{provider.labelKo}</option>
-                ))}
-            </select>
-          </label>
-          <button
-            type="button"
-            disabled={drill.isPending}
-            onClick={() => drill.mutate(drillProvider)}
-            className="border border-dashed border-[var(--border-strong)] px-4 py-2 text-sm font-bold text-[var(--dim)] disabled:opacity-50"
-          >
-            {drill.isPending ? "시험 중…" : "모의 HTTP 500 발생"}
-          </button>
-          <p className="w-full text-xs leading-relaxed text-[var(--dim)]">
-            일반 새로고침과 분리된 시험입니다. 실패 상태를 기록하지만 기존 저장 데이터는 삭제하거나 덮어쓰지 않습니다.
-          </p>
-        </div>
-      </details>
 
-      <details className="mt-6 border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
-        <summary className="text-sm font-bold">라이브 인수 시험 결과</summary>
-        <AcceptancePanel />
-      </details>
       <details className="mt-3 border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
         <summary className="text-sm font-bold">자동 갱신 구조와 호출량 계획</summary>
         <AutoRefreshPlanPanel />

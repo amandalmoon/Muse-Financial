@@ -3,11 +3,15 @@
 // from stored observations via server actions; methods and sample ranges
 // are shown next to the numbers, and missing data stays missing.
 
-import { useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
 import { fmtNumber, fmtSigned } from "./lib";
-import { Chip, EmptyState, SectionTitle, SeriesChart, VerificationBadge } from "./components";
+import { Chip, EmptyState, GateBadge, SectionTitle, SeriesChart, VerificationBadge } from "./components";
+import {
+  MarketImpact, correlationImpact, drawdownImpact, has, indicatorImpact,
+  volatilityImpact,
+} from "./impact";
 
 const RANGES: { label: string; years: number | null }[] = [
   { label: "1주", years: 7 / 365 },
@@ -28,10 +32,12 @@ function yearsAgo(years: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-function StatCell({ label, value, sub }: { label: string; value: string; sub?: string }) {
+function StatCell({ label, value, sub, badge }: {
+  label: string; value: string; sub?: string; badge?: ReactNode;
+}) {
   return (
     <div className="border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
-      <div className="text-[11px] font-bold text-[var(--dim)]">{label}</div>
+      <div className="text-[11px] font-bold text-[var(--dim)]">{label} {badge}</div>
       <div className="tnum mt-0.5 text-[15px] font-bold">{value}</div>
       {sub && <div className="mt-0.5 text-[11px] leading-snug text-[var(--dim)]">{sub}</div>}
     </div>
@@ -335,6 +341,59 @@ export function HistoricalStatsPanel({
               {data.limitation}
             </p>
           )}
+          <MarketImpact
+            title={`${data.titleKo} 역사 통계의 시장 영향`}
+            items={[
+              has(data.latest?.value) ? {
+                label: `최신값 백분위 ${has(data.percentile) ? `${fmtNumber(data.percentile, 1)}%` : "—"} · Z-score ${has(data.zScore) ? fmtSigned(data.zScore, 2) : "—"}`,
+                text: indicatorImpact({
+                  titleKo: data.titleKo,
+                  latest: data.latest?.value ?? null,
+                  mean: data.mean,
+                  percentile: data.percentile,
+                  change: has(data.latest?.value) && has(data.median)
+                    ? data.latest.value - data.median : null,
+                  rangeLabel: "역사적 중앙값 대비",
+                }),
+              } : null,
+              has(data.latest?.value) && has(data.maLong) ? {
+                label: `${data.maLongLabel} 대비 ${fmtSigned(data.latest.value - data.maLong, 3)}`,
+                text: data.latest.value > data.maLong
+                  ? "장기 평균 위에 있어 추세·수준이 평균보다 높은 상태입니다. 평균 회귀 압력과 추세 지속이 충돌하는 구간으로, 어느 쪽이 이기는지는 이 지표를 움직이는 펀더멘털의 방향이 정합니다."
+                  : "장기 평균 아래에 있어 추세·수준이 평균보다 낮은 상태입니다. 평균 회귀 여지와 구조적 하락 가능성을 함께 봐야 합니다.",
+              } : null,
+              volatilityImpact("변동성 (연율)", data.volatilityPct),
+              data.maxDrawdown
+                ? drawdownImpact("고점 대비 최대 하락", data.maxDrawdown.pct)
+                : null,
+              data.recession && has(data.recession.mean) && has(data.latest?.value) ? {
+                label: `경기침체기 평균 ${fmtNumber(data.recession.mean, 3)} vs 최신 ${fmtNumber(data.latest.value, 3)}`,
+                text: Math.abs(data.latest.value - data.recession.mean)
+                  <= Math.abs(data.recession.mean) * 0.1 + 0.1
+                  ? "최신값이 과거 침체기 평균에 가깝습니다. 한 지표의 유사성이 침체를 뜻하지는 않지만, 시장이 침체 시나리오를 가격에 반영하기 쉬운 위치입니다."
+                  : "최신값이 과거 침체기 평균과 거리가 있어, 이 지표만으로는 침체 국면과 닮았다고 보기 어렵습니다.",
+              } : null,
+              data.velocity && has(data.velocity.recentChangeAbs) && has(data.velocity.priorChangeAbs) ? {
+                label: "변화 속도",
+                text: Math.abs(data.velocity.recentChangeAbs) > Math.abs(data.velocity.priorChangeAbs) * 1.5
+                  ? "최근 변화 속도가 직전 구간보다 빨라졌습니다. 시장은 수준보다 속도의 변화에 반응하는 경우가 많아, 이 가속이 이어지는지가 다음 국면을 정합니다."
+                  : Math.abs(data.velocity.recentChangeAbs) < Math.abs(data.velocity.priorChangeAbs) * 0.5
+                    ? "최근 변화 속도가 직전 구간보다 둔해졌습니다. 방향 전환의 초기 신호일 수 있지만, 한 구간의 둔화만으로 추세 전환을 단정할 수 없습니다."
+                    : "변화 속도가 직전 구간과 비슷해 추세가 유지되는 모습입니다.",
+              } : null,
+              data.correlation
+                ? correlationImpact(data.titleKo, data.correlation.withId, data.correlation.value, data.correlation.n)
+                : null,
+              (() => {
+                const shock = data.shocks.find((x) => has(x.change12mAbs));
+                return shock ? {
+                  label: `과거 충격 반응 (${shock.labelKo})`,
+                  text: `충격 후 12개월 변화가 ${fmtSigned(shock.change12mAbs, 3)}였습니다. 과거 충격의 반응 경로는 정책 대응과 초기 조건에 따라 달라지므로, 다음 충격에서 같은 경로가 반복된다는 보장은 없습니다. 다만 이 지표가 충격에 얼마나 민감한지의 크기를 가늠하는 기준이 됩니다.`,
+                } : null;
+              })(),
+            ]}
+            caution="역사적 백분위·평균은 선택한 표본 구간에 의존합니다. 구조가 바뀐 지표는 과거 분포가 현재의 정상 수준을 대표하지 못할 수 있습니다."
+          />
         </>
       )}
     </section>
@@ -489,11 +548,26 @@ export function CompanyFinancialsPanel({ ticker }: { ticker: string }) {
     queryFn: () => api.getCompanyFinancials({ ticker }),
   });
   const refresh = useMutation({
-    mutationFn: () => api.refreshCompanyFinancials({}),
+    mutationFn: () => api.refreshCompanyFinancials({ ticker }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["companyFinancials"] });
+      void queryClient.invalidateQueries({ queryKey: ["financialCoverage"] });
     },
   });
+  // Opening a company with no stored facts collects them automatically,
+  // so any constituent is analyzable without a watchlist step or a
+  // manual refresh click. One attempt per ticker per mount; a failure
+  // stays visible with the manual button as retry.
+  const autoTried = useRef<Set<string>>(new Set());
+  const factCount = query.data?.factCount;
+  useEffect(() => {
+    if (factCount === 0 && !autoTried.current.has(ticker) && !refresh.isPending) {
+      autoTried.current.add(ticker);
+      refresh.mutate();
+    }
+    // refresh.mutate is stable; factCount/ticker drive the attempt.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [factCount, ticker]);
   const data = query.data;
   const fmtValue = (value: number, unit: string) => {
     if (unit === "USD" && Math.abs(value) >= 1e9) return `${fmtNumber(value / 1e9, 1)}십억 달러`;
@@ -568,7 +642,13 @@ export function CompanyFinancialsPanel({ ticker }: { ticker: string }) {
       </div>
       {query.isPending && <p className="mt-2 text-sm text-[var(--dim)]">재무 사실을 불러오는 중입니다…</p>}
       {data && data.metrics.length === 0 && (
-        <EmptyState>아직 저장된 XBRL 재무 사실이 없습니다. 위 새로고침 또는 Data Coverage의 V1.2 수집을 실행하세요.</EmptyState>
+        <EmptyState>
+          {refresh.isPending
+            ? `${ticker} 재무를 SEC에서 수집하는 중입니다…`
+            : refresh.data && !refresh.data.ok
+              ? `자동 수집이 완료되지 않았습니다: ${refresh.data.message}${refresh.data.failures.length ? ` (${refresh.data.failures.join("; ")})` : ""} 위 새로고침으로 다시 시도할 수 있습니다.`
+              : "아직 저장된 XBRL 재무 사실이 없습니다. 위 새로고침으로 SEC에서 수집하세요."}
+        </EmptyState>
       )}
       {data && data.metrics.length > 0 && (
         <>
@@ -588,11 +668,71 @@ export function CompanyFinancialsPanel({ ticker }: { ticker: string }) {
               <StatCell
                 key={ratio.labelKo}
                 label={ratio.labelKo}
+                badge={<GateBadge gate={ratio.gate} />}
                 value={ratio.valuePct !== null ? `${fmtNumber(ratio.valuePct, 1)}%` : "-"}
-                sub={`${ratio.formula}${ratio.periodEnd ? ` · ${ratio.periodEnd}` : ""}`}
+                sub={`${ratio.formula}${ratio.periodEnd ? ` · ${ratio.periodEnd}` : ""}${
+                  ratio.gate.status !== "ok"
+                    ? ` · ${ratio.gate.labelKo}: ${ratio.gate.reasons.join(" · ")}`
+                    : ""
+                }`}
               />
             ))}
           </div>
+          <MarketImpact
+            title={`${ticker} 재무 비율·추세의 시장 영향`}
+            items={[
+              ...data.ratios.map((ratio) => {
+                if (!has(ratio.valuePct)) return null;
+                if (ratio.gate.status === "quarantined") {
+                  return {
+                    label: `${ratio.labelKo} ${fmtNumber(ratio.valuePct, 1)}% (격리)`,
+                    text: `격리된 값이라 시장 영향 해석을 만들지 않습니다. ${ratio.gate.reasons.join(" · ")}`,
+                  };
+                }
+                const v = ratio.valuePct;
+                const text = ratio.labelKo.includes("이익률")
+                  ? v >= 20
+                    ? "마진이 높아 가격 결정력이나 규모의 경제가 있는 구조입니다. 경기 둔화 국면에서 이익 방어력이 상대적으로 크고, 시장이 질에 프리미엄을 주는 국면에서 자금이 몰릴 수 있습니다. 다만 높은 마진이 이미 배수에 반영됐는지는 밸류에이션과 함께 봐야 합니다."
+                    : v >= 5
+                      ? "마진이 중간 수준이라 매출 성장과 비용 관리 양쪽이 이익 방향을 정합니다. 원가·임금 압력이 마진을 먼저 건드립니다."
+                      : v >= 0
+                        ? "마진이 얇아 작은 매출·원가 충격에도 이익이 크게 흔들리는 구조입니다. 시장은 이런 기업에 낮은 배수를 적용하는 경향이 있습니다."
+                        : "적자 구조라 자금 조달 여건과 현금 소진 속도가 주가에 직접 전달됩니다. 신용 여건이 조여지면 희석성 증자 위험이 커집니다."
+                  : ratio.labelKo.includes("부채비율")
+                    ? v >= 200
+                      ? "레버리지가 높아 금리와 신용 스프레드 변화가 주주 가치에 증폭돼 전달됩니다. 차환 일정이 가까우면 민감도가 더 커집니다."
+                      : v >= 100
+                        ? "레버리지가 중간 수준이라 금리 변화의 전달은 이익 경로를 통해 완만하게 나타날 가능성이 큽니다."
+                        : "레버리지가 낮아 충격 국면에서 버틸 여력이 상대적으로 크고, 자사주·투자 같은 자본 배분 선택지도 넓습니다."
+                    : ratio.labelKo.includes("ROE") || ratio.labelKo.includes("ROA")
+                      ? v >= 15
+                        ? "자본 수익성이 높아 이익 재투자와 주주환원 여력이 큽니다. 다만 레버리지가 ROE를 밀어올린 것인지 부채비율과 함께 확인해야 합니다."
+                        : v >= 5
+                          ? "자본 수익성이 보통 수준이라, 개선 여부가 재평가의 관건입니다."
+                          : "자본 수익성이 낮아 시장이 낮은 배수를 적용하기 쉬운 구조입니다. 개선이 확인되면 재평가 폭이 클 수 있습니다."
+                      : "이 비율의 수준과 방향이 이익 전망과 자금 여건을 통해 주가에 전달됩니다.";
+                return { label: `${ratio.labelKo} ${fmtNumber(v, 1)}%`, text };
+              }),
+              ...["매출", "영업이익", "순이익", "영업현금흐름"].map((label) => {
+                const metric = data.metrics.find((m) => m.labelKo === label);
+                const hist = metric?.annualHistory ?? [];
+                if (hist.length < 2) return null;
+                const latest = hist[hist.length - 1];
+                const prev = hist[hist.length - 2];
+                if (!latest || !prev || prev.value <= 0) return null;
+                const growth = (latest.value / prev.value - 1) * 100;
+                return {
+                  label: `${label} 연간 변화 ${fmtSigned(growth, 1, "%")} (${prev.periodEnd} → ${latest.periodEnd})`,
+                  text: growth >= 15
+                    ? "빠른 성장이 확인되는 항목입니다. 시장은 성장 지속성을 가격에 반영하기 시작하므로, 다음 발표에서 둔화가 확인되면 되돌림 폭이 커질 수 있습니다."
+                    : growth >= 0
+                      ? "완만한 성장이 이어지고 있습니다. 방향이 유지되는지가 이익 전망 수정의 기준이 됩니다."
+                      : "감소가 확인되는 항목입니다. 일회성 요인인지 구조적 둔화인지에 따라 시장 반응이 갈리며, 가이던스 확인이 중요합니다.",
+                };
+              }),
+            ]}
+            caution="재무 비율은 같은 기간 정규화 값으로 계산했지만 업종마다 정상 수준이 다릅니다. 섹터 상대 위치는 종목 실무분석(PRAC)의 백분위와 함께 봐야 합니다."
+          />
           <div className="mt-3 overflow-x-auto">
             <table className="w-full min-w-[760px] border-collapse text-sm">
               <thead>
@@ -700,17 +840,21 @@ const BACKFILL_SCOPES: { scope: string; label: string }[] = [
   { scope: "events", label: "역사적 사건" },
   { scope: "audit", label: "커버리지 감사" },
   { scope: "v12", label: "V1.2 재무·신규 시리즈" },
+  { scope: "resume", label: "미완료 구간만 재개" },
 ];
 
 export function CoveragePanel({ setNotice }: { setNotice: (message: string) => void }) {
   const queryClient = useQueryClient();
   const [providerFilter, setProviderFilter] = useState("all");
   const [onlyNeeds, setOnlyNeeds] = useState(false);
+  // The audit table holds hundreds of rows; render a page at a time so
+  // opening Sources does not build a 100k-pixel page.
+  const [showCount, setShowCount] = useState(60);
   const query = useQuery({ queryKey: ["coverage"], queryFn: () => api.getCoverage({}) });
   const backfill = useMutation({
     mutationFn: (scope: string) =>
       api.runBackfill({
-        scope: scope as "all" | "fred" | "bea" | "bls" | "treasury" | "prices" | "sec" | "vintages" | "events" | "audit" | "v12",
+        scope: scope as "all" | "fred" | "bea" | "bls" | "treasury" | "prices" | "sec" | "vintages" | "events" | "audit" | "v12" | "resume",
         force: false,
       }),
     onSuccess: (result) => {
@@ -719,7 +863,19 @@ export function CoveragePanel({ setNotice }: { setNotice: (message: string) => v
     },
     onError: (error) => setNotice(`소급 수집 시작 실패: ${error instanceof Error ? error.message : String(error)}`),
   });
+  const recompute = useMutation({
+    mutationFn: () => api.getCoverage({ refresh: true }),
+    onSuccess: (result) => {
+      queryClient.setQueryData(["coverage"], result);
+      setNotice("커버리지 감사를 현재 저장 데이터로 다시 계산했습니다.");
+    },
+    onError: (error) => setNotice(`커버리지 재계산 실패: ${error instanceof Error ? error.message : String(error)}`),
+  });
   const data = query.data;
+  const auditedAt = data?.items.reduce<string | null>(
+    (latest, item) => (latest === null || item.auditedAt > latest ? item.auditedAt : latest),
+    null,
+  );
   const providers = [...new Set((data?.items ?? []).map((i) => i.provider))];
   const items = (data?.items ?? []).filter(
     (i) => (providerFilter === "all" || i.provider === providerFilter) && (!onlyNeeds || i.canBackfill),
@@ -743,7 +899,18 @@ export function CoveragePanel({ setNotice }: { setNotice: (message: string) => v
         소급 수집은 일상 갱신과 분리돼 구간별 체크포인트로 진행되며 중단 후 재개할 수 있습니다. 수집 가능한데 부족하게
         저장된 항목은 <strong className="text-[var(--warn)]">보완 필요</strong>로 표시됩니다.
         {data ? ` 현재 보완 필요 ${data.totals.needsBackfill}건.` : ""}
+        {auditedAt ? ` 감사 기준 ${new Date(auditedAt).toLocaleString("ko-KR")} (24시간 이내면 저장된 감사를 그대로 표시).` : ""}
       </p>
+      <div className="mt-2">
+        <button
+          type="button"
+          disabled={recompute.isPending}
+          onClick={() => recompute.mutate()}
+          className="border border-[var(--border-strong)] px-3 py-1 text-[13px] font-bold disabled:opacity-50"
+        >
+          {recompute.isPending ? "재계산 중…" : "커버리지 다시 계산"}
+        </button>
+      </div>
       <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="소급 수집 실행">
         {BACKFILL_SCOPES.map((item) => (
           <button
@@ -774,7 +941,9 @@ export function CoveragePanel({ setNotice }: { setNotice: (message: string) => v
               {data.jobs.map((job) => (
                 <tr key={job.jobKey} className="border-b border-[var(--border)] align-top">
                   <td className="px-2 py-1 font-bold">{job.jobKey}</td>
-                  <td className="px-2 py-1">{job.status}</td>
+                  <td className="px-2 py-1">
+                    {{ running: "실행 중", succeeded: "완료", partial: "부분 완료 (재개 가능)", failed: "실패 (재개 가능)" }[job.status] ?? job.status}
+                  </td>
                   <td className="max-w-[320px] break-words px-2 py-1 font-mono text-[11px] text-[var(--dim)]">
                     {job.checkpoint ?? "-"}
                   </td>
@@ -787,16 +956,16 @@ export function CoveragePanel({ setNotice }: { setNotice: (message: string) => v
         </div>
       )}
       <div className="mt-4 flex flex-wrap items-center gap-1.5" role="group" aria-label="제공처 필터">
-        <Chip label="전체" active={providerFilter === "all"} onClick={() => setProviderFilter("all")} />
+        <Chip label="전체" active={providerFilter === "all"} onClick={() => { setProviderFilter("all"); setShowCount(60); }} />
         {providers.map((provider) => (
           <Chip
             key={provider}
             label={provider}
             active={providerFilter === provider}
-            onClick={() => setProviderFilter(provider)}
+            onClick={() => { setProviderFilter(provider); setShowCount(60); }}
           />
         ))}
-        <Chip label="보완 필요만" active={onlyNeeds} onClick={() => setOnlyNeeds((v) => !v)} />
+        <Chip label="보완 필요만" active={onlyNeeds} onClick={() => { setOnlyNeeds((v) => !v); setShowCount(60); }} />
       </div>
       {query.isPending && <p className="mt-3 text-sm text-[var(--dim)]">커버리지를 계산 중입니다…</p>}
       {data && (
@@ -814,7 +983,7 @@ export function CoveragePanel({ setNotice }: { setNotice: (message: string) => v
               </tr>
             </thead>
             <tbody>
-              {items.map((item) => (
+              {items.slice(0, showCount).map((item) => (
                 <tr key={item.seriesPk} className="border-b border-[var(--border)] align-top">
                   <td className="px-2 py-2">
                     <div className="font-bold">
@@ -858,6 +1027,15 @@ export function CoveragePanel({ setNotice }: { setNotice: (message: string) => v
               ))}
             </tbody>
           </table>
+          {items.length > showCount && (
+            <button
+              type="button"
+              onClick={() => setShowCount((n) => n + 120)}
+              className="mt-3 border border-[var(--border-strong)] px-4 py-2 text-sm font-bold"
+            >
+              더 보기 ({fmtNumber(showCount, 0)} / {fmtNumber(items.length, 0)}행 표시 중)
+            </button>
+          )}
         </div>
       )}
     </section>

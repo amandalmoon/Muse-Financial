@@ -28,7 +28,6 @@ const fin = (x: number | null | undefined): x is number =>
 const fmt = (x: number | null, d = 2): string =>
   fin(x) ? x.toLocaleString("ko-KR", { minimumFractionDigits: d, maximumFractionDigits: d }) : "—";
 const fmtS = (x: number | null, d = 2): string => (fin(x) ? `${x >= 0 ? "+" : ""}${fmt(x, d)}` : "—");
-const r3 = (x: number | null) => (fin(x) ? Math.round(x * 1000) / 1000 : null);
 
 async function loadSeries(ctx: Ctx, pks: string[]): Promise<Map<string, Point[]>> {
   const db = ctx.db<typeof schema>();
@@ -599,11 +598,11 @@ function buildPayload(core: CoreStats): Payload {
     {
       study: "연구 E", item: "기업 성장·가치평가",
       definition: "SEC 정규화 재무 연간 이력, 시가총액=종가×유통주식, 배수=최신 연간 기준",
-      sample: "NVDA·AAPL·MSFT",
+      sample: "재무 보유 기업 중 시가총액 상위 25개 (연구 E 표)",
       original: "연구 E 표의 CAGR·마진·FCF·P/S·P/E·FCF 수익률",
       independent: "개념 충돌·수정 공시 검사는 정규화 단계에서 수행됨을 확인. 회계연도 기간말이 기업마다 달라 같은 '최신 연간' 비교는 시점 차이가 있다.",
       verdict: "주의 — 비교 시점",
-      detail: "배수는 성장 기대를 내포한 가격이며 저평가/고평가 판정이 아니다. P/E는 최신 연간 EPS 기준이라 분기 실적 반영 시점과 어긋날 수 있다. 성공한 3개 기업만으로 산업 일반화는 금지한다.",
+      detail: "배수는 성장 기대를 내포한 가격이며 저평가/고평가 판정이 아니다. P/E는 최신 연간 EPS 기준이라 분기 실적 반영 시점과 어긋날 수 있다. 현재 구성종목 표본만으로 산업 일반화는 금지한다.",
     },
     {
       study: "공통", item: "명목금리 분해 잔차",
@@ -1310,14 +1309,23 @@ export function createIntelligenceActions() {
     }),
     searchExperience: defineAction({
       description:
-        "Ranked TF-IDF search (word + character-bigram tokens, length-normalized) over structured research experience/failure memory, discovered questions and hypotheses, so a novel problem phrasing retrieves prior methods, failed models, refuted hypotheses, data limits and corrections with relevance scores. Benchmark answers are never indexed.",
+        "The single ranked memory-search entry point: TF-IDF search (word + character-bigram tokens, length-normalized) over structured research experience/failure memory, discovered questions and hypotheses, so a novel problem phrasing retrieves prior methods, failed models, refuted hypotheses, data limits and corrections with relevance scores. Returns hits across all three sources plus full experience rows for experience matches. Benchmark problems and answers are never indexed, so retrieval cannot leak them.",
       request: z.object({ query: z.string().trim().min(1).max(200) }),
       response: z.object({
+        hits: z.array(z.object({
+          source: z.string(), id: z.string(), title: z.string(), excerpt: z.string(),
+          score: z.number(), matchedTerms: z.array(z.string()),
+          confidence: z.string().nullable(),
+        })),
         matches: z.array(experienceSchema.extend({
           score: z.number(), matchedTerms: z.array(z.string()),
         })),
       }),
       async handler(ctx, args): Promise<{
+        hits: {
+          source: string; id: string; title: string; excerpt: string;
+          score: number; matchedTerms: string[]; confidence: string | null;
+        }[];
         matches: (z.infer<typeof experienceSchema> & { score: number; matchedTerms: string[] })[];
       }> {
         const db = ctx.db<typeof schema>();
@@ -1329,6 +1337,7 @@ export function createIntelligenceActions() {
           : [];
         const byId = new Map(rows.map((r) => [r.id, r]));
         return {
+          hits,
           matches: expHits.flatMap((h) => {
             const e = byId.get(h.id);
             return e ? [{

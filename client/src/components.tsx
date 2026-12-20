@@ -12,9 +12,7 @@ YAxis,
 } from "recharts";
 import {
 CATEGORY_LABELS,
-POLICY_KIND_LABELS,
 VERIFICATION_LABELS,
-fmtDateOnly,
 fmtEventTime,
 fmtKst,
 fmtNumber,
@@ -24,7 +22,6 @@ isStale,
 relativeTime,
 type Indicator,
 type NewsItem,
-type PolicyEvent,
 type Quote,
 } from "./lib";
 
@@ -254,164 +251,9 @@ export function IndicatorCard({
   );
 }
 
-export function QuoteCard({ quote, onSelect, selected }: { quote: Quote; onSelect?: (q: Quote) => void; selected?: boolean }) {
-  const history = quote.history.map((h) => ({ date: h.date, value: h.close }));
-  const body = (
-    <>
-      <div className="flex items-baseline justify-between gap-2">
-        <h3 className="text-[13px] font-bold leading-snug">{quote.labelKo}</h3>
-        <span className="shrink-0 font-mono text-[10px] tracking-wide text-[var(--dim)]">
-          {selected ? "선택됨 · " : ""}{quote.symbol}
-        </span>
-      </div>
-      {quote.price !== null ? (
-        <>
-          <p className="tnum mt-1 font-mono text-[17px] font-semibold leading-tight">
-            {fmtNumber(quote.price, quote.price >= 1000 ? 0 : 2)}
-            {quote.currency ? <span className="ml-1 text-[11px] font-normal text-[var(--dim)]">{quote.currency}</span> : null}
-          </p>
-          <p className="mt-0.5 text-xs">
-            <DeltaText
-              tone="market"
-              value={quote.changePercent}
-              label={
-                quote.changePercent !== null
-                  ? `${fmtSigned(quote.change, 2)} (${fmtSigned(quote.changePercent, 2, "%")})`
-                  : "전일 대비 정보 없음"
-              }
-            />
-          </p>
-          <div className="mt-1">
-            <Sparkline points={history.slice(-60)} up={(quote.changePercent ?? 0) >= 0} tone="market" label={`${quote.labelKo} 종가 이력`} />
-          </div>
-          <p className="mt-1 border-t border-[var(--border)] pt-1 text-[11px] leading-snug text-[var(--dim)]">
-            {quote.source === "finnhub" ? "Finnhub · " : quote.source === "finance" ? "Muse finance · " : ""}
-            {quote.marketStatus ? `장 상태 ${quote.marketStatus} · ` : ""}
-            기준 {quote.asOf ? fmtKst(quote.asOf) : "시각 미제공"} (한국 시간)
-            {quote.dayLow !== null && quote.dayHigh !== null
-              ? ` · 당일 ${fmtNumber(quote.dayLow, 2)}~${fmtNumber(quote.dayHigh, 2)}`
-              : ""}
-            {quote.prevClose !== null ? ` · 전일 종가 ${fmtNumber(quote.prevClose, 2)}` : ""}
-          </p>
-        </>
-      ) : (
-        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-          시세를 가져오지 못했습니다.{quote.lastError ? ` (${quote.lastError})` : ""}
-        </p>
-      )}
-    </>
-  );
-  if (!onSelect) return <article className={cellClass(selected)}>{body}</article>;
-  return (
-    <button type="button" onClick={() => onSelect(quote)} className={`${cellClass(selected)} w-full`} aria-label={`${quote.labelKo} 차트 보기`} aria-pressed={selected}>
-      {body}
-    </button>
-  );
-}
 
 /* Dark terminal band: the four index-tracking ETFs as one dense strip.
    Prices are ETF prices, never index levels — the label says so. */
-export function MarketStrip({
-  quotes,
-  onSelect,
-  selectedSymbol,
-}: {
-  quotes: Quote[];
-  onSelect?: (q: Quote) => void;
-  selectedSymbol?: string;
-}) {
-  const order = ["SPY", "QQQ", "DIA", "IWM"];
-  const shortLabel: Record<string, string> = {
-    SPY: "S&P 500 추종",
-    QQQ: "나스닥 100 추종",
-    DIA: "다우존스 추종",
-    IWM: "러셀 2000 추종",
-  };
-  const sorted = [...quotes].sort((a, b) => order.indexOf(a.symbol) - order.indexOf(b.symbol));
-  return (
-    <section
-      aria-label="주요 지수 추종 ETF"
-      className="border border-[var(--terminal-border)] bg-[var(--terminal-bg)] text-[var(--terminal-text)]"
-    >
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-b border-[var(--terminal-border)] px-3 py-1.5">
-        <span className="text-[11px] font-bold tracking-wide text-[var(--terminal-dim)]">
-          지수 추종 ETF 가격 <span className="font-medium">(지수 수준 아님)</span>
-        </span>
-        <span className="text-[11px] text-[var(--terminal-dim)]">
-          {sorted[0]?.marketStatus ? `장 상태 ${sorted[0].marketStatus} · ` : ""}
-          기준 <span className="nowrap font-mono">{sorted[0]?.asOf ? `${fmtKst(sorted[0].asOf)} 한국 시간` : "시각 미제공"}</span> · Finnhub
-        </span>
-      </div>
-      <div className="grid grid-cols-2 lg:grid-cols-4">
-        {sorted.map((q, i) => {
-          const up = (q.changePercent ?? 0) >= 0;
-          const selected = selectedSymbol === q.symbol;
-          const inner = (
-            <>
-              <span className="flex items-baseline justify-between gap-2">
-                <span className="text-[12px] font-bold leading-tight">
-                  <span className="sm:hidden">{shortLabel[q.symbol] ?? q.labelKo}</span>
-                  <span className="max-sm:hidden">{q.labelKo}</span>
-                </span>
-                <span className="font-mono text-[10px] text-[var(--terminal-dim)]">
-                  {selected ? "선택됨 · " : ""}{q.symbol}
-                </span>
-              </span>
-              {q.price !== null ? (
-                <>
-                  <span className="tnum mt-1 block font-mono text-[20px] font-semibold leading-none sm:text-[22px]">
-                    {fmtNumber(q.price, 2)}
-                    <span className="ml-1 text-[11px] font-normal text-[var(--terminal-dim)]">{q.currency ?? "USD"}</span>
-                  </span>
-                  <span
-                    className="tnum mt-1.5 block font-mono text-[12px] font-semibold"
-                    style={{ color: q.changePercent === null ? "var(--terminal-dim)" : up ? "#5fb49c" : "#d98a84" }}
-                  >
-                    {q.changePercent !== null ? (
-                      <>
-                        <span aria-hidden className="text-[9px]">{up ? "▲" : "▼"}</span>{" "}
-                        {fmtSigned(q.change, 2)} ({fmtSigned(q.changePercent, 2, "%")})
-                      </>
-                    ) : (
-                      "전일 대비 정보 없음"
-                    )}
-                  </span>
-                  <span className="mt-1 hidden font-mono text-[10px] text-[var(--terminal-dim)] sm:block">
-                    {q.dayLow !== null && q.dayHigh !== null ? `당일 ${fmtNumber(q.dayLow, 2)}–${fmtNumber(q.dayHigh, 2)}` : ""}
-                    {q.prevClose !== null ? ` · 전일 종가 ${fmtNumber(q.prevClose, 2)}` : ""}
-                  </span>
-                </>
-              ) : (
-                <span className="mt-2 block text-xs leading-relaxed text-[var(--terminal-dim)]">
-                  시세를 가져오지 못했습니다.{q.lastError ? ` (${q.lastError})` : ""}
-                </span>
-              )}
-            </>
-          );
-          const cls = `block px-3 py-2 text-left sm:py-2.5 ${i > 0 ? "border-l border-[var(--terminal-border)]" : ""} ${
-            i >= 2 ? "max-lg:border-t max-lg:border-[var(--terminal-border)]" : ""
-          } ${i === 2 ? "max-lg:border-l-0" : ""} ${
-            selected ? "bg-white/10 shadow-[inset_0_0_0_2px_var(--bronze)]" : ""
-          }`;
-          return onSelect ? (
-            <button
-              key={q.symbol}
-              type="button"
-              onClick={() => onSelect(q)}
-              className={cls}
-              aria-label={`${q.labelKo} 차트 보기${selected ? " (현재 선택됨)" : ""}`}
-              aria-pressed={selected}
-            >
-              {inner}
-            </button>
-          ) : (
-            <article key={q.symbol} className={cls}>{inner}</article>
-          );
-        })}
-      </div>
-    </section>
-  );
-}
 
 /* Sector heatmap: equal-area tiles, colour intensity = |daily change|
    against the day's largest move. The legend gradient uses the exact
@@ -539,6 +381,39 @@ export function VerificationBadge({ level }: { level: string }) {
   );
 }
 
+export interface GateLike {
+  status: "ok" | "caution" | "quarantined";
+  labelKo: string;
+  reasons: string[];
+}
+
+/** Plausibility-gate badge: 정상 renders nothing (the value speaks
+ * for itself); 주의/격리 show the state, with reasons in the title
+ * and, where the layout allows, as visible text next to it. */
+export function GateBadge({ gate, showReasons = false }: {
+  gate: GateLike; showReasons?: boolean;
+}) {
+  if (gate.status === "ok") return null;
+  const fg = gate.status === "quarantined" ? "var(--bad)" : "var(--warn)";
+  const bg = gate.status === "quarantined" ? "var(--bad-bg)" : "var(--warn-bg)";
+  return (
+    <span className="inline-flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+      <span
+        className="border px-1.5 py-px text-[10px] font-black tracking-wide"
+        style={{ borderColor: fg, color: fg, background: bg }}
+        title={gate.reasons.join(" · ")}
+      >
+        {gate.labelKo}
+      </span>
+      {showReasons && gate.reasons.length > 0 && (
+        <span className="text-[11px] leading-snug" style={{ color: fg }}>
+          {gate.reasons.join(" · ")}
+        </span>
+      )}
+    </span>
+  );
+}
+
 export function ImportanceDots({ value, showLabel = true }: { value: number; showLabel?: boolean }) {
   return (
     <span className="inline-flex items-center gap-1" title={`편집 중요도 ${value}/5 (높을수록 우선 보도)`}>
@@ -653,38 +528,6 @@ export function NewsCard({
   );
 }
 
-export function PolicyRow({ event }: { event: PolicyEvent }) {
-  const process = [
-    event.publishedAt ? `발표·게재 ${fmtDateOnly(event.publishedAt)}` : null,
-    event.commentCloseDate ? `의견 제출 마감 ${event.commentCloseDate}` : null,
-    event.effectiveDate ? `발효 ${event.effectiveDate}` : null,
-  ].filter((v): v is string => v !== null);
-  return (
-    <li className="px-3 py-2.5">
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[var(--dim)]">
-        <span className="border border-[var(--border-strong)] px-1.5 py-px font-bold text-[var(--text)]">
-          {POLICY_KIND_LABELS[event.kind] ?? event.kind}
-        </span>
-        <span className="nowrap font-mono text-[11px]">{fmtDateOnly(event.publishedAt)}</span>
-        {event.agency && <span>{event.agency}</span>}
-      </div>
-      <a
-        href={event.url}
-        target="_blank"
-        rel="noreferrer"
-        className="mt-1 block text-sm font-bold leading-snug text-[var(--text)] underline-offset-2 hover:underline"
-      >
-        {event.title}
-      </a>
-      {event.summary && <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-[var(--dim)]">{event.summary}</p>}
-      {process.length > 0 && (
-        <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
-          <strong className="text-[var(--text)]">진행 단계</strong> {process.join(" → ")} · 원문 링크에서 후속 문서 확인
-        </p>
-      )}
-    </li>
-  );
-}
 
 /* ------------------------------------------------------------------ */
 /* Chart system shared by both design modes.                           */

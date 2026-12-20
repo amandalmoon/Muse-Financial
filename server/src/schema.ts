@@ -53,9 +53,9 @@ export const fetchLogs = sqliteTable("fetch_logs", {
   calledAt: integer("called_at", { mode: "timestamp_ms" }).notNull(),
 });
 
-// Key/value store: SEC contact email and user-entered API keys
-// (Congress.gov / BEA / FRED official API). Keys are never returned to the
-// client — only a masked presence flag — and never logged.
+// Key/value store: SEC contact email and operational timestamps only.
+// Provider API keys (FRED / BEA / Congress.gov / Finnhub) live exclusively
+// in Muse Secure Vault connectors — never in this table, source, logs or UI.
 export const settings = sqliteTable("settings", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),
@@ -236,6 +236,87 @@ export const userState = sqliteTable("user_state", {
 export const watchlist = sqliteTable("watchlist", {
   ticker: text("ticker").primaryKey(),
   addedAt: integer("added_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// --- Listed universe: every Nasdaq-screener security + S&P 500 subset ---
+// One row per ticker ever seen. `listed` = present in the latest Nasdaq
+// screener download (all listed securities incl. preferred/warrants/
+// units/funds); `inSp500`/`active` = current S&P 500 constituent (active
+// kept as the historical name so existing S&P-scoped analysis keeps its
+// scope). Rows are never deleted when a security delists or leaves the
+// index, so stored price history keeps its provenance. Classification
+// (core/extended/watch/excluded) applies to common equity + ADR only:
+// preferred/warrant/unit/right/note/fund rows are inventoried but not
+// graded, because their vendor market cap repeats the issuer cap.
+// `provisionalGrade` uses the screener snapshot's single-day dollar
+// volume (collection priority + initial display, labeled provisional);
+// `grade`/`dollarVolume60` are the confirmed v1 classification from
+// stored bars (60-trading-day median dollar volume). marketCap is the
+// effective cap used everywhere: the Nasdaq screener's vendor figure
+// when published (dual share classes each carry a near-total company
+// cap, so cap weights are approximate), otherwise a derived cap =
+// SEC-reported shares outstanding x latest price, filled for the
+// ~335 equity securities the screener prints 0/no cap for (SPAC class
+// A, closed-end funds, dual classes). marketCapSource distinguishes
+// 'nasdaq' from 'shares_x_price'; the shares_* columns keep the
+// concept/class/period/filed/source behind a derived cap so it is
+// never presented as a vendor figure.
+export const universeMembers = sqliteTable("universe_members", {
+  symbol: text("symbol").primaryKey(), // constituent ticker, dot form (BRK.B)
+  name: text("name").notNull(),
+  sector: text("sector"), // GICS sector
+  subIndustry: text("sub_industry"),
+  cik: text("cik"),
+  dateAdded: text("date_added"),
+  marketCap: real("market_cap"), // USD, Nasdaq screener vendor figure
+  active: integer("active", { mode: "boolean" }).notNull().default(true),
+  firstSeenAt: integer("first_seen_at", { mode: "timestamp_ms" }).notNull(),
+  lastSeenAt: integer("last_seen_at", { mode: "timestamp_ms" }).notNull(),
+  priceFirstDate: text("price_first_date"),
+  priceLastDate: text("price_last_date"),
+  priceRows: integer("price_rows").notNull().default(0),
+  priceBackfilledAt: integer("price_backfilled_at", { mode: "timestamp_ms" }),
+  priceFetchedAt: integer("price_fetched_at", { mode: "timestamp_ms" }),
+  priceError: text("price_error"),
+  // SEC Company Facts progress, mirroring the price columns: every
+  // constituent is collectable, batch collection walks members that have
+  // never been attempted first, then the stalest attempt, so a member
+  // with no XBRL facts or a failed fetch never blocks the queue.
+  financialFactCount: integer("financial_fact_count").notNull().default(0),
+  // Latest filed date among stored facts, maintained at collection time
+  // (0022) so coverage lists never GROUP BY the multi-million-row
+  // company_financials table just to render.
+  financialLatestFiled: text("financial_latest_filed"),
+  financialFetchedAt: integer("financial_fetched_at", { mode: "timestamp_ms" }),
+  financialError: text("financial_error"),
+  // Full listed-universe fields (0020). sector stays GICS (S&P list);
+  // nasdaqSector/industry are the screener taxonomy for every security.
+  listed: integer("listed", { mode: "boolean" }).notNull().default(false),
+  inSp500: integer("in_sp500", { mode: "boolean" }).notNull().default(false),
+  securityType: text("security_type"), // common|adr|preferred|warrant|unit|right|note|fund
+  exchange: text("exchange"), // SEC company_tickers_exchange
+  nasdaqSector: text("nasdaq_sector"),
+  industry: text("industry"),
+  country: text("country"),
+  ipoYear: integer("ipo_year"),
+  lastSale: real("last_sale"),
+  dayVolume: real("day_volume"),
+  dayChangePct: real("day_change_pct"),
+  screenerAt: integer("screener_at", { mode: "timestamp_ms" }),
+  provisionalGrade: text("provisional_grade"), // core|extended|watch|excluded|unclassified
+  grade: text("grade"), // confirmed grade from stored 60d bars, null until computed
+  dollarVolume60: real("dollar_volume_60"),
+  gradeAsOf: text("grade_as_of"), // last bar date behind the confirmed grade
+  // Shares-outstanding market-cap fallback (0021).
+  marketCapSource: text("market_cap_source"), // nasdaq | shares_x_price | null
+  sharesOutstanding: real("shares_outstanding"),
+  sharesClass: text("shares_class"), // class label behind the share count, e.g. Class A / 전체 종류 합계
+  sharesConcept: text("shares_concept"), // dei:EntityCommonStockSharesOutstanding | us-gaap:CommonStockSharesOutstanding | cef:OutstandingSecurityHeldShares
+  sharesPeriodEnd: text("shares_period_end"), // instant date the share count is as of
+  sharesFiled: text("shares_filed"), // filing date that reported it
+  sharesSourceUrl: text("shares_source_url"), // SEC filing index / companyconcept URL
+  sharesFetchedAt: integer("shares_fetched_at", { mode: "timestamp_ms" }),
+  sharesError: text("shares_error"), // why no share count could be confirmed
 });
 
 // One row per completed news collection run: how many events were new,
@@ -754,4 +835,83 @@ export const intelligenceAudits = sqliteTable("intelligence_audits", {
   generatedAt: integer("generated_at", { mode: "timestamp_ms" }).notNull(),
   payloadJson: text("payload_json").notNull(),
   dataFingerprint: text("data_fingerprint").notNull(),
+});
+
+// --- Phase 3·4 empirical research ---
+// Policy comparison, experience-transfer and independent-evaluation
+// experiments are frozen like the v3 pilot (manifest hash, as-of,
+// snapshots, memory snapshot, prompt/tool/policy versions) but kept in
+// separate tables so the pilot record is never rewritten. Cells are
+// append-only with a unique (experiment, problem, condition) index;
+// reviews (semantic grading, failure reclassification) accumulate
+// beside the automatic scores instead of replacing them; reports are
+// immutable snapshots, including experiments with no improvement.
+export const empiricalExperiments = sqliteTable("empirical_experiments", {
+  id: text("id").primaryKey(),
+  kind: text("kind").notNull(), // policy|transfer|independent_eval
+  runLabel: text("run_label").notNull().unique(),
+  status: text("status").notNull(), // prepared|partial|complete
+  asOf: text("as_of").notNull(),
+  manifestJson: text("manifest_json").notNull(),
+  manifestHash: text("manifest_hash").notNull(),
+  expectedCells: integer("expected_cells").notNull(),
+  completedCells: integer("completed_cells").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  completedAt: integer("completed_at", { mode: "timestamp_ms" }),
+});
+
+export const empiricalCells = sqliteTable(
+  "empirical_cells",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    experimentId: text("experiment_id").notNull(),
+    problemId: text("problem_id").notNull(),
+    condition: text("condition").notNull(), // policy or memory condition
+    answer: text("answer").notNull(),
+    draftAnswer: text("draft_answer"),
+    numericAnswer: real("numeric_answer"),
+    answerUnit: text("answer_unit"),
+    expectedValue: real("expected_value"),
+    correct: integer("correct", { mode: "boolean" }).notNull(),
+    score: real("score").notNull(), // 0..1 (numeric correct=1, rubric fraction)
+    failureClass: text("failure_class"),
+    failureDetail: text("failure_detail"),
+    evidenceJson: text("evidence_json"),
+    memoryHitsJson: text("memory_hits_json"),
+    modelCalls: integer("model_calls").notNull().default(0),
+    toolCalls: integer("tool_calls").notNull().default(0),
+    durationMs: integer("duration_ms"),
+    promptHash: text("prompt_hash"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("empirical_cells_unique_idx").on(
+      table.experimentId, table.problemId, table.condition,
+    ),
+  ],
+);
+
+export const empiricalReviews = sqliteTable(
+  "empirical_reviews",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    cellRef: text("cell_ref").notNull(), // pilot:<problem>:<system> | empirical:<cellId>
+    reviewKind: text("review_kind").notNull(), // semantic|failure_reclassification
+    verdict: text("verdict").notNull(),
+    score: real("score"),
+    detailJson: text("detail_json").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("empirical_reviews_unique_idx").on(table.cellRef, table.reviewKind),
+  ],
+);
+
+export const empiricalReports = sqliteTable("empirical_reports", {
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+  payloadJson: text("payload_json").notNull(),
+  dataFingerprint: text("data_fingerprint").notNull(),
+  generatedAt: integer("generated_at", { mode: "timestamp_ms" }).notNull(),
 });

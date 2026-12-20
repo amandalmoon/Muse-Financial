@@ -1,17 +1,19 @@
-// V1.0 panels: Congress.gov bills, official calendar, ALFRED vintages,
-// sector returns, auto-refresh plan, live acceptance checks.
+// V1.0 panels: Congress.gov bills, ALFRED vintages, sector returns,
+// auto-refresh plan. (Calendar and acceptance panels were retired in
+// the 2026-12-17 optimization: the calendar lives in design.tsx and
+// live checks in getOperations.)
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import { Chip, EmptyState, SectionTitle } from "./components";
+import { MarketImpact, has, sPct } from "./impact";
 import { fmtNumber, fmtSigned, type Quote } from "./lib";
 
 const FIELDS = actionFields<typeof Actions>();
 
 type Bill = ApiResponse<typeof api, "getBills">["items"][number];
-type CalendarItem = ApiResponse<typeof api, "getCalendar">["items"][number];
 
 const STAGE_FILTERS: [string, string][] = [
   ["all", "전체 단계"],
@@ -178,6 +180,33 @@ export function BillsPanel({ onOpenNews }: { onOpenNews: (id: number) => void })
       ) : (
         <>
           <p className="mt-3 text-xs text-[var(--dim)]">조건에 맞는 법안 총 {bills.data.total}건</p>
+          {(() => {
+            const items = bills.data.items;
+            if (items.length === 0) return null;
+            const late = items.filter((b) => ["passed_both", "presented", "signed", "law"].includes(b.stage)).length;
+            const early = items.filter((b) => ["introduced", "committee"].includes(b.stage)).length;
+            const vetoed = items.filter((b) => b.stage === "vetoed").length;
+            return (
+              <MarketImpact
+                title="입법 단계 분포의 시장 영향"
+                items={[
+                  {
+                    label: `표시 ${items.length}건 중 후기 단계(양원 통과 이후) ${late}건 · 초기 단계(발의·위원회) ${early}건`,
+                    text: late > 0
+                      ? "후기 단계 법안은 규제 비용·보조금·세제 같은 현금흐름 효과가 현실화될 확률이 높아, 시장은 관련 섹터의 이익 전망에 통과 확률을 곱해 반영하기 시작합니다. 서명·발효 시점과 시행 규칙이 확정될수록 반영 폭이 커집니다."
+                      : "표시된 법안이 모두 초기 단계라, 현금흐름 효과보다 헤드라인에 따른 섹터 변동성이 먼저 나타나는 구간입니다. 시장은 통과 확률을 낮게 할인하므로 발의 자체의 가격 영향은 제한적인 경우가 많습니다.",
+                  },
+                  vetoed > 0
+                    ? {
+                        label: `거부권 ${vetoed}건`,
+                        text: "거부권이 행사된 법안은 재의결로 뒤집히지 않는 한 정책 효과가 사라지므로, 통과 기대가 반영됐던 섹터에서는 되돌림이 나타날 수 있습니다.",
+                      }
+                    : null,
+                ]}
+                caution="위 분포는 현재 필터로 표시된 법안 기준입니다. 개별 법안의 시장 영향은 정책 분야와 적용 대상 기업의 매출·비용 구조에 따라 갈리므로, 단계만으로 방향을 단정하지 않습니다."
+              />
+            );
+          })()}
           <ul className="mt-2 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
             {bills.data.items.map((bill) => (
               <BillRow key={bill.id} bill={bill} onOpenNews={onOpenNews} />
@@ -189,266 +218,9 @@ export function BillsPanel({ onOpenNews }: { onOpenNews: (id: number) => void })
   );
 }
 
-const SOURCE_LABELS: Record<string, string> = {
-  bls: "BLS",
-  bea: "BEA",
-  fed: "연준",
-  census: "센서스국",
-  eia: "EIA",
-  treasury: "재무부",
-  congress: "의회",
-  earnings: "실적 (IR)",
-  finnhub: "실적 (Finnhub)",
-  fedreg: "Federal Register",
-};
-const KIND_LABELS: Record<string, string> = {
-  indicator: "경제지표 발표",
-  fomc: "FOMC",
-  fomc_minutes: "FOMC 의사록",
-  auction: "국채 입찰",
-  hearing: "의회 청문회",
-  earnings: "기업 실적",
-  deadline: "의견 제출 마감",
-};
 
-function fmtKstFromUtc(iso: string | null): string | null {
-  if (!iso) return null;
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return null;
-  return new Intl.DateTimeFormat("ko-KR", {
-    timeZone: "Asia/Seoul",
-    month: "numeric",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(date);
-}
 
-function CalendarRow({ item }: { item: CalendarItem }) {
-  const kst = fmtKstFromUtc(item.startsAtUtc);
-  const isVendor = item.source === "finnhub" || (item.kind === "earnings" && !item.confirmed);
-  const sourceBadge = isVendor
-    ? "벤더 예정 일정"
-    : item.kind === "earnings"
-      ? "기업 IR 확정 일정"
-      : "공식 일정";
-  return (
-    <li className="px-3 py-3 sm:px-4">
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        <span className="tnum font-mono text-xs font-bold">
-          {item.eventTimeEt ? `${item.eventTimeEt} ET` : "시간 미제공"}
-          {kst ? <span className="font-sans font-semibold text-[var(--dim)]"> · 한국 {kst}</span> : null}
-        </span>
-        <span
-          className="border px-1.5 py-0.5 text-[11px] font-bold"
-          style={{
-            borderColor: isVendor ? "var(--warn)" : "var(--ok)",
-            color: isVendor ? "var(--warn)" : "var(--ok)",
-          }}
-        >
-          {sourceBadge}
-        </span>
-        <span className="text-[11px] font-semibold text-[var(--dim)]">
-          {SOURCE_LABELS[item.source] ?? item.source} · {KIND_LABELS[item.kind] ?? item.kind}
-        </span>
-        {!item.confirmed && (
-          <span className="border border-[var(--warn)] px-1.5 py-0.5 text-[11px] font-black text-[var(--warn)]">
-            미확정
-          </span>
-        )}
-      </div>
-      {item.sourceUrl.includes("finnhub.io/pricing") ? (
-        <p className="mt-1 text-sm font-bold leading-snug">{item.titleKo}</p>
-      ) : (
-        <a
-          href={item.sourceUrl}
-          target="_blank"
-          rel="noreferrer"
-          className="mt-1 block text-sm font-bold leading-snug text-[var(--accent)] underline-offset-2 hover:underline"
-        >
-          {item.titleKo}
-        </a>
-      )}
-      <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-        {item.referencePeriod ? `측정 기간·대상: ${item.referencePeriod} · ` : ""}
-        {item.actualLabel ?? "실제치 미발표"}
-        {item.previousLabel ? ` · ${item.previousLabel}` : ""}
-        {" · "}
-        {item.consensusValue !== null
-          ? `예상치 ${fmtNumber(item.consensusValue, 3)}${item.consensusNote ? ` (${item.consensusNote})` : ""}`
-          : item.kind === "earnings"
-            ? "EPS 예상 미제공"
-            : "예상치: 검증된 제공처 없음 (미제공)"}
-      </p>
-      {item.changeNote && (
-        <p className="mt-1 text-xs font-semibold text-[var(--warn)]">
-          일정 변경: {item.previousDate ? `이전 ${item.previousDate} → 현재 ${item.eventDate}. ` : ""}{item.changeNote}
-        </p>
-      )}
-    </li>
-  );
-}
 
-export function CalendarPanel({
-  setNotice,
-  watchlist = [],
-}: {
-  setNotice: (message: string) => void;
-  watchlist?: string[];
-}) {
-  const queryClient = useQueryClient();
-  const [kind, setKind] = useState("all");
-  const [scope, setScope] = useState<"major" | "watch" | "all">("major");
-  const [horizon, setHorizon] = useState<7 | 30 | 60>(30);
-  const calendar = useQuery({
-    queryKey: ["calendar"],
-    queryFn: () => api.getCalendar({ pastDays: 14, futureDays: 90 }),
-  });
-  const refresh = useMutation({
-    mutationFn: () => api.refreshProvider({ provider: "calendar", force: true }),
-    onSuccess: (result) =>
-      setNotice(
-        result.result.ok
-          ? (result.result.message ?? "캘린더 수집을 완료했습니다.")
-          : `캘린더 수집 실패: ${result.result.error ?? ""} 기존 일정은 유지됩니다.`,
-      ),
-    onSettled: () => queryClient.invalidateQueries(),
-  });
-  const tracked = [...new Set(["AAPL", "NVDA", "MSFT", ...watchlist])];
-  const isTrackedEarnings = (item: CalendarItem) =>
-    item.kind === "earnings" && tracked.some((symbol) => item.titleKo.startsWith(`${symbol} `));
-  const isMajor = (item: CalendarItem) =>
-    item.kind === "fomc" ||
-    item.kind === "fomc_minutes" ||
-    item.kind === "indicator" ||
-    isTrackedEarnings(item);
-  const todayEt = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York" }).format(new Date());
-  const horizonDate = (() => {
-    const date = new Date(`${todayEt}T12:00:00Z`);
-    date.setUTCDate(date.getUTCDate() + horizon);
-    return date.toISOString().slice(0, 10);
-  })();
-  const scoped = (calendar.data?.items ?? []).filter((item) => {
-    if (kind !== "all" && item.kind !== kind) return false;
-    if (scope === "major") return isMajor(item);
-    if (scope === "watch") return isTrackedEarnings(item);
-    return true;
-  });
-  const upcoming = scoped.filter((item) => item.eventDate >= todayEt && item.eventDate <= horizonDate);
-  const past = scoped.filter((item) => item.eventDate < todayEt).reverse();
-  const grouped = [...upcoming.reduce((map, item) => {
-    const list = map.get(item.eventDate) ?? [];
-    list.push(item);
-    map.set(item.eventDate, list);
-    return map;
-  }, new Map<string, CalendarItem[]>())];
-  const kinds: [string, string][] = [
-    ["all", "전체 종류"],
-    ["indicator", "경제지표"],
-    ["fomc", "FOMC"],
-    ["auction", "국채 입찰"],
-    ["hearing", "청문회"],
-    ["earnings", "실적"],
-    ["deadline", "마감"],
-  ];
-  const dateHeading = (date: string) => {
-    const label = new Intl.DateTimeFormat("ko-KR", {
-      timeZone: "UTC",
-      month: "long",
-      day: "numeric",
-      weekday: "long",
-    }).format(new Date(`${date}T12:00:00Z`));
-    return date === todayEt ? `오늘 · ${label}` : label;
-  };
-  return (
-    <>
-      <SectionTitle
-        right={
-          <button
-            type="button"
-            disabled={refresh.isPending}
-            onClick={() => refresh.mutate()}
-            className="border border-[var(--border)] bg-[var(--surface)] px-4 py-1.5 text-[13px] font-bold disabled:opacity-50"
-          >
-            {refresh.isPending ? "수집 중…" : "일정 새로고침"}
-          </button>
-        }
-      >
-        경제·정치 캘린더
-      </SectionTitle>
-      <details className="border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
-        <summary className="text-xs font-bold text-[var(--dim)]">일정 출처와 시간 기준</summary>
-        <p className="pb-1.5 text-xs leading-relaxed text-[var(--dim)]">
-          BLS·BEA·연준·센서스국·EIA·재무부·의회 공식 일정과 기업 IR 확정 실적은 공식 일정으로, Finnhub 실적
-          캘린더는 벤더 예정 일정으로 구분합니다. 미확정 일정은 확정으로 바꾸지 않습니다. 시간은 미국 동부시간
-          (ET, 서머타임 반영)과 한국 시간을 함께 표시하고, 일정이 바뀌면 이전 날짜를 남깁니다.
-        </p>
-      </details>
-      <div className="mt-3 flex flex-wrap items-center gap-2" role="group" aria-label="일정 범위 필터">
-        <span className="text-xs font-bold text-[var(--dim)]">범위</span>
-        <Chip label="주요 일정" active={scope === "major"} onClick={() => setScope("major")} />
-        <Chip label="관심 기업" active={scope === "watch"} onClick={() => setScope("watch")} />
-        <Chip label="전체 일정" active={scope === "all"} onClick={() => setScope("all")} />
-        <span className="mx-1 hidden h-4 w-px bg-[var(--border)] sm:inline-block" aria-hidden />
-        <span className="text-xs font-bold text-[var(--dim)]">기간</span>
-        <Chip label="앞으로 7일" active={horizon === 7} onClick={() => setHorizon(7)} />
-        <Chip label="앞으로 30일" active={horizon === 30} onClick={() => setHorizon(30)} />
-        <Chip label="앞으로 60일" active={horizon === 60} onClick={() => setHorizon(60)} />
-      </div>
-      <div className="mt-2 flex flex-wrap gap-2" role="group" aria-label="일정 종류 필터">
-        {kinds.map(([value, label]) => (
-          <Chip key={value} label={label} active={kind === value} onClick={() => setKind(value)} />
-        ))}
-      </div>
-      <p className="mt-2 text-xs text-[var(--dim)]">
-        기본값은 앞으로 30일 주요 일정입니다. 주요 일정은 경제지표·FOMC·추적 기업 실적이며, 관심 기업은 {tracked.join(", ")} 실적만 표시합니다.
-      </p>
-      {calendar.isPending ? (
-        <p className="py-6 text-sm text-[var(--dim)]">일정을 불러오는 중입니다…</p>
-      ) : upcoming.length === 0 && past.length === 0 ? (
-        <div className="mt-3">
-          <EmptyState>
-            선택한 범위와 기간에 저장된 일정이 없습니다. 기간을 넓히거나 전체 일정으로 바꾸거나, 일정 새로고침을 실행하세요.
-          </EmptyState>
-        </div>
-      ) : (
-        <>
-          <h3 className="mt-4 text-sm font-black">
-            다가오는 일정 {upcoming.length}건 · {todayEt} ~ {horizonDate} (미국 동부 날짜)
-          </h3>
-          {grouped.length === 0 ? (
-            <div className="mt-2"><EmptyState>선택한 기간 안에 다가오는 일정이 없습니다.</EmptyState></div>
-          ) : (
-            grouped.map(([date, items]) => (
-              <section key={date} aria-label={`${date} 일정`} className="mt-4">
-                <h4 className="flex flex-wrap items-baseline justify-between gap-2 border-t-2 border-[var(--text)] pt-2 text-sm font-black">
-                  <span>{dateHeading(date)}</span>
-                  <span className="nowrap font-mono text-[11px] font-semibold text-[var(--dim)]">{date} ET · {items.length}건</span>
-                </h4>
-                <ul className="mt-2 divide-y divide-[var(--border)] border border-[var(--border)] bg-[var(--surface)]">
-                  {items.map((item) => (
-                    <CalendarRow key={item.id} item={item} />
-                  ))}
-                </ul>
-              </section>
-            ))
-          )}
-          {past.length > 0 && (
-            <details className="mt-6 border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
-              <summary className="text-sm font-bold">최근 지난 일정 {Math.min(past.length, 20)}건 보기</summary>
-              <ul className="mt-2 divide-y divide-[var(--border)] opacity-85">
-                {past.slice(0, 20).map((item) => (
-                  <CalendarRow key={item.id} item={item} />
-                ))}
-              </ul>
-            </details>
-          )}
-        </>
-      )}
-    </>
-  );
-}
 
 const VINTAGE_OPTIONS: [string, string][] = [
   ["fred:GDPC1", "실질 GDP 수준"],
@@ -471,7 +243,7 @@ export function VintagePanel({ setNotice }: { setNotice: (message: string) => vo
     queryFn: () => api.getVintages({ id: seriesId }),
   });
   const refresh = useMutation({
-    mutationFn: () => api.refreshVintages({}),
+    mutationFn: () => api.refreshProvider({ provider: "fred-vintages", force: true }),
     onSuccess: (result) =>
       setNotice(result.result.message ?? result.result.error ?? "빈티지 수집을 시작했습니다."),
     onSettled: () => queryClient.invalidateQueries(),
@@ -543,6 +315,41 @@ export function VintagePanel({ setNotice }: { setNotice: (message: string) => vo
           <p className="px-4 py-2 text-[11px] text-[var(--dim)]">
             단위: {vintages.data.unit}. 같은 값의 재발표는 수정으로 세지 않습니다.
           </p>
+          {(() => {
+            const periods = vintages.data.periods;
+            const latest = [...periods].sort((a, b) => a.periodDate.localeCompare(b.periodDate)).at(-1);
+            if (!latest) return null;
+            const revised = periods.filter((p) => p.revisionCount > 0);
+            const up = revised.filter((p) => p.revisionAbs > 0).length;
+            const down = revised.filter((p) => p.revisionAbs < 0).length;
+            const avgAbsPct = (() => {
+              const vals = periods.map((p) => p.revisionPct).filter(has).map((v) => Math.abs(v));
+              return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+            })();
+            return (
+              <div className="px-3 pb-3">
+                <MarketImpact
+                  title={`${vintages.data.titleKo} 수정 결과의 시장 영향`}
+                  items={[
+                    {
+                      label: `최근 관측 ${latest.periodDate} 수정 폭 ${fmtSigned(latest.revisionAbs, 3)}${latest.revisionPct !== null ? ` (${fmtSigned(latest.revisionPct, 2, "%")})` : ""}`,
+                      text: latest.revisionAbs > 0
+                        ? "최초 발표보다 실제 수준이 높게 수정됐습니다. 시장은 발표 시점에 낮은 값을 기준으로 금리·이익 전망을 세웠으므로, 상향 수정이 누적되면 경기 판단과 정책 경로 기대가 뒤늦게 조정될 수 있습니다."
+                        : latest.revisionAbs < 0
+                          ? "최초 발표보다 실제 수준이 낮게 수정됐습니다. 발표 시점의 시장 반응이 과대했을 가능성이 있어, 하향 수정이 누적되면 성장·정책 기대가 뒤늦게 낮아질 수 있습니다."
+                          : "최근 관측은 수정이 없어 최초 발표값이 그대로 유지되고 있습니다. 이 지표는 발표 시점 정보의 신뢰도가 상대적으로 높다는 뜻입니다.",
+                    },
+                    revised.length > 0
+                      ? {
+                          label: `표시 ${periods.length}개 기간 중 수정 ${revised.length}개 (상향 ${up} · 하향 ${down})`,
+                          text: `${has(avgAbsPct) ? `평균 수정 폭은 최초값의 ${fmtNumber(avgAbsPct, 2)}%입니다. ` : ""}수정이 한쪽으로 치우치면 최초 발표에 체계적 편향이 있다는 뜻이라, 시장은 발표값을 그 방향으로 할인해 읽기 시작합니다. 수정 폭이 큰 지표일수록 발표 당일 반응보다 수정 이후의 추세가 더 중요합니다.`,
+                        }
+                      : null,
+                  ]}
+                />
+              </div>
+            );
+          })()}
         </div>
       )}
     </>
@@ -617,6 +424,35 @@ export function SectorReturnsTable({ sectors }: { sectors: Quote[] }) {
       <p className="px-4 py-2 text-[11px] text-[var(--dim)]">
         저장된 일봉 종가로 계산한 가격 수익률입니다 (배당 제외). 지수 자체가 아닌 섹터 ETF 수익률입니다.
       </p>
+      {(() => {
+        const withM1 = rows.filter((r) => has(r.m1));
+        if (withM1.length < 2) return null;
+        const best = withM1[0];
+        const worst = withM1[withM1.length - 1];
+        if (!best || !worst) return null;
+        const advancers = withM1.filter((r) => (r.m1 ?? 0) > 0).length;
+        return (
+          <div className="px-3 pb-3">
+            <MarketImpact
+              title="섹터 수익률 결과의 시장 영향"
+              items={[
+                {
+                  label: `1개월 최강 ${best.label} ${sPct(best.m1, 2)} · 최약 ${worst.label} ${sPct(worst.m1, 2)}`,
+                  text: `섹터 간 격차가 ${fmtNumber((best.m1 ?? 0) - (worst.m1 ?? 0), 1)}%p입니다. 격차가 벌어지는 국면에서는 금리·원자재·정책 뉴스가 업종별 이익 전망을 다르게 건드리고 있어, 지수 방향보다 섹터 배분이 성과를 좌우합니다. 격차가 좁아지면 시장 전체 요인이 다시 지배합니다.`,
+                },
+                {
+                  label: `1개월 상승 섹터 ${advancers}/${withM1.length}`,
+                  text: advancers >= withM1.length * 0.8
+                    ? "대부분 섹터가 함께 오른 넓은 상승으로 지수 상승의 질이 좋은 구조입니다. 과열이 쌓이면 차익 매물이 넓게 나올 수 있습니다."
+                    : advancers <= withM1.length * 0.2
+                      ? "대부분 섹터가 함께 내린 넓은 하락으로, 섹터 선별보다 시장 전체 요인이 지배하는 국면입니다. 분산 효과가 약해지는 구간입니다."
+                      : "섹터 방향이 갈리는 로테이션 국면입니다. 자금이 어느 섹터에서 어느 섹터로 이동하는지가 다음 국면의 단서가 됩니다.",
+                },
+              ]}
+            />
+          </div>
+        );
+      })()}
     </div>
   );
 }
@@ -670,39 +506,3 @@ export function AutoRefreshPlanPanel() {
   );
 }
 
-export function AcceptancePanel() {
-  const acceptance = useQuery({
-    queryKey: ["acceptance"],
-    queryFn: () => api.getAcceptance({}),
-  });
-  return (
-    <>
-      <SectionTitle right={<span className="text-xs text-[var(--dim)]">저장 데이터에서 실시간 계산</span>}>
-        최종 인수 시험 (라이브 점검)
-      </SectionTitle>
-      {acceptance.isPending ? (
-        <p className="py-4 text-sm text-[var(--dim)]">점검 중입니다…</p>
-      ) : !acceptance.data ? (
-        <p className="py-4 text-sm text-[var(--bad)]">점검 결과를 불러오지 못했습니다.</p>
-      ) : (
-        <ul className="divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
-          {acceptance.data.checks.map((check) => (
-            <li key={check.label} className="px-4 py-3">
-              <p className="text-sm font-bold">
-                <span style={{ color: check.ok ? "var(--ok)" : "var(--warn)" }}>
-                  {check.ok ? "● 통과" : "● 미충족"}
-                </span>{" "}
-                {check.label}
-              </p>
-              <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">{check.evidence}</p>
-            </li>
-          ))}
-        </ul>
-      )}
-      <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-        수동 갱신, API 장애 후 복구(모의 HTTP 500 시험 버튼), 재접속 후 상태 유지는 위 제공처 카드와 호출
-        기록에서 직접 확인할 수 있습니다.
-      </p>
-    </>
-  );
-}

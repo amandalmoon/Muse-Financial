@@ -8,6 +8,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
 import { fmtKstFull, fmtNumber, fmtSigned } from "./lib";
 import { Chip, EmptyState, MultiSeriesChart, SectionTitle } from "./components";
+import { MarketImpact, correlationPhrase, has, sPct } from "./impact";
 import type { ResearchReport, ResearchWorkspace } from "../../server/src/research";
 
 type Section = "reports" | "inspection" | "methods" | "domains" | "regimes" | "audit";
@@ -439,6 +440,25 @@ function DomainsView({ workspace }: { workspace: ResearchWorkspace }) {
             <p className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">
               <strong className="text-[var(--text)]">지표 간 불일치:</strong> {domain.disagreement}
             </p>
+            <p className="mt-1 text-[13px] leading-relaxed">
+              <strong>시장 영향</strong>{" "}
+              <span className="text-[var(--dim)]">
+                {domain.labelKo.includes("물가")
+                  ? "물가 영역의 판단은 연준 정책 경로와 실질금리를 통해 할인율에 전달됩니다. 물가 압력이 강하다는 판단이 이어지면 배수 확장이 제한되고, 둔화 판단이 굳어지면 완화 기대가 주가 지지가 됩니다."
+                  : domain.labelKo.includes("노동")
+                    ? "노동 영역은 소비·임금·정책 경로를 동시에 건드립니다. 고용이 강하면 이익은 지지되지만 긴축 명분이 남고, 급격히 식으면 완화 기대와 이익 하향 우려가 충돌합니다."
+                    : domain.labelKo.includes("신용") || domain.labelKo.includes("유동성")
+                      ? "신용·유동성 영역은 차입 비용과 강제 매도 가능성을 통해 시장 전체에 전달됩니다. 여건이 조여지면 하이일드·소형주가 먼저 약해지고, 완화되면 배수와 스프레드가 함께 지지됩니다."
+                      : domain.labelKo.includes("통화") || domain.labelKo.includes("재정")
+                        ? "정책 영역은 금리·달러·발행 수급을 통해 할인율과 기간 프리미엄에 전달됩니다. 정책 방향의 변화는 섹터 로테이션을 일으키기 쉽습니다."
+                        : domain.labelKo.includes("부동산")
+                          ? "부동산 영역은 금리 민감도와 가계 자산 효과를 통해 전달됩니다. 주택 둔화는 건설·자재·금융 섹터와 신용 여건에 먼저 나타납니다."
+                          : domain.labelKo.includes("무역") || domain.labelKo.includes("환율")
+                            ? "무역·환율 영역은 수출 기업 이익 환산과 원자재 가격을 통해 전달됩니다. 달러 방향이 섹터 상대 성과를 가르기 쉽습니다."
+                            : "이 영역의 판단은 기업 매출·이익 전망을 통해 주가에 전달됩니다. 판단이 바뀌는 방향과 속도가 이익 전망 수정의 기준이 됩니다."}
+                {" "}현재 판단은 “{domain.judgment}”입니다. 지표 간 불일치가 크면 시장 반응은 어느 지표가 정책·이익에 더 직접 닿는지에 따라 갈립니다.
+              </span>
+            </p>
             <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
               {domain.indicators.map((indicator) => (
                 <div key={indicator.id} className="border border-[var(--border)] px-2.5 py-2">
@@ -506,6 +526,17 @@ function RegimesView({ workspace }: { workspace: ResearchWorkspace }) {
         ))}
       </div>
 
+      <MarketImpact
+        title="국면 비교 결과의 시장 영향"
+        items={workspace.regimeMetrics
+          .filter((metric) => metric.closestRegime)
+          .map((metric) => ({
+            label: `${metric.labelKo} · 가장 가까운 국면 ${metric.closestRegime}`,
+            text: `최신 ${fmtNumber(metric.currentLatest, 2)}${metric.unit}가 단일 지표 거리상 이 국면에 가장 가깝습니다. 당시와 지금은 정책 여력, 부채 수준, 밸류에이션이 달라 같은 지표값이라도 시장 반응이 다를 수 있습니다. 유사성은 시나리오 점검의 출발점이지 그 국면의 재현이나 전망이 아닙니다.`,
+          }))}
+        caution="지표마다 가장 가까운 국면이 다르면 현재 환경이 어느 한 과거 국면으로 환원되지 않는다는 뜻입니다. 시장 영향은 지표 조합이 금리·이익·신용 중 어느 경로를 자극하는지로 읽어야 합니다."
+      />
+
       <SectionTitle>시장 간 상호작용</SectionTitle>
       <div className="space-y-3">
         {workspace.interactions.map((item) => (
@@ -536,6 +567,22 @@ function RegimesView({ workspace }: { workspace: ResearchWorkspace }) {
         ))}
       </div>
 
+      <MarketImpact
+        title="시장 간 상호작용 결과의 시장 영향"
+        items={workspace.interactions.map((item) =>
+          has(item.rollingLatest)
+            ? {
+                label: `${item.labelKo} · 이동 상관 ${fmtNumber(item.rollingLatest, 2)}`,
+                text: `최근 구간에서 두 시장이 ${correlationPhrase(item.rollingLatest)} 움직였습니다. ${item.rollingLatest <= -0.4
+                  ? "한쪽 하락 시 다른 쪽이 완충할 가능성이 상대적으로 크지만, 위기 국면에서는 상관이 급변해 헤지가 무너질 수 있습니다."
+                  : item.rollingLatest >= 0.4
+                    ? "공통 요인이 커서 함께 보유해도 분산 효과가 제한적이고, 충격이 오면 동반 움직임 가능성이 큽니다."
+                    : "연동성이 낮아 한쪽 움직임만으로 다른 쪽을 추론하기 어렵고, 분산 효과는 상대적으로 큽니다."} 전달 경로는 위 항목별 설명을 따르며, 상관은 인과가 아닙니다.`,
+              }
+            : null,
+        )}
+      />
+
       <SectionTitle>발표 전후 이벤트 스터디</SectionTitle>
       <div className="grid gap-2 md:grid-cols-2">
         {workspace.eventStudies.map((study) => (
@@ -549,6 +596,17 @@ function RegimesView({ workspace }: { workspace: ResearchWorkspace }) {
           </div>
         ))}
       </div>
+      <MarketImpact
+        title="이벤트 스터디 결과의 시장 영향"
+        items={workspace.eventStudies.map((study) => ({
+          label: `${study.labelKo} · 발표일 ${sPct(study.eventReturnPct, 2)} · 발표 후 5일 ${sPct(study.postReturnPct, 2)}`,
+          text: `${has(study.preReturnPct) && Math.abs(study.preReturnPct) > Math.abs(study.eventReturnPct ?? 0)
+            ? "발표 전 움직임이 발표일보다 커, 시장이 결과를 상당 부분 미리 반영해 온 패턴입니다. 이런 이벤트는 발표 자체보다 예상과의 차이가 반응을 정합니다."
+            : "발표일 반응이 사전 움직임보다 커, 이 발표가 새로운 정보를 담아 온 패턴입니다."} ${has(study.postReturnPct) && has(study.eventReturnPct) && Math.sign(study.postReturnPct) !== Math.sign(study.eventReturnPct) && study.eventReturnPct !== 0
+            ? "발표 후 방향이 되돌려지는 경향이 있어, 초기 반응의 과잉을 경계해야 합니다."
+            : "발표 후에도 같은 방향이 이어지는 경향이 있어, 정보가 전망 수정으로 연결돼 온 패턴입니다."} 국채 10년물 변화 ${has(study.yieldChangePp) ? `${study.yieldChangePp >= 0 ? "+" : ""}${study.yieldChangePp.toFixed(3)}%p` : "—"}는 이 발표가 금리 경로 기대를 얼마나 움직였는지를 보여줍니다. 평균 패턴일 뿐 다음 발표의 방향을 보장하지 않습니다.`,
+        }))}
+      />
     </div>
   );
 }

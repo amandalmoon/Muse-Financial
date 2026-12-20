@@ -12,6 +12,14 @@ import type { Ctx } from "@hatch/space-sdk";
 import { desc, eq, inArray, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
+import {
+  classifyGrade,
+  classifySecurityType,
+  derivedMarketCap,
+  gradePriority,
+  isEquityType,
+  medianDollarVolume60,
+} from "./grades";
 
 export type ProviderId =
   | "bls"
@@ -98,7 +106,7 @@ export const PROVIDER_META: Record<
   },
   nasdaq: {
     labelKo: "Nasdaq 공식 API (일봉 OHLCV)",
-    descriptionKo: "ETF·개별 종목의 상장 이후 일봉 시가·고가·저가·종가·거래량. 배당 조정가·총수익률은 이 제공처가 제공하지 않아 합성하지 않습니다. 지수 수준은 FRED SP500·DJIA·NASDAQCOM으로 별도 저장합니다.",
+    descriptionKo: "전체 상장종목(Nasdaq 스크리너 약 7,400개 증권, 보통주·ADR 약 5,600개)과 상위 500종목(S&P 500 구성종목)의 목록·시가총액·당일 거래대금, 등급 순 일봉 시가·고가·저가·종가·거래량(무료 범위 최근 약 10년). 구성종목 목록은 Wikipedia 목록의 유지 관리 미러(datasets CSV), 거래소·CIK는 SEC company_tickers_exchange에서 가져옵니다. 스크리너가 시가총액을 제공하지 않는 종목(SPAC·폐쇄형펀드·복수 주식종류 등)은 SEC 공시 발행주식수×최신 가격으로 보완해 출처를 구분 표시하고, 주식수를 확인할 수 없으면 미분류로 남깁니다. 배당 조정가·총수익률은 이 제공처가 제공하지 않아 합성하지 않으며, 현재 상장 기준이라 과거 시장 폭에는 생존편향이 있습니다. 지수 수준은 FRED SP500·DJIA·NASDAQCOM으로 별도 저장합니다.",
     needsKey: false,
     docsUrl: "https://api.nasdaq.com/",
   },
@@ -140,7 +148,7 @@ interface FetchResult {
 
 // Fetch with timeout + exponential backoff on 429/5xx/network errors.
 // Non-retryable HTTP errors (4xx other than 429) fail immediately.
-async function fetchWithRetry(
+export async function fetchWithRetry(
   url: string,
   init: { method?: string; body?: string; headers?: Record<string, string>; timeoutMs?: number; retries?: number } = {},
 ): Promise<FetchResult> {
@@ -186,13 +194,13 @@ async function fetchWithRetry(
   throw lastError ?? new ProviderError("알 수 없는 수집 오류", null, url);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-function asString(value: unknown): string | null {
+export function asString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
-function asNumber(value: unknown): number | null {
+export function asNumber(value: unknown): number | null {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string") {
     const n = Number(value);
@@ -1865,30 +1873,104 @@ export const RELEASE_CALENDAR: {
 // and are labeled as unavailable rather than synthesized. Stooq was
 // tested and bot-blocks this environment; Finnhub candles are premium;
 // the Muse finance channel returns closes only for a limited window.
+export interface NasdaqHistoryResult {
+  total: number;
+  failures: string[];
+  perSymbol: Record<string, { saved: number; totalRecords: number | null; first: string | null; last: string | null }>;
+}
+
+// Circuit breaker shared across lanes: when Nasdaq stops answering
+// (observed 2026-12-17/18: TLS/HTTP tarpit, 0 bytes for 60s+ on both
+// the screener and historical endpoints), every further request just
+// burns its full timeout and keeps hammering a throttled egress IP,
+// which prolongs the block. After a run of consecutive timeouts the
+// chunk stops early; unprocessed symbols keep their stored state and
+// the next scheduled run resumes them.
+interface NasdaqCircuit {
+  consecutiveTimeouts: number;
+  tripped: boolean;
+}
+const NASDAQ_CIRCUIT_TIMEOUT_LIMIT = 6;
+
 export async function collectNasdaqHistory(
   ctx: Ctx,
-  symbols: { key: string; group: string }[],
+  symbols: { key: string; group: string; fromDate?: string }[],
   fromDate: string,
   onSymbol?: (symbol: string, saved: number, totalRecords: number | null) => Promise<void>,
-): Promise<{ total: number; failures: string[]; perSymbol: Record<string, { saved: number; totalRecords: number | null; first: string | null; last: string | null }> }> {
+  options: {
+    concurrency?: number;
+    syncQuotes?: boolean;
+    delayMs?: number;
+    circuit?: NasdaqCircuit;
+  } = {},
+): Promise<NasdaqHistoryResult> {
+  const circuit = options.circuit ?? { consecutiveTimeouts: 0, tripped: false };
+  const concurrency = Math.max(1, Math.min(8, options.concurrency ?? 1));
+  if (concurrency > 1 && symbols.length > 1) {
+    // Round-robin split into sequential lanes; each lane keeps its own
+    // inter-request delay, so aggregate rate stays bounded.
+    const lanes: { key: string; group: string; fromDate?: string }[][] = Array.from(
+      { length: concurrency },
+      () => [],
+    );
+    symbols.forEach((symbol, i) => lanes[i % concurrency]?.push(symbol));
+    const parts = await Promise.all(
+      lanes
+        .filter((lane) => lane.length > 0)
+        .map((lane) =>
+          collectNasdaqHistory(ctx, lane, fromDate, onSymbol, { ...options, concurrency: 1, circuit }),
+        ),
+    );
+    const merged: NasdaqHistoryResult = { total: 0, failures: [], perSymbol: {} };
+    for (const part of parts) {
+      merged.total += part.total;
+      for (const failure of part.failures) {
+        // The circuit-breaker stop note is identical per lane.
+        if (!merged.failures.includes(failure)) merged.failures.push(failure);
+      }
+      Object.assign(merged.perSymbol, part.perSymbol);
+    }
+    return merged;
+  }
   const db = ctx.db<typeof schema>();
   const failures: string[] = [];
-  const perSymbol: Record<string, { saved: number; totalRecords: number | null; first: string | null; last: string | null }> = {};
+  const perSymbol: NasdaqHistoryResult["perSymbol"] = {};
   let total = 0;
-  for (const { key, group } of symbols) {
-    const assetClass = group === "stock" || group === "watchlist" ? "stocks" : "etf";
-    const url = `https://api.nasdaq.com/api/quote/${encodeURIComponent(key)}/historical?assetclass=${assetClass}&fromdate=${fromDate}&limit=99999`;
+  for (const { key, group, fromDate: symbolFrom } of symbols) {
+    if (circuit.tripped) {
+      failures.push("Nasdaq 무응답(연속 시간 초과)으로 이번 청크를 중단했습니다. 남은 종목은 다음 수집에서 이어서 수집합니다.");
+      break;
+    }
+    const assetClass = group === "stock" || group === "watchlist" || group === "universe" ? "stocks" : "etf";
     try {
-      const { text } = await fetchWithRetry(url, {
-        headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" },
-        timeoutMs: 60000,
-        retries: 2,
-      });
-      const payload: unknown = JSON.parse(text);
-      const data = isRecord(payload) && isRecord(payload.data) ? payload.data : null;
-      const table = data && isRecord(data.tradesTable) ? data.tradesTable : null;
-      const rows = table && Array.isArray(table.rows) ? table.rows : [];
-      const totalRecords = data ? asNumber(data.totalRecords) : null;
+      // Dual-class tickers are spelled differently per vendor surface
+      // (BF.B in the constituent list, BF/B on Nasdaq). Try the dot,
+      // slash and dash spellings; bars are stored under the canonical
+      // constituent-list key either way.
+      const spellings = [...new Set([key, key.replace(/\./g, "/"), key.replace(/\./g, "-")])];
+      let rows: unknown[] = [];
+      let totalRecords: number | null = null;
+      for (const spelling of spellings) {
+        const url = `https://api.nasdaq.com/api/quote/${encodeURIComponent(spelling)}/historical?assetclass=${assetClass}&fromdate=${symbolFrom ?? fromDate}&limit=99999`;
+        // Healthy historical responses land in ~1-2s even for 10y of
+        // bars; 12s with one retry bounds a tarpit symbol at ~25s
+        // (was 41s at 20s, 184s before that), so the circuit breaker
+        // trips sooner and lanes return to symbols that can succeed.
+        // The request RATE is unchanged (4 lanes x 300ms): raising it
+        // is what preceded Nasdaq tarpitting this egress IP.
+        const { text } = await fetchWithRetry(url, {
+          headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" },
+          timeoutMs: 12000,
+          retries: 1,
+        });
+        circuit.consecutiveTimeouts = 0;
+        const payload: unknown = JSON.parse(text);
+        const data = isRecord(payload) && isRecord(payload.data) ? payload.data : null;
+        const table = data && isRecord(data.tradesTable) ? data.tradesTable : null;
+        rows = table && Array.isArray(table.rows) ? table.rows : [];
+        totalRecords = data ? asNumber(data.totalRecords) : null;
+        if (rows.length > 0) break;
+      }
       const parsed: { date: string; open: number | null; high: number | null; low: number | null; close: number; volume: number | null }[] = [];
       for (const row of rows) {
         if (!isRecord(row)) continue;
@@ -1914,11 +1996,11 @@ export async function collectNasdaqHistory(
       parsed.sort((a, b) => a.date.localeCompare(b.date));
       const now = new Date();
       const statements: BatchItem<"sqlite">[] = [];
-      for (let i = 0; i < parsed.length; i += 200) {
+      for (let i = 0; i < parsed.length; i += 400) {
         statements.push(
           db
             .insert(schema.priceHistory)
-            .values(parsed.slice(i, i + 200).map((r) => ({ symbol: key, ...r, source: "nasdaq", fetchedAt: now })))
+            .values(parsed.slice(i, i + 400).map((r) => ({ symbol: key, ...r, source: "nasdaq", fetchedAt: now })))
             .onConflictDoUpdate({
               target: [schema.priceHistory.symbol, schema.priceHistory.date],
               set: {
@@ -1936,12 +2018,16 @@ export async function collectNasdaqHistory(
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
       // Keep the quotes historyJson (chart/returns) in sync with the full
-      // close history so existing panels gain the long range too.
-      const historyJson = JSON.stringify(parsed.map((r) => ({ date: r.date, close: r.close })));
-      await db
-        .insert(schema.quotes)
-        .values({ symbol: key, labelKo: key, groupName: group, historyJson })
-        .onConflictDoUpdate({ target: schema.quotes.symbol, set: { historyJson } });
+      // close history so existing panels gain the long range too. Universe
+      // symbols skip this: quotes holds only the tracked 24 + watchlist,
+      // and collectQuotes prunes anything else.
+      if (options.syncQuotes !== false) {
+        const historyJson = JSON.stringify(parsed.map((r) => ({ date: r.date, close: r.close })));
+        await db
+          .insert(schema.quotes)
+          .values({ symbol: key, labelKo: key, groupName: group, historyJson })
+          .onConflictDoUpdate({ target: schema.quotes.symbol, set: { historyJson } });
+      }
       total += parsed.length;
       perSymbol[key] = {
         saved: parsed.length,
@@ -1951,11 +2037,1299 @@ export async function collectNasdaqHistory(
       };
       if (onSymbol) await onSymbol(key, parsed.length, totalRecords);
     } catch (error) {
-      failures.push(`${key}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 200));
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes("시간 초과")) {
+        circuit.consecutiveTimeouts += 1;
+        if (circuit.consecutiveTimeouts >= NASDAQ_CIRCUIT_TIMEOUT_LIMIT) {
+          circuit.tripped = true;
+        }
+      }
+      failures.push(`${key}: ${message}`.slice(0, 200));
     }
-    await new Promise((r) => setTimeout(r, 350));
+    await new Promise((r) => setTimeout(r, options.delayMs ?? 350));
   }
   return { total, failures, perSymbol };
+}
+
+// --- Top-500 universe: S&P 500 constituents + Nasdaq screener caps ---
+// Constituent list source: the datasets/s-and-p-500-companies CSV, a
+// maintained mirror of Wikipedia's "List of S&P 500 companies" (503
+// tickers incl. dual share classes, verified live 2026-12-14). S&P Dow
+// Jones Indices does not publish a free machine-readable constituent
+// file; this is labeled as a secondary source wherever shown. Market
+// caps come from Nasdaq's official screener download (same vendor as
+// the daily bars); its per-ticker cap double-counts dual classes, so
+// cap-weighted aggregates are approximate and labeled as such.
+export const UNIVERSE_LIST_URL =
+  "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv";
+export const UNIVERSE_SCREENER_URL =
+  "https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=25&offset=0&download=true";
+export const UNIVERSE_LIST_PAGE = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies";
+
+// Minimal RFC-4180 CSV parser (quoted fields, embedded commas/newlines).
+function parseCsv(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let quoted = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i] ?? "";
+    if (quoted) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else quoted = false;
+      } else field += ch;
+    } else if (ch === '"') quoted = true;
+    else if (ch === ",") {
+      row.push(field);
+      field = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i += 1;
+      row.push(field);
+      field = "";
+      if (row.length > 1 || (row[0] ?? "") !== "") rows.push(row);
+      row = [];
+    } else field += ch;
+  }
+  if (field !== "" || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows;
+}
+
+export interface UniverseRefreshResult {
+  members: number;
+  added: number;
+  deactivated: number;
+  withMarketCap: number;
+}
+
+// Refresh the constituent list + vendor market caps. Members that left
+// the index are deactivated, never deleted (price history provenance).
+export async function refreshUniverse(ctx: Ctx): Promise<UniverseRefreshResult> {
+  const db = ctx.db<typeof schema>();
+  const [listRes, screenerRes] = await Promise.all([
+    fetchWithRetry(UNIVERSE_LIST_URL, { timeoutMs: 30000, retries: 2 }),
+    // Screener caps are an enrichment (see below): a Nasdaq timeout
+    // must not sink the constituent refresh or the price chunk after
+    // it, so this fetch is non-fatal and bounded at ~91s worst case.
+    fetchWithRetry(UNIVERSE_SCREENER_URL, {
+      headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" },
+      timeoutMs: 45000,
+      retries: 1,
+    }).catch(() => null),
+  ]);
+  const rows = parseCsv(listRes.text);
+  const header = rows[0] ?? [];
+  const col = (name: string) => header.indexOf(name);
+  const [cSymbol, cName, cSector, cSub, cAdded, cCik] = [
+    col("Symbol"), col("Security"), col("GICS Sector"), col("GICS Sub-Industry"),
+    col("Date added"), col("CIK"),
+  ];
+  if (cSymbol < 0 || cName < 0) {
+    throw new ProviderError("S&P 500 구성종목 CSV 형식을 읽지 못했습니다.", listRes.status, UNIVERSE_LIST_URL);
+  }
+  const constituents = rows.slice(1)
+    .map((r) => ({
+      symbol: (r[cSymbol] ?? "").trim().toUpperCase(),
+      name: (r[cName] ?? "").trim(),
+      sector: cSector >= 0 ? (r[cSector] ?? "").trim() || null : null,
+      subIndustry: cSub >= 0 ? (r[cSub] ?? "").trim() || null : null,
+      dateAdded: cAdded >= 0 ? (r[cAdded] ?? "").trim() || null : null,
+      cik: cCik >= 0 ? (r[cCik] ?? "").trim() || null : null,
+    }))
+    .filter((r) => /^[A-Z][A-Z0-9.]{0,9}$/.test(r.symbol) && r.name.length > 0);
+  if (constituents.length < 450 || constituents.length > 560) {
+    throw new ProviderError(
+      `S&P 500 구성종목 수가 예상 범위 밖입니다 (${constituents.length}개). 기존 목록을 유지합니다.`,
+      listRes.status,
+      UNIVERSE_LIST_URL,
+    );
+  }
+  // Nasdaq screener: symbol -> market cap (BRK/B form normalized to BRK.B).
+  const caps = new Map<string, number>();
+  try {
+    if (!screenerRes) throw new Error("screener unavailable");
+    const payload: unknown = JSON.parse(screenerRes.text);
+    const data = isRecord(payload) && isRecord(payload.data) ? payload.data : null;
+    const screenerRows = data && Array.isArray(data.rows) ? data.rows : [];
+    for (const row of screenerRows) {
+      if (!isRecord(row)) continue;
+      const symbol = (asString(row.symbol) ?? "").trim().toUpperCase().replace(/\//g, ".");
+      const cap = asNumber(row.marketCap);
+      if (symbol && cap !== null && cap > 0) caps.set(symbol, cap);
+    }
+  } catch {
+    // Caps are an enrichment; the constituent list still refreshes and
+    // previously stored caps stay in place.
+  }
+  const now = new Date();
+  const existing = await db.select({
+    symbol: schema.universeMembers.symbol,
+    marketCap: schema.universeMembers.marketCap,
+    marketCapSource: schema.universeMembers.marketCapSource,
+    securityType: schema.universeMembers.securityType,
+    firstSeenAt: schema.universeMembers.firstSeenAt,
+    active: schema.universeMembers.active,
+  }).from(schema.universeMembers);
+  const existingBySymbol = new Map(existing.map((m) => [m.symbol, m]));
+  const seen = new Set<string>();
+  let added = 0;
+  let withMarketCap = 0;
+  // Multi-row upserts (200 rows/statement) instead of one statement
+  // per constituent: list refresh cost stops scaling with statement
+  // count as the universe grows.
+  type MemberValues = typeof schema.universeMembers.$inferInsert;
+  const valueRows: MemberValues[] = [];
+  const statements: BatchItem<"sqlite">[] = [];
+  for (const c of constituents) {
+    seen.add(c.symbol);
+    const prior = existingBySymbol.get(c.symbol);
+    if (!prior) added += 1;
+    const vendorCap = caps.get(c.symbol) ?? null;
+    // Vendor cap wins; otherwise keep the prior effective cap, which may
+    // be the derived shares-x-price figure (source preserved below).
+    const cap = vendorCap ?? prior?.marketCap ?? null;
+    if (cap !== null) withMarketCap += 1;
+    const values = {
+      symbol: c.symbol,
+      name: c.name,
+      sector: c.sector,
+      subIndustry: c.subIndustry,
+      cik: c.cik,
+      dateAdded: c.dateAdded,
+      marketCap: cap,
+      marketCapSource: vendorCap !== null ? "nasdaq" : (prior?.marketCapSource ?? null),
+      active: true,
+      listed: true,
+      inSp500: true,
+      securityType: prior?.securityType ?? "common",
+      firstSeenAt: prior?.firstSeenAt ?? now,
+      lastSeenAt: now,
+    };
+    valueRows.push(values);
+  }
+  for (let i = 0; i < valueRows.length; i += 200) {
+    statements.push(
+      db.insert(schema.universeMembers).values(valueRows.slice(i, i + 200)).onConflictDoUpdate({
+        target: schema.universeMembers.symbol,
+        set: {
+          name: sql`excluded.name`, sector: sql`excluded.sector`,
+          subIndustry: sql`excluded.sub_industry`, cik: sql`excluded.cik`,
+          dateAdded: sql`excluded.date_added`, marketCap: sql`excluded.market_cap`,
+          marketCapSource: sql`excluded.market_cap_source`,
+          active: true, listed: true, inSp500: true, lastSeenAt: now,
+        },
+      }),
+    );
+  }
+  const leaving = existing.filter((m) => m.active && !seen.has(m.symbol)).map((m) => m.symbol);
+  if (leaving.length > 0) {
+    statements.push(
+      db.update(schema.universeMembers).set({ active: false, inSp500: false })
+        .where(inArray(schema.universeMembers.symbol, leaving)),
+    );
+  }
+  const [firstStmt, ...restStmts] = statements;
+  if (firstStmt) await db.batch([firstStmt, ...restStmts]);
+  return { members: constituents.length, added, deactivated: leaving.length, withMarketCap };
+}
+
+export interface UniversePriceResult {
+  mode: "backfill" | "recent";
+  processed: number;
+  succeeded: number;
+  savedRows: number;
+  failures: string[];
+  members: number;
+  backfilled: number;
+  remainingBackfill: number;
+}
+
+// Chunked, resumable price collection for the universe. Backfill mode
+// stores each symbol's full ~10y Nasdaq daily history (largest market
+// cap first) and stamps priceBackfilledAt, so an interrupted run simply
+// resumes with the next chunk. Recent mode upserts the last 45 days for
+// the stalest symbols first (routine post-close refresh).
+export async function collectUniversePrices(
+  ctx: Ctx,
+  mode: "backfill" | "recent",
+  maxSymbols: number,
+  scope: "sp500" | "full" = "sp500",
+): Promise<UniversePriceResult> {
+  const db = ctx.db<typeof schema>();
+  const all = await db.select({
+    symbol: schema.universeMembers.symbol,
+    marketCap: schema.universeMembers.marketCap,
+    active: schema.universeMembers.active,
+    listed: schema.universeMembers.listed,
+    inSp500: schema.universeMembers.inSp500,
+    securityType: schema.universeMembers.securityType,
+    grade: schema.universeMembers.grade,
+    provisionalGrade: schema.universeMembers.provisionalGrade,
+    priceRows: schema.universeMembers.priceRows,
+    priceFirstDate: schema.universeMembers.priceFirstDate,
+    priceLastDate: schema.universeMembers.priceLastDate,
+    priceBackfilledAt: schema.universeMembers.priceBackfilledAt,
+    priceFetchedAt: schema.universeMembers.priceFetchedAt,
+  }).from(schema.universeMembers);
+  // sp500: current constituents (historical scope). full: every listed
+  // common-equity/ADR security, collected grade-first (core, extended,
+  // watch, excluded, unclassified) then largest cap, so the most
+  // analysable data lands first and an interrupted run resumes in order.
+  const members = scope === "full"
+    ? all.filter((m) => m.listed && isEquityType(m.securityType))
+    : all.filter((m) => m.active);
+  const byPriority = [...members].sort((a, b) => {
+    const pa = gradePriority(a.grade, a.provisionalGrade);
+    const pb = gradePriority(b.grade, b.provisionalGrade);
+    return pa !== pb ? pa - pb : (b.marketCap ?? 0) - (a.marketCap ?? 0);
+  });
+  const byCap = [...members].sort((a, b) => (b.marketCap ?? 0) - (a.marketCap ?? 0));
+  const targets = mode === "backfill"
+    ? (scope === "full" ? byPriority : byCap)
+        .filter((m) => m.priceBackfilledAt === null).slice(0, maxSymbols)
+    : [...byCap]
+        .sort((a, b) => (a.priceFetchedAt?.getTime() ?? 0) - (b.priceFetchedAt?.getTime() ?? 0))
+        .slice(0, maxSymbols);
+  const fromDate = mode === "backfill"
+    ? "1990-01-01"
+    : new Date(Date.now() - 45 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+  const targetBySymbol = new Map(targets.map((m) => [m.symbol, m]));
+  const result = targets.length > 0
+    ? await collectNasdaqHistory(
+        ctx,
+        targets.map((m) => ({ key: m.symbol, group: "universe" })),
+        fromDate,
+        // Stamp progress per symbol as soon as its bars are stored, so a
+        // chunk cut short by a timeout still resumes after the last
+        // completed symbol instead of re-collecting the whole chunk.
+        async (symbol, saved) => {
+          const member = targetBySymbol.get(symbol);
+          if (!member) return;
+          const stamp = new Date();
+          await db.update(schema.universeMembers).set({
+            priceBackfilledAt: mode === "backfill" ? stamp : member.priceBackfilledAt,
+            priceFetchedAt: stamp,
+            priceError: null,
+            ...(mode === "backfill" ? { priceRows: Math.max(member.priceRows, saved) } : {}),
+          }).where(eq(schema.universeMembers.symbol, symbol)).catch(() => undefined);
+        },
+        // 4 lanes x 300ms spacing keeps the aggregate rate near
+        // 3-5 req/s; the previous 8 lanes x 100ms preceded Nasdaq
+        // tarpitting this egress IP (2026-12-17/18).
+        { concurrency: 4, syncQuotes: false, delayMs: 300 },
+      )
+    : { total: 0, failures: [], perSymbol: {} };
+  // Vendor gap fallback: Nasdaq returns zero bars for a few tickers
+  // (BF.B verified 2026-12-14). Fill those from the Muse finance
+  // channel's daily closes, stored with source="finance" so the two
+  // channels are never conflated.
+  const fallbackSaved = new Map<string, number>();
+  for (const failure of result.failures) {
+    const symbol = failure.split(":")[0] ?? "";
+    // Only real target symbols get the finance fallback; chunk-level
+    // notes (e.g. the circuit-breaker stop) are not tickers.
+    if (!symbol || !targetBySymbol.has(symbol) || result.perSymbol[symbol]) continue;
+    // Full-universe backfill can fail on hundreds of illiquid tickers;
+    // the per-symbol finance-channel fallback is reserved for S&P/core/
+    // extended names. Other failures stay recorded and retry next chunk.
+    const failedMember = targetBySymbol.get(symbol);
+    if (
+      scope === "full" && failedMember && !failedMember.inSp500
+      && gradePriority(failedMember.grade, failedMember.provisionalGrade) > 1
+    ) continue;
+    const since = mode === "backfill"
+      ? new Date(Date.now() - 10 * 365 * 24 * 3600 * 1000).toISOString().slice(0, 10)
+      : fromDate;
+    for (const candidate of [symbol, symbol.replace(".", "-"), symbol.replace(".", "/")]) {
+      try {
+        const { content } = await ctx.tool.finance_ticker(candidate, { interval: "1d", since });
+        const points = (content.instrument?.history?.points ?? [])
+          .filter((p) => p.date && p.close !== null && p.close !== undefined)
+          .map((p) => ({ date: (p.date ?? "").slice(0, 10), close: p.close as number }))
+          .filter((p) => /^\d{4}-\d{2}-\d{2}$/.test(p.date));
+        if (points.length === 0) continue;
+        const stamp = new Date();
+        const statements: BatchItem<"sqlite">[] = [];
+        for (let i = 0; i < points.length; i += 200) {
+          statements.push(
+            db.insert(schema.priceHistory)
+              .values(points.slice(i, i + 200).map((p) => ({
+                symbol, date: p.date, open: null, high: null, low: null,
+                close: p.close, volume: null, source: "finance", fetchedAt: stamp,
+              })))
+              .onConflictDoUpdate({
+                target: [schema.priceHistory.symbol, schema.priceHistory.date],
+                set: { close: sql`excluded.close`, source: sql`excluded.source`, fetchedAt: stamp },
+              }),
+          );
+        }
+        const [firstStmt, ...restStmts] = statements;
+        if (firstStmt) await db.batch([firstStmt, ...restStmts]);
+        fallbackSaved.set(symbol, points.length);
+        result.perSymbol[symbol] = {
+          saved: points.length,
+          totalRecords: points.length,
+          first: points[0]?.date ?? null,
+          last: points[points.length - 1]?.date ?? null,
+        };
+        result.total += points.length;
+        break;
+      } catch {
+        // Try the next ticker form; final failure stays recorded below.
+      }
+    }
+  }
+  if (fallbackSaved.size > 0) {
+    result.failures = result.failures.filter((f) => !fallbackSaved.has(f.split(":")[0] ?? ""));
+  }
+  const now = new Date();
+  const failureBySymbol = new Map<string, string>();
+  for (const failure of result.failures) {
+    const symbol = failure.split(":")[0] ?? "";
+    if (symbol) failureBySymbol.set(symbol, failure);
+  }
+  // Recompute stored coverage for every processed symbol from the actual
+  // price_history rows, so progress never claims more than is stored.
+  const processedSymbols = targets.map((m) => m.symbol);
+  const coverage = processedSymbols.length > 0
+    ? await db
+        .select({
+          symbol: schema.priceHistory.symbol,
+          rows: sql<number>`count(*)`,
+          first: sql<string | null>`min(${schema.priceHistory.date})`,
+          last: sql<string | null>`max(${schema.priceHistory.date})`,
+        })
+        .from(schema.priceHistory)
+        .where(inArray(schema.priceHistory.symbol, processedSymbols))
+        .groupBy(schema.priceHistory.symbol)
+    : [];
+  const coverageBySymbol = new Map(coverage.map((c) => [c.symbol, c]));
+  const statements: BatchItem<"sqlite">[] = [];
+  let succeeded = 0;
+  for (const member of targets) {
+    const saved = result.perSymbol[member.symbol];
+    const cov = coverageBySymbol.get(member.symbol);
+    if (saved) succeeded += 1;
+    statements.push(
+      db.update(schema.universeMembers).set({
+        priceFirstDate: cov?.first ?? member.priceFirstDate,
+        priceLastDate: cov?.last ?? member.priceLastDate,
+        priceRows: cov?.rows ?? member.priceRows,
+        priceBackfilledAt: mode === "backfill" && saved ? now : member.priceBackfilledAt,
+        priceFetchedAt: now,
+        priceError: saved ? null : (failureBySymbol.get(member.symbol) ?? "일봉 수집 실패").slice(0, 240),
+      }).where(eq(schema.universeMembers.symbol, member.symbol)),
+    );
+  }
+  const [firstStmt, ...restStmts] = statements;
+  if (firstStmt) await db.batch([firstStmt, ...restStmts]);
+  // Progress from the rows already loaded plus this chunk's result —
+  // no second full-table read per chunk. Backfill targets were by
+  // construction not yet backfilled, so successes add directly.
+  const backfilledBefore = members.filter((m) => m.priceBackfilledAt !== null).length;
+  const backfilled = mode === "backfill" ? backfilledBefore + succeeded : backfilledBefore;
+  // Confirm grades for the symbols just collected from their stored bars.
+  if (targets.length > 0) {
+    await recomputeGrades(ctx, targets.map((m) => m.symbol)).catch(() => undefined);
+  }
+  return {
+    mode,
+    processed: targets.length,
+    succeeded,
+    savedRows: result.total,
+    failures: result.failures.slice(0, 20),
+    members: members.length,
+    backfilled,
+    remainingBackfill: members.length - backfilled,
+  };
+}
+
+// --- Full listed universe: every security, graded by cap + liquidity ---
+// Sources (verified live 2026-12-17): Nasdaq screener download = 7,371
+// securities with vendor market cap / last sale / day volume / sector /
+// industry; SEC company_tickers_exchange = 10,344 ticker->CIK+exchange
+// rows; S&P 500 constituent CSV marks the top-500 subset. Common equity
+// + ADR (~5,600) are graded with the finalized v1 thresholds; preferred/
+// warrant/unit/right/note/fund securities are inventoried and counted
+// but not graded (their vendor cap repeats the issuer cap).
+export const SEC_TICKERS_EXCHANGE_URL =
+  "https://www.sec.gov/files/company_tickers_exchange.json";
+
+export interface FullUniverseRefreshResult {
+  listed: number;
+  equity: number;
+  sp500: number;
+  added: number;
+  delisted: number;
+  withMarketCap: number;
+  withDerivedMarketCap: number;
+  withCik: number;
+  byType: Record<string, number>;
+  byProvisionalGrade: Record<string, number>;
+}
+
+function screenerNumber(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value !== "string") return null;
+  const cleaned = value.replace(/[$,%]/g, "").trim();
+  if (!cleaned) return null;
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : null;
+}
+
+export async function refreshFullUniverse(
+  ctx: Ctx,
+  contactEmail?: string,
+): Promise<FullUniverseRefreshResult> {
+  const db = ctx.db<typeof schema>();
+  let email = contactEmail;
+  if (!email) {
+    const rows = await db.select().from(schema.settings)
+      .where(eq(schema.settings.key, "sec_contact_email")).limit(1)
+      .catch(() => []);
+    email = rows[0]?.value ?? "contact@example.com";
+  }
+  const [screenerRes, secRes, listRes] = await Promise.all([
+    // Bounded at ~91s worst case (was 184s): when Nasdaq tarpits, the
+    // caller keeps the stored inventory and still collects prices.
+    fetchWithRetry(UNIVERSE_SCREENER_URL, {
+      headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" },
+      timeoutMs: 45000,
+      retries: 1,
+    }),
+    fetchWithRetry(SEC_TICKERS_EXCHANGE_URL, {
+      headers: {
+        "User-Agent": `Financial Intelligence Space (Muse personal research tool) ${email}`,
+        Accept: "application/json",
+      },
+      timeoutMs: 60000,
+      retries: 2,
+    }).catch(() => null),
+    fetchWithRetry(UNIVERSE_LIST_URL, { timeoutMs: 30000, retries: 2 }).catch(() => null),
+  ]);
+
+  const payload: unknown = JSON.parse(screenerRes.text);
+  const data = isRecord(payload) && isRecord(payload.data) ? payload.data : null;
+  const screenerRows = data && Array.isArray(data.rows) ? data.rows : [];
+  if (screenerRows.length < 5000 || screenerRows.length > 12000) {
+    throw new ProviderError(
+      `Nasdaq 스크리너 종목 수가 예상 범위 밖입니다 (${screenerRows.length}개). 기존 전체종목 목록을 유지합니다.`,
+      screenerRes.status,
+      UNIVERSE_SCREENER_URL,
+    );
+  }
+
+  // SEC ticker -> CIK + exchange (SEC spells dual class BRK-B; store both).
+  const secBySymbol = new Map<string, { cik: string; exchange: string | null }>();
+  if (secRes) {
+    try {
+      const secPayload: unknown = JSON.parse(secRes.text);
+      const fields = isRecord(secPayload) && Array.isArray(secPayload.fields)
+        ? secPayload.fields.map((f) => String(f)) : [];
+      const rows = isRecord(secPayload) && Array.isArray(secPayload.data)
+        ? secPayload.data : [];
+      const iCik = fields.indexOf("cik");
+      const iTicker = fields.indexOf("ticker");
+      const iExchange = fields.indexOf("exchange");
+      for (const row of rows) {
+        if (!Array.isArray(row) || iTicker < 0) continue;
+        const ticker = String(row[iTicker] ?? "").trim().toUpperCase();
+        const cikRaw = iCik >= 0 ? row[iCik] : null;
+        if (!ticker || cikRaw === null || cikRaw === undefined) continue;
+        const entry = {
+          cik: String(cikRaw).padStart(10, "0"),
+          exchange: iExchange >= 0 ? (asString(row[iExchange]) ?? null) : null,
+        };
+        secBySymbol.set(ticker, entry);
+        secBySymbol.set(ticker.replace(/-/g, "."), entry);
+      }
+    } catch {
+      // CIK/exchange enrichment only; screener inventory still refreshes.
+    }
+  }
+
+  // S&P 500 subset (GICS sector stays authoritative for constituents).
+  const spBySymbol = new Map<string, {
+    name: string; sector: string | null; subIndustry: string | null;
+    dateAdded: string | null; cik: string | null;
+  }>();
+  if (listRes) {
+    const rows = parseCsv(listRes.text);
+    const header = rows[0] ?? [];
+    const col = (name: string) => header.indexOf(name);
+    const [cSymbol, cName, cSector, cSub, cAdded, cCik] = [
+      col("Symbol"), col("Security"), col("GICS Sector"), col("GICS Sub-Industry"),
+      col("Date added"), col("CIK"),
+    ];
+    if (cSymbol >= 0 && cName >= 0) {
+      for (const r of rows.slice(1)) {
+        const symbol = (r[cSymbol] ?? "").trim().toUpperCase();
+        if (!/^[A-Z][A-Z0-9.]{0,9}$/.test(symbol)) continue;
+        spBySymbol.set(symbol, {
+          name: (r[cName] ?? "").trim(),
+          sector: cSector >= 0 ? (r[cSector] ?? "").trim() || null : null,
+          subIndustry: cSub >= 0 ? (r[cSub] ?? "").trim() || null : null,
+          dateAdded: cAdded >= 0 ? (r[cAdded] ?? "").trim() || null : null,
+          cik: cCik >= 0 ? (r[cCik] ?? "").trim() || null : null,
+        });
+      }
+    }
+    if (spBySymbol.size < 450 || spBySymbol.size > 560) spBySymbol.clear();
+  }
+
+  const now = new Date();
+  const existing = await db.select({
+    symbol: schema.universeMembers.symbol,
+    sector: schema.universeMembers.sector,
+    subIndustry: schema.universeMembers.subIndustry,
+    cik: schema.universeMembers.cik,
+    dateAdded: schema.universeMembers.dateAdded,
+    marketCap: schema.universeMembers.marketCap,
+    active: schema.universeMembers.active,
+    listed: schema.universeMembers.listed,
+    inSp500: schema.universeMembers.inSp500,
+    securityType: schema.universeMembers.securityType,
+    exchange: schema.universeMembers.exchange,
+    lastSale: schema.universeMembers.lastSale,
+    sharesOutstanding: schema.universeMembers.sharesOutstanding,
+    firstSeenAt: schema.universeMembers.firstSeenAt,
+  }).from(schema.universeMembers);
+  const existingBySymbol = new Map(existing.map((m) => [m.symbol, m]));
+  const seen = new Set<string>();
+  const byType: Record<string, number> = {};
+  const byProvisionalGrade: Record<string, number> = {};
+  let added = 0;
+  let equity = 0;
+  let withMarketCap = 0;
+  let withDerivedMarketCap = 0;
+  let withCik = 0;
+  // ~7,400 securities as ~37 multi-row upserts (200 rows each)
+  // instead of 7,400 single-row statements per list refresh.
+  type MemberValues = typeof schema.universeMembers.$inferInsert;
+  const valueRows: MemberValues[] = [];
+  const statements: BatchItem<"sqlite">[] = [];
+
+  for (const row of screenerRows) {
+    if (!isRecord(row)) continue;
+    const rawSymbol = (asString(row.symbol) ?? "").trim().toUpperCase();
+    const name = (asString(row.name) ?? "").trim();
+    if (!rawSymbol || !name) continue;
+    // Canonical form matches the constituent list (BRK/B -> BRK.B);
+    // preferred (^) and warrant (.WS) spellings are kept as published.
+    const symbol = rawSymbol.replace(/\//g, ".");
+    if (seen.has(symbol)) continue;
+    seen.add(symbol);
+    const prior = existingBySymbol.get(symbol);
+    if (!prior) added += 1;
+    const securityType = classifySecurityType(symbol, name);
+    byType[securityType] = (byType[securityType] ?? 0) + 1;
+    const isEquity = isEquityType(securityType);
+    if (isEquity) equity += 1;
+    const capRaw = screenerNumber(row.marketCap);
+    const lastSale = screenerNumber(row.lastsale);
+    // Screener prints 0.00 for SPACs/CEFs/dual classes without a vendor
+    // cap; that is "unknown", not a zero market cap. The effective cap
+    // then falls back to SEC shares outstanding (collected separately,
+    // stored on the row) x this snapshot's last sale, source-labeled
+    // shares_x_price and repriced on every refresh. With neither a
+    // vendor cap nor a confirmed share count the cap stays null and the
+    // security grades unclassified instead of excluded.
+    const vendorCap = capRaw !== null && capRaw > 0 ? capRaw : null;
+    const derivedCap = vendorCap === null && isEquity
+      ? derivedMarketCap(prior?.sharesOutstanding ?? null, lastSale ?? prior?.lastSale ?? null)
+      : null;
+    const marketCap = vendorCap ?? derivedCap;
+    const marketCapSource = vendorCap !== null
+      ? "nasdaq"
+      : derivedCap !== null ? "shares_x_price" : null;
+    if (isEquity && marketCap !== null) withMarketCap += 1;
+    if (isEquity && derivedCap !== null) withDerivedMarketCap += 1;
+    const dayVolume = screenerNumber(row.volume);
+    const dayChangePct = screenerNumber(row.pctchange);
+    const sp = spBySymbol.get(symbol);
+    const sec = secBySymbol.get(symbol) ?? secBySymbol.get(rawSymbol);
+    const cik = sp?.cik ?? sec?.cik ?? prior?.cik ?? null;
+    if (isEquity && cik) withCik += 1;
+    // Provisional grade: single-day dollar volume from this snapshot.
+    // Confirmed grade (60d median) replaces it once bars are stored.
+    const provisionalGrade = isEquity
+      ? classifyGrade(
+          marketCap,
+          lastSale !== null && dayVolume !== null && lastSale > 0 && dayVolume > 0
+            ? lastSale * dayVolume
+            : null,
+          marketCapSource,
+        ).grade
+      : null;
+    if (provisionalGrade) {
+      byProvisionalGrade[provisionalGrade] = (byProvisionalGrade[provisionalGrade] ?? 0) + 1;
+    }
+    const values = {
+      symbol,
+      name: sp?.name || name,
+      sector: sp?.sector ?? prior?.sector ?? null,
+      subIndustry: sp?.subIndustry ?? prior?.subIndustry ?? null,
+      cik,
+      dateAdded: sp?.dateAdded ?? prior?.dateAdded ?? null,
+      marketCap,
+      marketCapSource,
+      active: spBySymbol.size > 0 ? sp !== undefined : (prior?.active ?? false),
+      listed: true,
+      inSp500: spBySymbol.size > 0 ? sp !== undefined : (prior?.inSp500 ?? false),
+      securityType,
+      exchange: sec?.exchange ?? prior?.exchange ?? null,
+      nasdaqSector: asString(row.sector),
+      industry: asString(row.industry),
+      country: asString(row.country),
+      ipoYear: screenerNumber(row.ipoyear),
+      lastSale,
+      dayVolume,
+      dayChangePct,
+      screenerAt: now,
+      provisionalGrade,
+      firstSeenAt: prior?.firstSeenAt ?? now,
+      lastSeenAt: now,
+    };
+    valueRows.push(values);
+  }
+  for (let i = 0; i < valueRows.length; i += 200) {
+    statements.push(
+      db.insert(schema.universeMembers).values(valueRows.slice(i, i + 200)).onConflictDoUpdate({
+        target: schema.universeMembers.symbol,
+        set: {
+          name: sql`excluded.name`, sector: sql`excluded.sector`,
+          subIndustry: sql`excluded.sub_industry`, cik: sql`excluded.cik`,
+          dateAdded: sql`excluded.date_added`, marketCap: sql`excluded.market_cap`,
+          marketCapSource: sql`excluded.market_cap_source`,
+          active: sql`excluded.active`, listed: true, inSp500: sql`excluded.in_sp500`,
+          securityType: sql`excluded.security_type`, exchange: sql`excluded.exchange`,
+          nasdaqSector: sql`excluded.nasdaq_sector`, industry: sql`excluded.industry`,
+          country: sql`excluded.country`, ipoYear: sql`excluded.ipo_year`,
+          lastSale: sql`excluded.last_sale`, dayVolume: sql`excluded.day_volume`,
+          dayChangePct: sql`excluded.day_change_pct`, screenerAt: now,
+          provisionalGrade: sql`excluded.provisional_grade`, lastSeenAt: now,
+        },
+      }),
+    );
+  }
+
+  // Securities that disappeared from the screener: delisted, never deleted.
+  const delisted = existing.filter((m) => m.listed && !seen.has(m.symbol)).map((m) => m.symbol);
+  for (let i = 0; i < delisted.length; i += 400) {
+    statements.push(
+      db.update(schema.universeMembers).set({ listed: false })
+        .where(inArray(schema.universeMembers.symbol, delisted.slice(i, i + 400))),
+    );
+  }
+  // S&P constituents missing from the screener keep their subset flag.
+  if (spBySymbol.size > 0) {
+    for (const [symbol, sp] of spBySymbol) {
+      if (seen.has(symbol)) continue;
+      const prior = existingBySymbol.get(symbol);
+      statements.push(
+        db.insert(schema.universeMembers).values({
+          symbol, name: sp.name, sector: sp.sector, subIndustry: sp.subIndustry,
+          cik: sp.cik ?? prior?.cik ?? null, dateAdded: sp.dateAdded,
+          marketCap: prior?.marketCap ?? null, active: true, listed: false,
+          inSp500: true, securityType: prior?.securityType ?? "common",
+          firstSeenAt: prior?.firstSeenAt ?? now, lastSeenAt: now,
+        }).onConflictDoUpdate({
+          target: schema.universeMembers.symbol,
+          set: { active: true, inSp500: true, lastSeenAt: now },
+        }),
+      );
+    }
+  }
+
+  for (let i = 0; i < statements.length; i += 500) {
+    const chunk = statements.slice(i, i + 500);
+    const [first, ...rest] = chunk;
+    if (first) await db.batch([first, ...rest]);
+  }
+  return {
+    listed: seen.size,
+    equity,
+    sp500: spBySymbol.size,
+    added,
+    delisted: delisted.length,
+    withMarketCap,
+    withDerivedMarketCap,
+    withCik,
+    byType,
+    byProvisionalGrade,
+  };
+}
+
+// Confirmed grade from stored bars: 60-trading-day median dollar volume.
+// Symbols with no stored bars keep grade=null (not yet computed, never
+// estimated). Symbols with bars but <40 volume days (e.g. BF.B, whose
+// stored closes carry no volume) also keep grade=null and fall back to
+// the provisional day-dollar-volume grade instead of a confirmed
+// unclassified, so a confirmed cap is not masked by missing volume.
+export async function recomputeGrades(
+  ctx: Ctx,
+  symbols?: string[],
+): Promise<{ updated: number; byGrade: Record<string, number> }> {
+  const db = ctx.db<typeof schema>();
+  // Only the symbols being regraded (a 120-symbol chunk used to load
+  // all ~7,400 member rows to find them), needed columns only.
+  const memberCols = {
+    symbol: schema.universeMembers.symbol,
+    marketCap: schema.universeMembers.marketCap,
+    marketCapSource: schema.universeMembers.marketCapSource,
+    lastSale: schema.universeMembers.lastSale,
+    dayVolume: schema.universeMembers.dayVolume,
+    listed: schema.universeMembers.listed,
+    securityType: schema.universeMembers.securityType,
+  };
+  const members = symbols
+    ? await db.select(memberCols).from(schema.universeMembers)
+        .where(inArray(schema.universeMembers.symbol, symbols))
+    : (await db.select(memberCols).from(schema.universeMembers)
+        .where(eq(schema.universeMembers.listed, true)))
+        .filter((m) => isEquityType(m.securityType));
+  const byGrade: Record<string, number> = {};
+  let updated = 0;
+  for (let i = 0; i < members.length; i += 300) {
+    const batch = members.slice(i, i + 300);
+    const batchSymbols = batch.map((m) => m.symbol);
+    const maxRow = await db
+      .select({ last: sql<string | null>`max(${schema.priceHistory.date})` })
+      .from(schema.priceHistory)
+      .where(inArray(schema.priceHistory.symbol, batchSymbols));
+    const latestDate = maxRow[0]?.last ?? null;
+    if (!latestDate) continue;
+    const cutoff = new Date(`${latestDate}T00:00:00Z`);
+    cutoff.setUTCDate(cutoff.getUTCDate() - 110);
+    const rows = await db
+      .select({
+        symbol: schema.priceHistory.symbol,
+        date: schema.priceHistory.date,
+        close: schema.priceHistory.close,
+        volume: schema.priceHistory.volume,
+      })
+      .from(schema.priceHistory)
+      .where(
+        sql`${schema.priceHistory.symbol} IN (${sql.join(batchSymbols.map((s) => sql`${s}`), sql`, `)}) AND ${schema.priceHistory.date} >= ${cutoff.toISOString().slice(0, 10)}`,
+      )
+      .orderBy(schema.priceHistory.symbol, schema.priceHistory.date);
+    const barsBy = new Map<string, { date: string; close: number; volume: number | null }[]>();
+    for (const row of rows) {
+      const list = barsBy.get(row.symbol) ?? [];
+      list.push({ date: row.date, close: row.close, volume: row.volume });
+      barsBy.set(row.symbol, list);
+    }
+    const statements: BatchItem<"sqlite">[] = [];
+    for (const member of batch) {
+      const bars = barsBy.get(member.symbol) ?? [];
+      if (bars.length === 0) continue;
+      const dollarVolume60 = medianDollarVolume60(bars);
+      const dayDollarVolume = member.lastSale !== null && member.dayVolume !== null
+        && member.lastSale > 0 && member.dayVolume > 0
+        ? member.lastSale * member.dayVolume
+        : null;
+      const classified = classifyGrade(
+        member.marketCap,
+        dollarVolume60 ?? dayDollarVolume,
+        member.marketCapSource,
+      );
+      byGrade[classified.grade] = (byGrade[classified.grade] ?? 0) + 1;
+      updated += 1;
+      statements.push(
+        db.update(schema.universeMembers).set(
+          dollarVolume60 !== null
+            ? {
+                grade: classified.grade,
+                dollarVolume60,
+                gradeAsOf: bars[bars.length - 1]?.date ?? null,
+              }
+            : {
+                // No usable 60d volume: provisional grade only.
+                grade: null,
+                dollarVolume60: null,
+                gradeAsOf: bars[bars.length - 1]?.date ?? null,
+                provisionalGrade: classified.grade,
+              },
+        ).where(eq(schema.universeMembers.symbol, member.symbol)),
+      );
+    }
+    for (let j = 0; j < statements.length; j += 500) {
+      const chunk = statements.slice(j, j + 500);
+      const [first, ...rest] = chunk;
+      if (first) await db.batch([first, ...rest]);
+    }
+  }
+  return { updated, byGrade };
+}
+
+// --- Shares-outstanding market-cap fallback ------------------------------
+// The Nasdaq screener publishes no market cap for ~335 listed equity
+// securities (SPAC class A shares, closed-end funds, dual classes such
+// as BF.B/HEI.A; verified live 2026-12-17: 5,267 of 5,602 equity rows
+// carry a vendor cap, the 335 missing are exactly the unclassified
+// set). Their cap is derived as SEC-reported shares outstanding x
+// latest price and labeled shares_x_price wherever shown.
+//
+// Share-count sources, freshest wins:
+// 1. Stored SEC Company Facts (dei shares already collected).
+// 2. SEC companyconcept API: us-gaap CommonStockSharesOutstanding
+//    (balance-sheet shares), dei EntityCommonStockSharesOutstanding
+//    (cover shares), cef OutstandingSecurityHeldShares (closed-end
+//    fund proxy shares). These APIs only carry non-dimensional facts,
+//    so multi-class issuers (SPAC class A/B, BF.A/B) are absent or
+//    stale there — verified live for ACGC/BTT/BF/HEI.A.
+// 3. The latest periodic filing's inline-XBRL cover, where dei shares
+//    are tagged per share class; the class matching the listed
+//    security (name "Class A", symbol suffix .B, ...) is used, so a
+//    SPAC's founder class B is not counted into the listed class A
+//    cap. With no class match the classes are summed (total-company
+//    cap, the vendor dual-class convention) and labeled as such.
+// A share count older than ~18 months is not accepted: the security
+// stays unclassified with the reason recorded instead of a stale cap.
+export interface SharesCollectResult {
+  attempted: number;
+  filled: number;
+  remainingMissing: number;
+  byConcept: Record<string, number>;
+  failures: string[];
+}
+
+interface ShareFact {
+  shares: number;
+  classLabel: string;
+  concept: string;
+  periodEnd: string;
+  filed: string | null;
+  sourceUrl: string;
+}
+
+const SHARES_CONCEPTS = [
+  { taxonomy: "us-gaap", concept: "CommonStockSharesOutstanding" },
+  { taxonomy: "dei", concept: "EntityCommonStockSharesOutstanding" },
+  { taxonomy: "cef", concept: "OutstandingSecurityHeldShares" },
+] as const;
+
+const SHARES_FRESH_DAYS = 200; // accept without checking the filing cover
+const SHARES_MAX_AGE_DAYS = 550; // older than this is not a current cap
+const SHARES_REFETCH_DAYS = 45; // derived caps re-verify shares this often
+
+function daysAgo(dateKey: string | null): number {
+  if (!dateKey) return Infinity;
+  const t = Date.parse(`${dateKey}T00:00:00Z`);
+  return Number.isFinite(t) ? (Date.now() - t) / 86_400_000 : Infinity;
+}
+
+async function secFetchText(url: string, email: string, timeoutMs = 45000): Promise<string> {
+  const { text } = await fetchWithRetry(url, {
+    headers: {
+      "User-Agent": `Financial Intelligence Space (Muse personal research tool) ${email}`,
+      Accept: "application/json,text/html,*/*",
+    },
+    timeoutMs,
+    retries: 1,
+  });
+  // Stay well under SEC fair-access (10 req/s) across the worker lanes.
+  await new Promise((r) => setTimeout(r, 120));
+  return text;
+}
+
+async function shareFactFromConceptApi(
+  cik: string,
+  taxonomy: string,
+  concept: string,
+  email: string,
+): Promise<ShareFact | null> {
+  const url = `https://data.sec.gov/api/xbrl/companyconcept/CIK${cik}/${taxonomy}/${concept}.json`;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(await secFetchText(url, email));
+  } catch {
+    return null; // 404 = concept not reported non-dimensionally
+  }
+  const units = isRecord(payload) && isRecord(payload.units) ? payload.units : null;
+  const entries = units && Array.isArray(units.shares) ? units.shares : [];
+  let best: ShareFact | null = null;
+  for (const entry of entries) {
+    if (!isRecord(entry)) continue;
+    const end = asString(entry.end);
+    const val = asNumber(entry.val);
+    if (!end || val === null || !(val > 0)) continue;
+    const filed = asString(entry.filed);
+    if (!best || end > best.periodEnd
+      || (end === best.periodEnd && (filed ?? "") > (best.filed ?? ""))) {
+      best = {
+        shares: val,
+        classLabel: "전체 종류",
+        concept: `${taxonomy}:${concept}`,
+        periodEnd: end,
+        filed,
+        sourceUrl: url,
+      };
+    }
+  }
+  return best;
+}
+
+function shareClassKey(member: string): string | null {
+  const local = (member.split(":").pop() ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const m = local.match(/class([abc])/) ?? local.match(/^([abc])class/);
+  return m?.[1]?.toUpperCase() ?? null;
+}
+
+function wantedShareClass(symbol: string, name: string): string | null {
+  const fromName = name.match(/\bclass\s+([ABC])\b/i);
+  if (fromName?.[1]) return fromName[1].toUpperCase();
+  const fromSymbol = symbol.match(/\.([ABC])$/);
+  return fromSymbol?.[1] ?? null;
+}
+
+// Parse dei cover shares (per share class) from an inline-XBRL filing.
+function parseCoverShares(
+  html: string,
+  symbol: string,
+  name: string,
+  filed: string,
+  sourceUrl: string,
+): ShareFact | null {
+  // Contexts live in the ix:header: id -> instant date + class member.
+  const contexts = new Map<string, { instant: string | null; member: string | null }>();
+  for (const m of html.matchAll(/<xbrli:context[^>]*\bid="([^"]+)"[^>]*>([\s\S]*?)<\/xbrli:context>/g)) {
+    const body = m[2] ?? "";
+    const instant = body.match(/<xbrli:instant>([^<]+)<\/xbrli:instant>/)?.[1]?.trim()
+      ?? body.match(/<xbrli:endDate>([^<]+)<\/xbrli:endDate>/)?.[1]?.trim()
+      ?? null;
+    const member = body.match(/<xbrldi:explicitMember[^>]*>([^<]+)<\/xbrldi:explicitMember>/)?.[1]?.trim() ?? null;
+    if (m[1]) contexts.set(m[1], { instant, member });
+  }
+  const facts: { shares: number; classKey: string | null; periodEnd: string; concept: string }[] = [];
+  const factRe = /<ix:nonFraction[^>]*\bname="(dei:EntityCommonStockSharesOutstanding|cef:OutstandingSecurityHeldShares)"[^>]*>([\s\S]*?)<\/ix:nonFraction>/g;
+  for (const m of html.matchAll(factRe)) {
+    const tag = m[0].slice(0, m[0].indexOf(">") + 1);
+    const contextRef = tag.match(/\bcontextRef="([^"]+)"/)?.[1] ?? null;
+    const scale = Number(tag.match(/\bscale="(-?\d+)"/)?.[1] ?? "0");
+    const sign = /\bsign="-"/.test(tag) ? -1 : 1;
+    const raw = (m[2] ?? "").replace(/<[^>]+>/g, "").replace(/[^0-9.]/g, "");
+    const value = Number(raw);
+    if (!Number.isFinite(value) || !(value > 0)) continue;
+    const context = contextRef ? contexts.get(contextRef) : undefined;
+    const periodEnd = context?.instant ?? filed;
+    facts.push({
+      shares: sign * value * 10 ** (Number.isFinite(scale) ? scale : 0),
+      classKey: context?.member ? shareClassKey(context.member) : null,
+      periodEnd,
+      concept: m[1] ?? "dei:EntityCommonStockSharesOutstanding",
+    });
+  }
+  const usable = facts.filter((f) => f.shares > 0 && daysAgo(f.periodEnd) <= SHARES_MAX_AGE_DAYS);
+  if (usable.length === 0) return null;
+  // Latest cover date only; dedupe identical class/value repeats.
+  const latestEnd = usable.reduce((a, f) => (f.periodEnd > a ? f.periodEnd : a), "");
+  const seen = new Set<string>();
+  const current = usable.filter((f) => {
+    if (f.periodEnd !== latestEnd) return false;
+    const key = `${f.classKey ?? ""}:${f.shares}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const matchedConcept = current[0]?.concept ?? "dei:EntityCommonStockSharesOutstanding";
+  const wanted = wantedShareClass(symbol, name);
+  const matched = wanted ? current.find((f) => f.classKey === wanted) : undefined;
+  if (matched) {
+    return {
+      shares: matched.shares,
+      classLabel: `Class ${wanted}`,
+      concept: `${matchedConcept} (공시 표지)`,
+      periodEnd: matched.periodEnd,
+      filed,
+      sourceUrl,
+    };
+  }
+  if (current.length === 1 && current[0]) {
+    return {
+      shares: current[0].shares,
+      classLabel: current[0].classKey ? `Class ${current[0].classKey}` : "단일 종류",
+      concept: `${matchedConcept} (공시 표지)`,
+      periodEnd: current[0].periodEnd,
+      filed,
+      sourceUrl,
+    };
+  }
+  // No class match: sum the classes (total-company cap, labeled).
+  return {
+    shares: current.reduce((a, f) => a + f.shares, 0),
+    classLabel: "전체 종류 합계",
+    concept: `${matchedConcept} (공시 표지)`,
+    periodEnd: latestEnd,
+    filed,
+    sourceUrl,
+  };
+}
+
+async function shareFactFromFilingCover(
+  cik: string,
+  symbol: string,
+  name: string,
+  email: string,
+): Promise<ShareFact | null> {
+  const submissionsUrl = `https://data.sec.gov/submissions/CIK${cik}.json`;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(await secFetchText(submissionsUrl, email));
+  } catch {
+    return null;
+  }
+  const filings = isRecord(payload) && isRecord(payload.filings) ? payload.filings : null;
+  const recent = filings && isRecord(filings.recent) ? filings.recent : null;
+  if (!recent) return null;
+  const forms = Array.isArray(recent.form) ? recent.form.map(String) : [];
+  const filedDates = Array.isArray(recent.filingDate) ? recent.filingDate.map(String) : [];
+  const accessions = Array.isArray(recent.accessionNumber) ? recent.accessionNumber.map(String) : [];
+  const docs = Array.isArray(recent.primaryDocument) ? recent.primaryDocument.map(String) : [];
+  // Periodic covers first; closed-end funds tag shares in the proxy
+  // (DEF 14A, cef taxonomy) rather than the N-CSR, and newly listed
+  // issuers only have a registration statement, so those are tried
+  // next, newest first within each group, up to three documents.
+  const groups = [
+    new Set(["10-Q", "10-K", "20-F", "40-F", "N-CSR", "N-CSRS"]),
+    new Set(["DEF 14A", "S-1", "S-1/A", "F-1", "F-1/A", "424B4", "424B5", "S-4", "F-4", "N-2", "N-2ASR"]),
+    new Set(["8-K"]),
+  ];
+  const candidates: number[] = [];
+  for (const allowed of groups) {
+    let best = -1;
+    for (let i = 0; i < forms.length; i += 1) {
+      const form = forms[i] ?? "";
+      const doc = docs[i] ?? "";
+      if (!allowed.has(form) || !/\.html?$/.test(doc)) continue;
+      if (daysAgo(filedDates[i] ?? null) > SHARES_MAX_AGE_DAYS) continue;
+      if (best < 0 || (filedDates[i] ?? "") > (filedDates[best] ?? "")) best = i;
+    }
+    if (best >= 0) candidates.push(best);
+  }
+  const cikInt = String(Number(cik));
+  for (const index of candidates.slice(0, 3)) {
+    const accession = accessions[index] ?? "";
+    const doc = docs[index] ?? "";
+    const filed = filedDates[index] ?? "";
+    if (!accession || !doc) continue;
+    const url = `https://www.sec.gov/Archives/edgar/data/${cikInt}/${accession.replace(/-/g, "")}/${doc}`;
+    let html: string;
+    try {
+      html = await secFetchText(url, email, 90000);
+    } catch {
+      continue;
+    }
+    if (html.length > 25_000_000) continue;
+    const fact = parseCoverShares(html, symbol, name, filed, url);
+    if (fact) return fact;
+  }
+  return null;
+}
+
+export async function collectSharesOutstanding(
+  ctx: Ctx,
+  contactEmail: string,
+  maxSymbols: number,
+  maxSeconds: number,
+  forceRetry = false,
+): Promise<SharesCollectResult> {
+  const db = ctx.db<typeof schema>();
+  const startedMs = Date.now();
+  const all = await db.select({
+    symbol: schema.universeMembers.symbol,
+    name: schema.universeMembers.name,
+    cik: schema.universeMembers.cik,
+    marketCap: schema.universeMembers.marketCap,
+    marketCapSource: schema.universeMembers.marketCapSource,
+    listed: schema.universeMembers.listed,
+    securityType: schema.universeMembers.securityType,
+    lastSale: schema.universeMembers.lastSale,
+    dayVolume: schema.universeMembers.dayVolume,
+    grade: schema.universeMembers.grade,
+    sharesFetchedAt: schema.universeMembers.sharesFetchedAt,
+  }).from(schema.universeMembers);
+  const equity = all.filter((m) => m.listed && isEquityType(m.securityType));
+  const refetchBefore = Date.now() - SHARES_REFETCH_DAYS * 86_400_000;
+  // A security whose share count just proved unconfirmable is retried
+  // after a week (a new filing may land), not on every chunk, so
+  // repeated runs progress through the whole missing-cap list.
+  const retryBefore = Date.now() - 7 * 86_400_000;
+  const targets = equity
+    .filter((m) => m.marketCapSource !== "nasdaq")
+    .filter((m) => m.marketCap === null
+      // An explicit shares run retries even recently-unconfirmed
+      // securities (new filing forms/sources may have been added);
+      // scheduled chunks respect the weekly retry gate.
+      ? forceRetry || !m.sharesFetchedAt || m.sharesFetchedAt.getTime() < retryBefore
+      : !m.sharesFetchedAt || m.sharesFetchedAt.getTime() < refetchBefore)
+    .sort((a, b) => {
+      const aMissing = a.marketCap === null ? 0 : 1;
+      const bMissing = b.marketCap === null ? 0 : 1;
+      if (aMissing !== bMissing) return aMissing - bMissing;
+      const aDv = (a.lastSale ?? 0) * (a.dayVolume ?? 0);
+      const bDv = (b.lastSale ?? 0) * (b.dayVolume ?? 0);
+      return bDv - aDv;
+    })
+    .slice(0, Math.max(1, maxSymbols));
+
+  // Derived-cap symbols still carrying a stored confirmed-unclassified
+  // grade (volume-less closes, e.g. BF.B) get their grade recomputed
+  // to the provisional fallback without refetching shares.
+  const staleGrade = equity
+    .filter((m) => m.marketCapSource === "shares_x_price" && m.grade === "unclassified")
+    .map((m) => m.symbol);
+  if (staleGrade.length > 0) {
+    await recomputeGrades(ctx, staleGrade).catch(() => undefined);
+  }
+  const byConcept: Record<string, number> = {};
+  const failures: string[] = [];
+  const filledSymbols: string[] = [];
+  let attempted = 0;
+  let nextIndex = 0;
+
+  async function collectOne(member: (typeof targets)[number]): Promise<void> {
+    const now = new Date();
+    const stampFailure = async (reason: string) => {
+      failures.push(`${member.symbol}: ${reason}`);
+      await db.update(schema.universeMembers).set({
+        sharesFetchedAt: now,
+        sharesError: reason.slice(0, 240),
+      }).where(eq(schema.universeMembers.symbol, member.symbol)).catch(() => undefined);
+    };
+    if (!member.cik) {
+      await stampFailure("CIK가 없어 SEC 발행주식수를 확인할 수 없습니다.");
+      return;
+    }
+    const cik = member.cik.padStart(10, "0");
+    const candidates: ShareFact[] = [];
+    // Stored Company Facts first (no extra SEC call when already held).
+    const stored = await db.select({
+      concept: schema.companyFinancials.concept,
+      taxonomy: schema.companyFinancials.taxonomy,
+      periodEnd: schema.companyFinancials.periodEnd,
+      filed: schema.companyFinancials.filed,
+      value: schema.companyFinancials.value,
+      sourceUrl: schema.companyFinancials.sourceUrl,
+    }).from(schema.companyFinancials)
+      .where(sql`${schema.companyFinancials.ticker} = ${member.symbol}
+        AND ${schema.companyFinancials.concept} IN ('EntityCommonStockSharesOutstanding', 'CommonStockSharesOutstanding')
+        AND ${schema.companyFinancials.unit} = 'shares'
+        AND ${schema.companyFinancials.value} > 0`)
+      .catch(() => []);
+    for (const row of stored) {
+      candidates.push({
+        shares: row.value,
+        classLabel: "전체 종류",
+        concept: `${row.taxonomy ?? "dei"}:${row.concept} (저장 재무)`,
+        periodEnd: row.periodEnd,
+        filed: row.filed,
+        sourceUrl: row.sourceUrl ?? `https://data.sec.gov/api/xbrl/companyfacts/CIK${cik}.json`,
+      });
+    }
+    let best = candidates.reduce<ShareFact | null>(
+      (a, c) => (!a || c.periodEnd > a.periodEnd ? c : a), null,
+    );
+    if (!best || daysAgo(best.periodEnd) > SHARES_FRESH_DAYS) {
+      for (const { taxonomy, concept } of SHARES_CONCEPTS) {
+        const fact = await shareFactFromConceptApi(cik, taxonomy, concept, contactEmail);
+        if (fact && (!best || fact.periodEnd > best.periodEnd)) best = fact;
+        if (best && daysAgo(best.periodEnd) <= SHARES_FRESH_DAYS) break;
+      }
+    }
+    if (!best || daysAgo(best.periodEnd) > SHARES_FRESH_DAYS) {
+      const cover = await shareFactFromFilingCover(cik, member.symbol, member.name, contactEmail);
+      if (cover && (!best || cover.periodEnd >= best.periodEnd)) best = cover;
+    }
+    if (!best) {
+      await stampFailure("SEC 공시에서 발행주식수를 찾지 못했습니다 (XBRL 주식수 개념·공시 표지 모두 없음).");
+      return;
+    }
+    if (daysAgo(best.periodEnd) > SHARES_MAX_AGE_DAYS) {
+      await stampFailure(
+        `발행주식수가 오래됐습니다 (기준일 ${best.periodEnd}, ${best.concept}). 오래된 주식수로 시가총액을 만들지 않습니다.`,
+      );
+      return;
+    }
+    // Price: screener last sale, else latest stored close.
+    let price = member.lastSale !== null && member.lastSale > 0 ? member.lastSale : null;
+    if (price === null) {
+      const bars = await db.select({ close: schema.priceHistory.close })
+        .from(schema.priceHistory)
+        .where(eq(schema.priceHistory.symbol, member.symbol))
+        .orderBy(desc(schema.priceHistory.date)).limit(1).catch(() => []);
+      price = bars[0]?.close ?? null;
+    }
+    const cap = derivedMarketCap(best.shares, price);
+    const dayDollarVolume = member.lastSale !== null && member.dayVolume !== null
+      && member.lastSale > 0 && member.dayVolume > 0
+      ? member.lastSale * member.dayVolume
+      : null;
+    await db.update(schema.universeMembers).set({
+      sharesOutstanding: best.shares,
+      sharesClass: best.classLabel,
+      sharesConcept: best.concept,
+      sharesPeriodEnd: best.periodEnd,
+      sharesFiled: best.filed,
+      sharesSourceUrl: best.sourceUrl,
+      sharesFetchedAt: now,
+      sharesError: cap === null ? "발행주식수는 확인했으나 가격이 없어 시가총액을 계산하지 못했습니다." : null,
+      ...(cap !== null
+        ? {
+            marketCap: cap,
+            marketCapSource: "shares_x_price",
+            provisionalGrade: classifyGrade(cap, dayDollarVolume, "shares_x_price").grade,
+          }
+        : {}),
+    }).where(eq(schema.universeMembers.symbol, member.symbol));
+    if (cap !== null) {
+      filledSymbols.push(member.symbol);
+      byConcept[best.concept] = (byConcept[best.concept] ?? 0) + 1;
+    } else {
+      failures.push(`${member.symbol}: 발행주식수는 확인했으나 가격이 없습니다.`);
+    }
+  }
+
+  async function worker(): Promise<void> {
+    while (nextIndex < targets.length) {
+      if (attempted > 0 && Date.now() - startedMs >= maxSeconds * 1000) return;
+      const member = targets[nextIndex];
+      nextIndex += 1;
+      if (!member) break;
+      attempted += 1;
+      try {
+        await collectOne(member);
+      } catch (error) {
+        failures.push(
+          `${member.symbol}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 200),
+        );
+      }
+    }
+  }
+  await Promise.all([worker(), worker(), worker()]);
+  if (filledSymbols.length > 0) {
+    // Confirmed grades follow at once for symbols that already have bars.
+    await recomputeGrades(ctx, filledSymbols).catch(() => undefined);
+  }
+  const remainingRows = await db
+    .select({ n: sql<number>`count(*)` })
+    .from(schema.universeMembers)
+    .where(sql`${schema.universeMembers.listed} = 1
+      AND ${schema.universeMembers.securityType} IN ('common', 'adr')
+      AND ${schema.universeMembers.marketCap} IS NULL`);
+  const remainingMissing = Number(remainingRows[0]?.n ?? 0);
+  return {
+    attempted,
+    filled: filledSymbols.length,
+    remainingMissing,
+    byConcept,
+    failures: failures.slice(0, 30),
+  };
 }
 
 async function collectNasdaq(ctx: Ctx): Promise<CollectResult> {
@@ -1969,11 +3343,59 @@ async function collectNasdaq(ctx: Ctx): Promise<CollectResult> {
   ];
   // Routine refresh: last 2 years upserted over the backfilled history.
   const from = new Date(Date.now() - 2 * 365 * 24 * 3600 * 1000).toISOString().slice(0, 10);
-  const { total, failures } = await collectNasdaqHistory(ctx, symbols, from);
-  if (total === 0) {
+  const { total, failures } = await collectNasdaqHistory(ctx, symbols, from, undefined, {
+    concurrency: 4,
+    delayMs: 300,
+  });
+  // Full listed universe rides the same post-close run: refresh the
+  // whole screener inventory (list/cap/day volume/provisional grade for
+  // every security) when stale (>20h), continue the grade-priority 10y
+  // backfill while equity symbols remain, otherwise upsert recent bars
+  // for the stalest 600. Universe failures never sink the tracked-24.
+  let universeRows = 0;
+  try {
+    const equityAgg = await db
+      .select({
+        n: sql<number>`count(*)`,
+        fresh: sql<number>`sum(CASE WHEN ${schema.universeMembers.screenerAt} IS NOT NULL
+          AND ${schema.universeMembers.screenerAt} > ${Date.now() - 20 * 3600 * 1000} THEN 1 ELSE 0 END)`,
+        remaining: sql<number>`sum(CASE WHEN ${schema.universeMembers.priceBackfilledAt} IS NULL THEN 1 ELSE 0 END)`,
+      })
+      .from(schema.universeMembers)
+      .where(sql`${schema.universeMembers.listed} = 1
+        AND ${schema.universeMembers.securityType} IN ('common', 'adr')`);
+    const equityCount = Number(equityAgg[0]?.n ?? 0);
+    const screenerStale = equityCount === 0 || Number(equityAgg[0]?.fresh ?? 0) === 0;
+    if (screenerStale) await refreshFullUniverse(ctx);
+    // Shares-x-price cap fallback rides the same run: fill/refresh a
+    // chunk of the securities the screener gives no cap for, so their
+    // grades and collection priority stay current. Failures are
+    // recorded per symbol and never sink the price collection.
+    try {
+      const emailRows = await db.select().from(schema.settings)
+        .where(eq(schema.settings.key, "sec_contact_email")).limit(1)
+        .catch(() => []);
+      await collectSharesOutstanding(ctx, emailRows[0]?.value ?? "contact@example.com", 60, 240);
+    } catch {
+      // Per-symbol shares_error carries the reason; next run retries.
+    }
+    const remaining = Number(equityAgg[0]?.remaining ?? 0);
+    const universe = remaining > 0 || equityCount === 0
+      ? await collectUniversePrices(ctx, "backfill", 60, "full")
+      : await collectUniversePrices(ctx, "recent", 600, "full");
+    universeRows = universe.savedRows;
+  } catch {
+    // Recorded per-symbol in universe_members.price_error; the next
+    // close run retries. Tracked instruments above already succeeded.
+  }
+  if (total === 0 && universeRows === 0) {
     throw new ProviderError(`Nasdaq 일봉 수집 실패: ${failures.join(", ")}`.slice(0, 240), null, "https://api.nasdaq.com/");
   }
-  return { endpoint: "https://api.nasdaq.com/api/quote/{symbol}/historical", httpStatus: 200, itemCount: total };
+  return {
+    endpoint: "https://api.nasdaq.com/api/quote/{symbol}/historical",
+    httpStatus: 200,
+    itemCount: total + universeRows,
+  };
 }
 
 const COLLECTORS: Record<ProviderId, (ctx: Ctx) => Promise<CollectResult>> = {
@@ -2021,6 +3443,17 @@ export async function markProviderAttempt(ctx: Ctx, provider: ProviderId): Promi
 
 // Single logging/status path for inline collectors and connector ingests:
 // attempt vs success times stay separate, failures keep stored data.
+// Error text stored in logs/status must be a short human-readable
+// reason, never a raw HTML error page (fed-rss 404 stored a full page).
+export function cleanErrorText(raw: string): string {
+  const noTags = raw.replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ").trim();
+  return (noTags || raw.replace(/\s+/g, " ").trim()).slice(0, 300);
+}
+
 export async function recordProviderOutcome(
   ctx: Ctx,
   provider: ProviderId,
@@ -2041,7 +3474,7 @@ export async function recordProviderOutcome(
     ok,
     itemCount: outcome.itemCount,
     durationMs: Math.max(0, Date.now() - outcome.startedAt.getTime()),
-    error: outcome.error ? redactSecrets(outcome.error).slice(0, 300) : null,
+    error: outcome.error ? cleanErrorText(redactSecrets(outcome.error)) : null,
     calledAt: outcome.startedAt,
   });
   if (ok) {
@@ -2073,7 +3506,7 @@ export async function recordProviderOutcome(
         lastAttemptAt: outcome.startedAt,
         lastSuccessAt: null,
         lastHttpStatus: outcome.httpStatus,
-        lastError: redactSecrets(outcome.error ?? "").slice(0, 300),
+        lastError: cleanErrorText(redactSecrets(outcome.error ?? "")),
         itemCount: null,
       })
       .onConflictDoUpdate({
@@ -2081,7 +3514,7 @@ export async function recordProviderOutcome(
         set: {
           lastAttemptAt: outcome.startedAt,
           lastHttpStatus: outcome.httpStatus,
-          lastError: redactSecrets(outcome.error ?? "").slice(0, 300),
+          lastError: cleanErrorText(redactSecrets(outcome.error ?? "")),
         },
       });
   }

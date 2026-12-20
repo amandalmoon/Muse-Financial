@@ -23,6 +23,18 @@ seriesMeta,
 seriesPk,
 } from "./providers";
 import * as schema from "./schema";
+import { GRADE_LABEL_KO, gradePriority, isEquityType, type Grade } from "./grades";
+import {
+  FUNDAMENTAL_BANDS,
+  bandCheck,
+  denominatorChecks,
+  gateFrom,
+  gateSchema,
+  revenueContinuityChecks,
+  stalenessCheck,
+  type Band,
+  type GateCheck,
+} from "./plausibility";
 
 // --- small statistics helpers (formulas are surfaced in the UI) ---
 
@@ -190,17 +202,22 @@ const GUARD =
 function fredChunks(): { label: string; series: string[]; start: string }[] {
   // Daily series carry tens of thousands of observations; chunk by a few
   // series per ingest file. Monthly/quarterly/weekly series are small
-  // enough to travel together. Start 1900-01-01 = each series' own first
-  // observation (FRED returns from its observation_start).
+  // enough to travel together. Start 1800-01-01 = each series' own first
+  // observation (USREC starts 1854; a 1900 start silently truncated it).
   const defs = SERIES_CATALOG.filter((d) => d.provider === "fred");
   const daily = defs.filter((d) => d.frequency === "daily").map((d) => d.seriesId);
   const rest = defs.filter((d) => d.frequency !== "daily").map((d) => d.seriesId);
   const chunks: { label: string; series: string[]; start: string }[] = [];
   for (let i = 0; i < daily.length; i += 3) {
-    chunks.push({ label: `fred-daily-${i / 3 + 1}`, series: daily.slice(i, i + 3), start: "1900-01-01" });
+    chunks.push({ label: `fred-daily-${i / 3 + 1}`, series: daily.slice(i, i + 3), start: "1800-01-01" });
   }
   for (let i = 0; i < rest.length; i += 12) {
-    chunks.push({ label: `fred-rest-${i / 12 + 1}`, series: rest.slice(i, i + 12), start: "1900-01-01" });
+    chunks.push({ label: `fred-rest-${i / 12 + 1}`, series: rest.slice(i, i + 12), start: "1800-01-01" });
+  }
+  // Gap chunk for backfills completed with the old 1900 start: only the
+  // non-daily series can predate 1900 (USREC from 1854).
+  for (let i = 0; i < rest.length; i += 12) {
+    chunks.push({ label: `fred-pre1900-${i / 12 + 1}`, series: rest.slice(i, i + 12), start: "1800-01-01" });
   }
   return chunks;
 }
@@ -221,7 +238,7 @@ function buildFredBackfillMessage(doneChunks: Set<string>): string {
   ].join("\n");
 }
 
-function buildBeaBackfillMessage(doneChunks: Set<string>): string {
+function beaSpans(): { label: string; years: number[] }[] {
   const year = new Date().getUTCFullYear();
   // BEA NIPA: annual from 1929, quarterly from 1947, monthly (personal
   // income) from 1959. Year lists are chunked so each ingest file stays
@@ -232,6 +249,11 @@ function buildBeaBackfillMessage(doneChunks: Set<string>): string {
     for (let y = start; y <= Math.min(start + 9, year); y += 1) years.push(y);
     spans.push({ label: `bea-${start}-${years[years.length - 1]}`, years });
   }
+  return spans;
+}
+
+function buildBeaBackfillMessage(doneChunks: Set<string>): string {
+  const spans = beaSpans();
   const lines = spans
     .filter((s) => !doneChunks.has(s.label))
     .map(
@@ -271,7 +293,7 @@ function buildAuditMessage(): string {
   ].join("\n");
 }
 
-function buildV12Message(): string {
+function v12Chunks(): { label: string; series: string[] }[] {
   const daily = V12_FRED_SERIES.filter((id) =>
     SERIES_CATALOG.some((d) => d.seriesId === id && d.frequency === "daily"),
   );
@@ -283,6 +305,11 @@ function buildV12Message(): string {
   for (let i = 0; i < rest.length; i += 8) {
     chunks.push({ label: `v12-rest-${i / 8 + 1}`, series: rest.slice(i, i + 8) });
   }
+  return chunks;
+}
+
+function buildV12Message(doneChunks: Set<string> = new Set()): string {
+  const chunks = v12Chunks().filter((c) => !doneChunks.has(c.label));
   const allFred = SERIES_CATALOG.filter((d) => d.provider === "fred").map((d) => d.seriesId).join(",");
   const lines = chunks.map(
     (c, i) =>
@@ -309,6 +336,187 @@ function buildEventsMessage(existingIds: string[]): string {
     existingIds.length ? `이미 저장된 사건 id (중복 저장 금지, 갱신만): ${existingIds.join(", ")}` : "아직 저장된 사건이 없다.",
     "완료하면 ingestHistoricalEvents 액션을 호출하고, 저장 건수와 제외한 후보·사유를 보고하라.",
   ].join("\n");
+}
+
+// --- Backfill lifecycle: terminal transitions + stale reaping ---
+// Agent-task backfills (fred/bea/vintages/events/v12/audit) only advance
+// when the spawned task calls an ingest action. Two failure modes left
+// jobs in "running" forever: (1) chunked ingests recorded checkpoints
+// but never transitioned to a terminal status once every chunk landed,
+// and (2) a task that died (e.g. credit exhaustion) never called back,
+// with no timeout to close the job. The helpers below fix both: chunk
+// completion is checked against the expected chunk set, failed chunks
+// are recorded so a job can finish as "partial", and running jobs with
+// no progress for STALE_BACKFILL_MS are closed (succeeded when the
+// checkpoint already covers every expected chunk, otherwise
+// partial/failed with the checkpoint preserved for resume).
+
+export const STALE_BACKFILL_MS = 6 * 3600_000;
+
+export function expectedBackfillChunks(jobKey: string): string[] | null {
+  switch (jobKey) {
+    case "fred":
+      return fredChunks().map((c) => c.label);
+    case "bea":
+      return beaSpans().map((s) => s.label);
+    case "v12":
+      return v12Chunks().map((c) => c.label);
+    case "vintages":
+      return ["vintages-1990"];
+    default:
+      return null;
+  }
+}
+
+function parseFailedChunks(detailJson: string | null): string[] {
+  if (!detailJson) return [];
+  try {
+    const parsed: unknown = JSON.parse(detailJson);
+    if (parsed && typeof parsed === "object" && "failedChunks" in parsed) {
+      const list = (parsed as { failedChunks?: unknown }).failedChunks;
+      if (Array.isArray(list)) return list.filter((v): v is string => typeof v === "string");
+    }
+  } catch {
+    // Non-JSON detail (older rows) carries no failed-chunk record.
+  }
+  return [];
+}
+
+function parseDetailObject(detailJson: string | null): Record<string, unknown> {
+  if (!detailJson) return {};
+  try {
+    const parsed: unknown = JSON.parse(detailJson);
+    if (parsed && typeof parsed === "object") return parsed as Record<string, unknown>;
+  } catch {
+    // Older rows may carry non-JSON detail.
+  }
+  return {};
+}
+
+function parseChunkFailures(detailJson: string | null): string[] {
+  const list = parseDetailObject(detailJson).chunkFailures;
+  return Array.isArray(list) ? list.filter((v): v is string => typeof v === "string") : [];
+}
+
+async function readBackfillJob(ctx: Ctx, jobKey: string) {
+  const rows = await ctx.db<typeof schema>().select().from(schema.backfillJobs)
+    .where(eq(schema.backfillJobs.jobKey, jobKey)).limit(1);
+  return rows[0] ?? null;
+}
+
+// Records one finished chunk and, when every expected chunk is now
+// accounted for (done or failed), closes the job as succeeded/partial
+// instead of leaving it "running" after the agent task ends.
+export async function markBackfillChunkDone(
+  ctx: Ctx,
+  jobKey: string,
+  provider: string,
+  chunk: string,
+  opts: { total: number; failures?: string[]; counts?: unknown } = { total: 0 },
+): Promise<string> {
+  await appendCheckpoint(ctx, jobKey, provider, chunk);
+  const job = await readBackfillJob(ctx, jobKey);
+  const done = new Set((job?.checkpoint ?? "").split(",").filter(Boolean));
+  const failed = parseFailedChunks(job?.detailJson ?? null).filter((c) => !done.has(c));
+  // Per-series failures inside a chunk that otherwise saved are
+  // accumulated across chunks, so an early chunk's partial failure is
+  // not forgotten when the last chunk completes cleanly.
+  const chunkFailures = [...new Set([
+    ...parseChunkFailures(job?.detailJson ?? null),
+    ...(opts.failures ?? []).map((f) => `${chunk}: ${f}`),
+  ])].slice(0, 50);
+  const expected = expectedBackfillChunks(jobKey);
+  const complete = expected !== null
+    && expected.every((label) => done.has(label) || failed.includes(label));
+  const partial = failed.length > 0 || chunkFailures.length > 0;
+  const status = complete ? (partial ? "partial" : "succeeded") : "running";
+  await setBackfillJob(ctx, jobKey, provider, {
+    status,
+    finished: complete,
+    detail: { ...parseDetailObject(job?.detailJson ?? null), failedChunks: failed, chunkFailures },
+    counts: opts.counts ?? { lastChunk: chunk, lastChunkSaved: opts.total, at: new Date().toISOString() },
+    error: complete
+      ? (partial
+          ? `일부 구간 실패: ${[...failed, ...chunkFailures].join("; ").slice(0, 400)}`
+          : null)
+      : undefined,
+  });
+  return status;
+}
+
+// Records a failed chunk without closing the job: the agent task keeps
+// going with the remaining chunks, and markBackfillChunkDone closes the
+// job as "partial" once every chunk is accounted for.
+export async function recordBackfillChunkFailure(
+  ctx: Ctx,
+  jobKey: string,
+  provider: string,
+  chunk: string,
+  error: string,
+): Promise<void> {
+  const job = await readBackfillJob(ctx, jobKey);
+  if (!job) return;
+  const failed = [...new Set([...parseFailedChunks(job.detailJson), chunk])];
+  let detail: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(job.detailJson ?? "{}");
+    if (parsed && typeof parsed === "object") detail = parsed as Record<string, unknown>;
+  } catch {
+    detail = {};
+  }
+  await setBackfillJob(ctx, jobKey, provider, {
+    detail: { ...detail, failedChunks: failed },
+    error: `${chunk} 구간 실패: ${error}`.slice(0, 400),
+  });
+}
+
+// Closes backfill jobs stuck in "running" with no progress. A job whose
+// checkpoint already covers every expected chunk actually finished —
+// only its terminal transition was missing — so it becomes "succeeded".
+// Others become "partial" (some progress stored) or "failed", with the
+// checkpoint preserved so runBackfill resumes where it stopped.
+export async function reapStaleBackfillJobs(
+  ctx: Ctx,
+  maxAgeMs: number = STALE_BACKFILL_MS,
+): Promise<{ jobKey: string; status: string }[]> {
+  const db = ctx.db<typeof schema>();
+  const jobs = await db.select().from(schema.backfillJobs);
+  const reaped: { jobKey: string; status: string }[] = [];
+  for (const job of jobs) {
+    if (job.status !== "running") continue;
+    if (Date.now() - job.updatedAt.getTime() < maxAgeMs) continue;
+    const done = new Set((job.checkpoint ?? "").split(",").filter(Boolean));
+    const expected = expectedBackfillChunks(job.jobKey);
+    if (expected !== null && expected.every((label) => done.has(label))) {
+      await setBackfillJob(ctx, job.jobKey, job.provider, {
+        status: "succeeded", finished: true, error: null,
+      });
+      reaped.push({ jobKey: job.jobKey, status: "succeeded" });
+      continue;
+    }
+    let hasProgress = done.size > 0;
+    if (!hasProgress && job.jobKey === "vintages") {
+      const rows = await db.all<{ n: number }>(
+        sql.raw("SELECT count(*) AS n FROM indicator_vintages"),
+      );
+      hasProgress = Number(rows[0]?.n ?? 0) > 0;
+    }
+    if (!hasProgress && job.jobKey === "events") {
+      const rows = await db.all<{ n: number }>(
+        sql.raw("SELECT count(*) AS n FROM historical_events"),
+      );
+      hasProgress = Number(rows[0]?.n ?? 0) > 0;
+    }
+    const status = hasProgress ? "partial" : "failed";
+    const hours = Math.round((Date.now() - job.updatedAt.getTime()) / 3600_000);
+    await setBackfillJob(ctx, job.jobKey, job.provider, {
+      status,
+      finished: true,
+      error: `완료 기록 없이 ${hours}시간 경과해 중단으로 정리했습니다. 체크포인트는 보존됐으니 소급 수집을 다시 실행하면 이어서 수집합니다.`,
+    });
+    reaped.push({ jobKey: job.jobKey, status });
+  }
+  return reaped;
 }
 
 // --- SEC XBRL Company Facts: canonical-metric normalization (V1.2) ---
@@ -547,6 +755,229 @@ export const FINANCIAL_METRICS: FinancialMetricDef[] = [
       { concept: "AllocatedShareBasedCompensationExpense", relation: "near", noteKo: "자본화 금액을 제외한 비용이라 정의가 조금 다릅니다. 겹치는 기간이 일치할 때만 연결합니다." },
     ],
   },
+  // Practitioner expansion (2026-12-17): concepts SEC Company Facts
+  // already exposes but the original 19-metric catalog did not collect.
+  // They unlock EBITDA / interest coverage / liquidity / working-capital
+  // cycle / shareholder yield / enterprise value without any vendor.
+  // Semantic rules are unchanged: broader/narrower candidates are
+  // collected and audited, never merged into the canonical metric.
+  {
+    id: "depreciation_amortization",
+    labelKo: "감가상각·상각비",
+    statement: "현금흐름표",
+    kind: "flow",
+    unit: "USD",
+    noteKo: "감가상각·고갈·상각 합계입니다. 영업이익에 더한 값은 EBITDA 근사치이며, 주식보상 등 다른 비현금 항목은 조정하지 않습니다.",
+    candidates: [
+      { concept: "DepreciationDepletionAndAmortization", relation: "exact", noteKo: "감가상각·고갈·상각 합계." },
+      { concept: "Depreciation", relation: "narrower", noteKo: "유형자산 감가상각만이라 상각비를 포함하지 않아 병합하지 않습니다." },
+      { concept: "AmortizationOfIntangibleAssets", relation: "narrower", noteKo: "무형자산 상각만이라 병합하지 않습니다." },
+    ],
+  },
+  {
+    id: "interest_expense",
+    labelKo: "이자비용",
+    statement: "손익계산서",
+    kind: "flow",
+    unit: "USD",
+    noteKo: "이자비용입니다. 자본화된 이자와 이자수익 상계 여부는 기업 태깅을 따릅니다.",
+    candidates: [
+      { concept: "InterestExpense", relation: "exact", noteKo: "이자비용." },
+      { concept: "InterestExpenseDebt", relation: "near", noteKo: "차입금 이자비용입니다. 겹치는 기간 수치가 일치할 때만 연결합니다." },
+      { concept: "InterestAndDebtExpense", relation: "broader", noteKo: "차입 관련 비용까지 포함해 병합하지 않습니다." },
+    ],
+  },
+  {
+    id: "pretax_income",
+    labelKo: "세전이익",
+    statement: "손익계산서",
+    kind: "flow",
+    unit: "USD",
+    noteKo: "법인세 차감 전 계속영업이익입니다. 실효세율 계산에만 사용합니다.",
+    candidates: [
+      { concept: "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest", relation: "exact", noteKo: "세전 계속영업이익." },
+      { concept: "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments", relation: "near", noteKo: "지분법 손익 포함 표기가 다를 수 있어 겹치는 기간이 일치할 때만 연결합니다." },
+    ],
+  },
+  {
+    id: "income_tax",
+    labelKo: "법인세비용",
+    statement: "손익계산서",
+    kind: "flow",
+    unit: "USD",
+    noteKo: "법인세비용(효익)입니다. 음수는 세금 효익입니다.",
+    candidates: [{ concept: "IncomeTaxExpenseBenefit", relation: "exact", noteKo: "법인세비용(효익)." }],
+  },
+  {
+    id: "current_assets",
+    labelKo: "유동자산",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "보고기간 말 유동자산입니다. 금융기업은 유동·비유동 구분이 없을 수 있습니다.",
+    candidates: [{ concept: "AssetsCurrent", relation: "exact", noteKo: "유동자산." }],
+  },
+  {
+    id: "current_liabilities",
+    labelKo: "유동부채",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "보고기간 말 유동부채입니다.",
+    candidates: [{ concept: "LiabilitiesCurrent", relation: "exact", noteKo: "유동부채." }],
+  },
+  {
+    id: "inventory",
+    labelKo: "재고자산",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "보고기간 말 재고자산 순액입니다.",
+    candidates: [{ concept: "InventoryNet", relation: "exact", noteKo: "재고자산 순액." }],
+  },
+  {
+    id: "receivables",
+    labelKo: "매출채권 (유동)",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "보고기간 말 유동 매출채권 순액입니다.",
+    candidates: [{ concept: "AccountsReceivableNetCurrent", relation: "exact", noteKo: "유동 매출채권 순액." }],
+  },
+  {
+    id: "payables",
+    labelKo: "매입채무 (유동)",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "보고기간 말 유동 매입채무입니다.",
+    candidates: [{ concept: "AccountsPayableCurrent", relation: "exact", noteKo: "유동 매입채무." }],
+  },
+  {
+    id: "short_term_investments",
+    labelKo: "단기투자자산",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "유동성 단기투자자산입니다. 현금과 분리해 표시하고 순차입금 계산에서만 합산합니다.",
+    candidates: [
+      { concept: "ShortTermInvestments", relation: "exact", noteKo: "단기투자자산." },
+      { concept: "MarketableSecuritiesCurrent", relation: "near", noteKo: "유동 매도가능증권입니다. 겹치는 기간이 일치할 때만 연결합니다." },
+    ],
+  },
+  {
+    id: "debt_current",
+    labelKo: "유동성 차입금 총계",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "1년 내 만기 차입금 총계입니다. 장기차입금 유동성 대체분을 포함할 수 있어 장기차입금 총계와 단순 합산하지 않습니다.",
+    candidates: [{ concept: "DebtCurrent", relation: "exact", noteKo: "유동성 차입금 총계." }],
+  },
+  {
+    id: "short_term_borrowings",
+    labelKo: "단기차입금",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "단기차입금 잔액입니다.",
+    candidates: [{ concept: "ShortTermBorrowings", relation: "exact", noteKo: "단기차입금." }],
+  },
+  {
+    id: "long_term_debt_current",
+    labelKo: "장기차입금 유동성 대체분",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "장기차입금 중 1년 내 만기분입니다. 비유동분과 합치면 장기차입금 총계와 같습니다.",
+    candidates: [{ concept: "LongTermDebtCurrent", relation: "exact", noteKo: "장기차입금 유동성 대체분." }],
+  },
+  {
+    id: "operating_lease_liability",
+    labelKo: "운용리스 부채 (총계)",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "운용리스 부채 총계입니다. 유동·비유동 구성요소와 중복 합산하지 않습니다.",
+    candidates: [{ concept: "OperatingLeaseLiability", relation: "exact", noteKo: "운용리스 부채 총계." }],
+  },
+  {
+    id: "finance_lease_liability",
+    labelKo: "금융리스 부채 (총계)",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "금융리스 부채 총계입니다.",
+    candidates: [{ concept: "FinanceLeaseLiability", relation: "exact", noteKo: "금융리스 부채 총계." }],
+  },
+  {
+    id: "minority_interest",
+    labelKo: "비지배지분",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "비지배지분 잔액입니다. 기업가치 계산에서 시가총액에 더합니다.",
+    candidates: [{ concept: "MinorityInterest", relation: "exact", noteKo: "비지배지분." }],
+  },
+  {
+    id: "goodwill",
+    labelKo: "영업권",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "영업권 잔액입니다. 유형장부가 계산에서 자본에서 차감합니다.",
+    candidates: [{ concept: "Goodwill", relation: "exact", noteKo: "영업권." }],
+  },
+  {
+    id: "intangible_assets",
+    labelKo: "무형자산 (영업권 제외)",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "영업권을 제외한 무형자산 순액입니다.",
+    candidates: [{ concept: "IntangibleAssetsNetExcludingGoodwill", relation: "exact", noteKo: "무형자산 순액(영업권 제외)." }],
+  },
+  {
+    id: "ppe_net",
+    labelKo: "유형자산 순액",
+    statement: "재무상태표",
+    kind: "instant",
+    unit: "USD",
+    noteKo: "유형자산 장부가 순액입니다.",
+    candidates: [{ concept: "PropertyPlantAndEquipmentNet", relation: "exact", noteKo: "유형자산 순액." }],
+  },
+  {
+    id: "dividends_paid",
+    labelKo: "배당금 지급액",
+    statement: "현금흐름표",
+    kind: "flow",
+    unit: "USD",
+    noteKo: "보통주 배당금 현금 지급액입니다. 선언 기준 주당배당과 지급 시점이 다를 수 있습니다.",
+    candidates: [
+      { concept: "PaymentsOfDividendsCommonStock", relation: "exact", noteKo: "보통주 배당금 지급액." },
+      { concept: "PaymentsOfDividends", relation: "broader", noteKo: "우선주 등 전체 배당 지급액이라 병합하지 않습니다." },
+    ],
+  },
+  {
+    id: "total_dividends_paid",
+    labelKo: "전체 배당금 지급액",
+    statement: "현금흐름표",
+    kind: "flow",
+    unit: "USD",
+    noteKo: "우선주 등을 포함한 전체 배당 현금 지급액입니다. 보통주 배당과 병합하지 않고, 보통주 개념이 없을 때만 전체 배당으로 명시해 사용합니다.",
+    candidates: [
+      { concept: "PaymentsOfDividends", relation: "exact", noteKo: "전체 배당 지급액." },
+    ],
+  },
+  {
+    id: "share_repurchases",
+    labelKo: "자사주 매입액",
+    statement: "현금흐름표",
+    kind: "flow",
+    unit: "USD",
+    noteKo: "보통주 자사주 매입 현금 지출액입니다.",
+    candidates: [{ concept: "PaymentsForRepurchaseOfCommonStock", relation: "exact", noteKo: "자사주 매입액." }],
+  },
   {
     id: "shares_outstanding",
     labelKo: "발행주식 수 (유통)",
@@ -602,129 +1033,468 @@ export function filingIndexUrl(cik: string, accession: string): string {
   return `https://www.sec.gov/Archives/edgar/data/${cikInt}/${compact}/${accession}-index.htm`;
 }
 
-export async function collectCompanyFinancials(
+export interface FinancialCollectResult {
+  total: number;
+  failures: string[];
+  perTicker: Record<string, number>;
+}
+
+// Stamp per-member collection progress so batch collection can walk the
+// whole constituent list resumably. Non-members (watchlist-only tickers)
+// simply match no row.
+async function stampFinancialProgress(
+  ctx: Ctx,
+  ticker: string,
+  factCount: number | null,
+  error: string | null,
+  latestFiled?: string | null,
+): Promise<void> {
+  try {
+    await ctx
+      .db<typeof schema>()
+      .update(schema.universeMembers)
+      .set({
+        ...(factCount !== null ? { financialFactCount: factCount } : {}),
+        ...(latestFiled !== undefined ? { financialLatestFiled: latestFiled } : {}),
+        financialFetchedAt: new Date(),
+        financialError: error,
+      })
+      .where(eq(schema.universeMembers.symbol, ticker));
+  } catch {
+    // Progress stamping is bookkeeping; stored facts are the truth.
+  }
+}
+
+async function collectForCompanies(
   ctx: Ctx,
   contactEmail: string,
-): Promise<{ total: number; failures: string[]; perTicker: Record<string, number> }> {
+  companies: { ticker: string; cik: string }[],
+  concurrency = 1,
+): Promise<FinancialCollectResult> {
   const db = ctx.db<typeof schema>();
   const failures: string[] = [];
   const perTicker: Record<string, number> = {};
   let total = 0;
   const sinceYear = new Date().getUTCFullYear() - 15;
-  // Core companies plus any watchlist ticker whose CIK is already known
-  // from the filings store — the same normalization applies to all.
-  const companies: { ticker: string; cik: string }[] = [...SEC_COMPANIES];
-  try {
-    const [watch, known] = await Promise.all([
-      db.select().from(schema.watchlist),
-      db.select().from(schema.companies),
-    ]);
-    const cikByTicker = new Map(known.map((c) => [c.ticker, c.cik]));
-    for (const w of watch) {
-      const cik = cikByTicker.get(w.ticker);
-      if (cik && !companies.some((c) => c.ticker === w.ticker)) {
-        companies.push({ ticker: w.ticker, cik: cik.padStart(10, "0") });
-      }
-    }
-  } catch {
-    // Watchlist lookup is best-effort; core companies still collect.
-  }
-  for (const company of companies) {
-    const endpoint = `https://data.sec.gov/api/xbrl/companyfacts/CIK${company.cik}.json`;
-    try {
-      const response = await fetch(endpoint, {
-        headers: {
-          "User-Agent": `Financial Intelligence Space (Muse personal research tool) ${contactEmail}`,
-          Accept: "application/json",
-          "Accept-Encoding": "gzip, deflate",
-        },
-      });
-      if (!response.ok) throw new Error(`SEC Company Facts HTTP ${response.status}`);
-      const payload: unknown = await response.json();
-      const facts = isRecord(payload) && isRecord(payload.facts) ? payload.facts : null;
-      if (!facts) throw new Error("Company Facts 응답에 facts가 없습니다.");
-      const now = new Date();
-      const rows: (typeof schema.companyFinancials.$inferInsert)[] = [];
-      for (const def of FINANCIAL_CONCEPTS) {
-        // Search every taxonomy (us-gaap, dei, ...) and record which one
-        // the fact came from.
-        for (const [taxonomy, taxNode] of Object.entries(facts)) {
-          if (!isRecord(taxNode)) continue;
-          const rawNode = taxNode[def.concept];
-          const node: Record<string, unknown> | null = isRecord(rawNode) ? rawNode : null;
-          if (!node || !isRecord(node.units)) continue;
-          const conceptLabel = typeof node.label === "string" ? node.label : null;
-          for (const [unit, entries] of Object.entries(node.units)) {
-            if (!Array.isArray(entries)) continue;
-            for (const entry of entries) {
-              if (!isRecord(entry)) continue;
-              const end = typeof entry.end === "string" ? entry.end : null;
-              const filed = typeof entry.filed === "string" ? entry.filed : null;
-              const accn = typeof entry.accn === "string" ? entry.accn : null;
-              const val = typeof entry.val === "number" && Number.isFinite(entry.val) ? entry.val : null;
-              if (!end || !filed || !accn || val === null) continue;
-              if (Number(end.slice(0, 4)) < sinceYear) continue;
-              const start = typeof entry.start === "string" ? entry.start : null;
-              rows.push({
-                ticker: company.ticker,
-                concept: def.concept,
-                taxonomy,
-                conceptLabel,
-                labelKo: def.labelKo,
-                unit,
-                periodEnd: end,
-                periodStart: start,
-                periodStartKey: start ?? "",
-                fiscalYear: typeof entry.fy === "number" ? entry.fy : null,
-                fiscalPeriod: typeof entry.fp === "string" ? entry.fp : null,
-                form: typeof entry.form === "string" ? entry.form : null,
-                filed,
-                value: val,
-                accession: accn,
-                frame: typeof entry.frame === "string" ? entry.frame : null,
-                sourceUrl: filingIndexUrl(company.cik, accn),
-                fetchedAt: now,
-              });
+  // Bounded worker pool: the repeated bulk run uses a few workers so the
+  // whole constituent list fits in one time budget, while the per-company
+  // 300ms pause keeps the SEC request rate far below its fair-access cap.
+  let nextIndex = 0;
+  async function worker(): Promise<void> {
+    while (nextIndex < companies.length) {
+      const company = companies[nextIndex];
+      nextIndex += 1;
+      if (!company) break;
+      const endpoint = `https://data.sec.gov/api/xbrl/companyfacts/CIK${company.cik}.json`;
+      try {
+        const response = await fetch(endpoint, {
+          headers: {
+            "User-Agent": `Financial Intelligence Space (Muse personal research tool) ${contactEmail}`,
+            Accept: "application/json",
+            "Accept-Encoding": "gzip, deflate",
+          },
+        });
+        if (!response.ok) throw new Error(`SEC Company Facts HTTP ${response.status}`);
+        const payload: unknown = await response.json();
+        const facts = isRecord(payload) && isRecord(payload.facts) ? payload.facts : null;
+        if (!facts) throw new Error("Company Facts 응답에 facts가 없습니다.");
+        const now = new Date();
+        const rows: (typeof schema.companyFinancials.$inferInsert)[] = [];
+        for (const def of FINANCIAL_CONCEPTS) {
+          // Search every taxonomy (us-gaap, dei, ...) and record which one
+          // the fact came from.
+          for (const [taxonomy, taxNode] of Object.entries(facts)) {
+            if (!isRecord(taxNode)) continue;
+            const rawNode = taxNode[def.concept];
+            const node: Record<string, unknown> | null = isRecord(rawNode) ? rawNode : null;
+            if (!node || !isRecord(node.units)) continue;
+            const conceptLabel = typeof node.label === "string" ? node.label : null;
+            for (const [unit, entries] of Object.entries(node.units)) {
+              if (!Array.isArray(entries)) continue;
+              for (const entry of entries) {
+                if (!isRecord(entry)) continue;
+                const end = typeof entry.end === "string" ? entry.end : null;
+                const filed = typeof entry.filed === "string" ? entry.filed : null;
+                const accn = typeof entry.accn === "string" ? entry.accn : null;
+                const val = typeof entry.val === "number" && Number.isFinite(entry.val) ? entry.val : null;
+                if (!end || !filed || !accn || val === null) continue;
+                if (Number(end.slice(0, 4)) < sinceYear) continue;
+                const start = typeof entry.start === "string" ? entry.start : null;
+                rows.push({
+                  ticker: company.ticker,
+                  concept: def.concept,
+                  taxonomy,
+                  conceptLabel,
+                  labelKo: def.labelKo,
+                  unit,
+                  periodEnd: end,
+                  periodStart: start,
+                  periodStartKey: start ?? "",
+                  fiscalYear: typeof entry.fy === "number" ? entry.fy : null,
+                  fiscalPeriod: typeof entry.fp === "string" ? entry.fp : null,
+                  form: typeof entry.form === "string" ? entry.form : null,
+                  filed,
+                  value: val,
+                  accession: accn,
+                  frame: typeof entry.frame === "string" ? entry.frame : null,
+                  sourceUrl: filingIndexUrl(company.cik, accn),
+                  fetchedAt: now,
+                });
+              }
             }
           }
         }
-      }
-      const statements: BatchItem<"sqlite">[] = [];
-      for (let i = 0; i < rows.length; i += 200) {
-        statements.push(
-          db
-            .insert(schema.companyFinancials)
-            .values(rows.slice(i, i + 200))
-            .onConflictDoUpdate({
-              target: [
-                schema.companyFinancials.ticker,
-                schema.companyFinancials.concept,
-                schema.companyFinancials.unit,
-                schema.companyFinancials.periodStartKey,
-                schema.companyFinancials.periodEnd,
-                schema.companyFinancials.filed,
-                schema.companyFinancials.accession,
-              ],
-              set: {
-                value: sql`excluded.value`,
-                taxonomy: sql`excluded.taxonomy`,
-                conceptLabel: sql`excluded.concept_label`,
-                sourceUrl: sql`excluded.source_url`,
-                fetchedAt: now,
-              },
-            }),
+        const statements: BatchItem<"sqlite">[] = [];
+        for (let i = 0; i < rows.length; i += 200) {
+          statements.push(
+            db
+              .insert(schema.companyFinancials)
+              .values(rows.slice(i, i + 200))
+              .onConflictDoUpdate({
+                target: [
+                  schema.companyFinancials.ticker,
+                  schema.companyFinancials.concept,
+                  schema.companyFinancials.unit,
+                  schema.companyFinancials.periodStartKey,
+                  schema.companyFinancials.periodEnd,
+                  schema.companyFinancials.filed,
+                  schema.companyFinancials.accession,
+                ],
+                set: {
+                  value: sql`excluded.value`,
+                  taxonomy: sql`excluded.taxonomy`,
+                  conceptLabel: sql`excluded.concept_label`,
+                  sourceUrl: sql`excluded.source_url`,
+                  fetchedAt: now,
+                },
+              }),
+          );
+        }
+        const [first, ...rest] = statements;
+        if (first) await db.batch([first, ...rest]);
+        perTicker[company.ticker] = rows.length;
+        total += rows.length;
+        // Stamp the true stored count/latest filed for THIS ticker only
+        // (index lookup over its own facts). Coverage lists then read
+        // the per-member metadata instead of GROUP BY-ing the whole
+        // multi-million-row facts table on every screen open and every
+        // collection batch.
+        const stored = await db
+          .select({
+            count: sql<number>`count(*)`,
+            latestFiled: sql<string | null>`max(${schema.companyFinancials.filed})`,
+          })
+          .from(schema.companyFinancials)
+          .where(eq(schema.companyFinancials.ticker, company.ticker))
+          .catch(() => []);
+        await stampFinancialProgress(
+          ctx,
+          company.ticker,
+          stored[0] ? Number(stored[0].count) : rows.length,
+          rows.length === 0 ? "SEC Company Facts에 정규화 대상 XBRL 사실이 없습니다." : null,
+          stored[0]?.latestFiled ?? null,
         );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        failures.push(`${company.ticker}: ${message}`.slice(0, 200));
+        await stampFinancialProgress(ctx, company.ticker, null, message.slice(0, 200));
       }
-      const [first, ...rest] = statements;
-      if (first) await db.batch([first, ...rest]);
-      perTicker[company.ticker] = rows.length;
-      total += rows.length;
-    } catch (error) {
-      failures.push(`${company.ticker}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 200));
+      await new Promise((r) => setTimeout(r, 300));
     }
-    await new Promise((r) => setTimeout(r, 300));
   }
+  const workers = Math.max(1, Math.min(concurrency, companies.length));
+  await Promise.all(Array.from({ length: workers }, () => worker()));
   return { total, failures, perTicker };
+}
+
+// Core + watchlist by default; one requested ticker (any top-500
+// constituent, CIK from the constituent list) when onlyTicker is given.
+export async function collectCompanyFinancials(
+  ctx: Ctx,
+  contactEmail: string,
+  onlyTicker?: string,
+): Promise<FinancialCollectResult> {
+  const db = ctx.db<typeof schema>();
+  const companies: { ticker: string; cik: string }[] = [...SEC_COMPANIES];
+  try {
+    const [watch, known, universe] = await Promise.all([
+      db.select().from(schema.watchlist),
+      db.select().from(schema.companies),
+      db.select().from(schema.universeMembers),
+    ]);
+    const cikByTicker = new Map(known.map((c) => [c.ticker, c.cik]));
+    for (const m of universe) {
+      if (m.cik && !cikByTicker.has(m.symbol)) cikByTicker.set(m.symbol, m.cik);
+    }
+    const wanted = onlyTicker ? [onlyTicker.toUpperCase()] : watch.map((w) => w.ticker);
+    for (const ticker of wanted) {
+      const cik = cikByTicker.get(ticker);
+      if (cik && !companies.some((c) => c.ticker === ticker)) {
+        companies.push({ ticker, cik: cik.padStart(10, "0") });
+      }
+    }
+    if (onlyTicker) {
+      const target = companies.find((c) => c.ticker === onlyTicker.toUpperCase());
+      if (!target) {
+        return {
+          total: 0,
+          failures: [`${onlyTicker.toUpperCase()}: CIK를 찾지 못했습니다. 상위 500종목 목록에 있는 티커인지 확인하세요.`],
+          perTicker: {},
+        };
+      }
+      return collectForCompanies(ctx, contactEmail, [target]);
+    }
+  } catch {
+    if (onlyTicker && !companies.some((c) => c.ticker === onlyTicker.toUpperCase())) {
+      return { total: 0, failures: [`${onlyTicker.toUpperCase()}: CIK 조회에 실패했습니다.`], perTicker: {} };
+    }
+  }
+  return collectForCompanies(ctx, contactEmail, companies);
+}
+
+export interface FinancialCoverage {
+  memberCount: number;
+  withFinancials: number;
+  storedTickers: number;
+  totalFacts: number;
+  members: {
+    symbol: string;
+    name: string;
+    sector: string | null;
+    marketCap: number | null;
+    factCount: number;
+    latestFiled: string | null;
+    financialFetchedAt: string | null;
+    financialError: string | null;
+    watchlisted: boolean;
+    core: boolean;
+    grade: string | null;
+    gradeLabelKo: string;
+    inSp500: boolean;
+    cik: string | null;
+  }[];
+}
+
+// Coverage reads the per-member metadata (financial_fact_count /
+// financial_latest_filed), which collection stamps from the stored
+// facts of that one ticker and migration 0022 synced from the facts
+// table. The previous GROUP BY over every stored fact (millions of
+// rows) ran on every company-screen open, command-line use and
+// collection batch, so list loading slowed as financials accumulated.
+export async function loadFinancialCoverage(ctx: Ctx): Promise<FinancialCoverage> {
+  const db = ctx.db<typeof schema>();
+  const [members, watch] = await Promise.all([
+    db.select({
+      symbol: schema.universeMembers.symbol,
+      name: schema.universeMembers.name,
+      sector: schema.universeMembers.sector,
+      nasdaqSector: schema.universeMembers.nasdaqSector,
+      marketCap: schema.universeMembers.marketCap,
+      active: schema.universeMembers.active,
+      listed: schema.universeMembers.listed,
+      inSp500: schema.universeMembers.inSp500,
+      securityType: schema.universeMembers.securityType,
+      cik: schema.universeMembers.cik,
+      grade: schema.universeMembers.grade,
+      provisionalGrade: schema.universeMembers.provisionalGrade,
+      financialFactCount: schema.universeMembers.financialFactCount,
+      financialLatestFiled: schema.universeMembers.financialLatestFiled,
+      financialFetchedAt: schema.universeMembers.financialFetchedAt,
+      financialError: schema.universeMembers.financialError,
+    }).from(schema.universeMembers),
+    db.select({ ticker: schema.watchlist.ticker }).from(schema.watchlist),
+  ]);
+  const watchSet = new Set(watch.map((w) => w.ticker));
+  const coreSet = new Set<string>(SEC_COMPANIES.map((c) => c.ticker));
+  // Full listed equity once the screener inventory exists; before the
+  // first full refresh, fall back to the S&P 500 subset so the company
+  // screen never empties. memberCount is the financial-collection
+  // target (CIK-known equity); members lists every searchable equity.
+  const listedEquity = members.filter((m) => m.listed && isEquityType(m.securityType));
+  const scope = listedEquity.length > 0 ? listedEquity : members.filter((m) => m.active);
+  const rows = scope
+    .map((m) => {
+      const grade = (m.grade ?? m.provisionalGrade ?? null) as Grade | null;
+      return {
+        symbol: m.symbol,
+        name: m.name,
+        sector: m.sector ?? m.nasdaqSector,
+        marketCap: m.marketCap,
+        factCount: m.financialFactCount,
+        latestFiled: m.financialLatestFiled,
+        financialFetchedAt: m.financialFetchedAt?.toISOString() ?? null,
+        financialError: m.financialError,
+        watchlisted: watchSet.has(m.symbol),
+        core: coreSet.has(m.symbol),
+        grade,
+        gradeLabelKo: grade
+          ? `${GRADE_LABEL_KO[grade]}${m.grade === null ? " (임시)" : ""}`
+          : "미분류",
+        inSp500: m.inSp500,
+        cik: m.cik,
+      };
+    })
+    .sort((a, b) => (b.marketCap ?? -1) - (a.marketCap ?? -1));
+  return {
+    memberCount: scope.filter((m) => m.cik !== null).length,
+    withFinancials: rows.filter((r) => r.factCount > 0).length,
+    storedTickers: rows.filter((r) => r.factCount > 0).length,
+    totalFacts: rows.reduce((s, r) => s + r.factCount, 0),
+    members: rows,
+  };
+}
+
+// Resumable batch over the whole listed-equity universe: missing
+// financials first in grade order (core, extended, watch, excluded),
+// largest cap first within grade, then retries/refresh stalest-first,
+// so repeated calls eventually cover every CIK-known listed company.
+export async function collectFinancialsBatch(
+  ctx: Ctx,
+  contactEmail: string,
+  maxCompanies: number,
+  opts: { onlyMissing?: boolean; concurrency?: number } = {},
+): Promise<FinancialCollectResult & { attempted: number; memberCount: number; withFinancials: number }> {
+  const db = ctx.db<typeof schema>();
+  // Queue order reads per-member metadata only; the old per-batch
+  // GROUP BY over all stored facts taxed every 25-company batch (and
+  // the coverage reload after it) with a multi-million-row scan.
+  const allMembers = await db.select({
+    symbol: schema.universeMembers.symbol,
+    cik: schema.universeMembers.cik,
+    active: schema.universeMembers.active,
+    listed: schema.universeMembers.listed,
+    securityType: schema.universeMembers.securityType,
+    marketCap: schema.universeMembers.marketCap,
+    grade: schema.universeMembers.grade,
+    provisionalGrade: schema.universeMembers.provisionalGrade,
+    financialFactCount: schema.universeMembers.financialFactCount,
+    financialFetchedAt: schema.universeMembers.financialFetchedAt,
+  }).from(schema.universeMembers);
+  const listedEquity = allMembers.filter(
+    (m) => m.listed && isEquityType(m.securityType) && m.cik,
+  );
+  const members = listedEquity.length > 0
+    ? listedEquity
+    : allMembers.filter((m) => m.active && m.cik);
+  // Priority: no stored facts and never attempted (largest first), then
+  // no facts but attempted (retry stalest), then refresh stalest.
+  const rank = (m: (typeof members)[number]) => {
+    const hasFacts = m.financialFactCount > 0;
+    if (!hasFacts && !m.financialFetchedAt) return 0;
+    if (!hasFacts) return 1;
+    return 2;
+  };
+  const sorted = [...members].sort((a, b) => {
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra !== rb) return ra - rb;
+    const pa = gradePriority(a.grade, a.provisionalGrade);
+    const pb = gradePriority(b.grade, b.provisionalGrade);
+    if (pa !== pb) return pa - pb;
+    if (ra === 0) return (b.marketCap ?? -1) - (a.marketCap ?? -1);
+    return (a.financialFetchedAt?.getTime() ?? 0) - (b.financialFetchedAt?.getTime() ?? 0);
+  });
+  // onlyMissing: the repeated bulk run fills empty financials only and
+  // never spends a batch refreshing companies that already have facts.
+  const eligible = opts.onlyMissing
+    ? sorted.filter((m) => m.financialFactCount === 0)
+    : sorted;
+  const targets = eligible.slice(0, Math.max(1, maxCompanies)).map((m) => ({
+    ticker: m.symbol,
+    cik: (m.cik as string).padStart(10, "0"),
+  }));
+  const result = await collectForCompanies(ctx, contactEmail, targets, opts.concurrency ?? 1);
+  const coverage = await loadFinancialCoverage(ctx);
+  return {
+    ...result,
+    attempted: targets.length,
+    memberCount: coverage.memberCount,
+    withFinancials: coverage.withFinancials,
+  };
+}
+
+export interface FinancialRepeatResult {
+  total: number;
+  failures: string[];
+  attempted: number;
+  batches: number;
+  memberCount: number;
+  withFinancials: number;
+  remaining: number;
+  complete: boolean;
+}
+
+// Repeated bulk collection: runs missing-only batches back to back until
+// every constituent has stored financials, the batch cap is hit, or the
+// time budget runs out. With refreshAll it instead walks the stalest
+// companies until every constituent has been re-collected once — used
+// when the concept catalog grows so existing companies gain the new
+// facts. Each company is saved as it finishes, so stopping mid-run
+// loses nothing and the next run resumes from the stalest companies.
+// Stops early when a batch only retries companies already attempted in
+// this run without gaining coverage (persistent failures or companies
+// with no normalizable XBRL facts), instead of looping on them.
+export async function collectFinancialsRepeatedly(
+  ctx: Ctx,
+  contactEmail: string,
+  opts: { batchSize: number; maxBatches: number; maxSeconds: number; refreshAll?: boolean },
+): Promise<FinancialRepeatResult> {
+  const startedAt = Date.now();
+  const budgetMs = Math.max(30, opts.maxSeconds) * 1000;
+  let total = 0;
+  let attempted = 0;
+  let batches = 0;
+  const failures: string[] = [];
+  const attemptedSymbols = new Set<string>();
+  let memberCount = 0;
+  let withFinancials = 0;
+  while (batches < Math.max(1, opts.maxBatches)) {
+    if (batches > 0 && Date.now() - startedAt >= budgetMs) break;
+    const before = withFinancials;
+    const result = await collectFinancialsBatch(ctx, contactEmail, opts.batchSize, {
+      onlyMissing: !opts.refreshAll,
+      concurrency: 3,
+    });
+    batches += 1;
+    attempted += result.attempted;
+    total += result.total;
+    failures.push(...result.failures);
+    memberCount = result.memberCount;
+    withFinancials = result.withFinancials;
+    if (result.attempted === 0) break;
+    const symbols = [
+      ...Object.keys(result.perTicker),
+      ...result.failures.map((f) => f.split(":")[0] ?? f),
+    ];
+    const onlyRetries =
+      symbols.length > 0 && symbols.every((s) => attemptedSymbols.has(s));
+    for (const s of symbols) attemptedSymbols.add(s);
+    if (opts.refreshAll) {
+      if (memberCount > 0 && attemptedSymbols.size >= memberCount) break;
+      if (onlyRetries) break;
+    } else {
+      if (memberCount > 0 && withFinancials >= memberCount) break;
+      if (onlyRetries && withFinancials <= before) break;
+    }
+  }
+  if (memberCount === 0) {
+    const coverage = await loadFinancialCoverage(ctx);
+    memberCount = coverage.memberCount;
+    withFinancials = coverage.withFinancials;
+  }
+  const remaining = opts.refreshAll
+    ? Math.max(0, memberCount - attemptedSymbols.size)
+    : Math.max(0, memberCount - withFinancials);
+  return {
+    total,
+    failures: failures.slice(0, 50),
+    attempted,
+    batches,
+    memberCount,
+    withFinancials,
+    remaining,
+    complete: remaining === 0,
+  };
 }
 
 // --- normalization engine ---
@@ -833,6 +1603,10 @@ export interface NormalizedMetric {
   latestYtd: NormalizedValue | null;
   latestInstant: NormalizedValue | null;
   annualHistory: NormalizedValue[];
+  // Every normalized period value (annual/quarter/YTD/instant), sorted
+  // by period end. Practitioner TTM construction needs the prior-year
+  // YTD that annualHistory alone cannot provide.
+  values: NormalizedValue[];
   audit: MetricAudit;
 }
 
@@ -989,6 +1763,7 @@ export function normalizeMetric(
     })(),
     latestInstant,
     annualHistory,
+    values,
     audit: { metricId: def.id, candidates, conflicts, revisions, unitMismatches },
   };
 }
@@ -1029,19 +1804,6 @@ const KNOWN_LIMITATIONS: Record<string, { limitation: string; cause: string }> =
   },
 };
 
-function missingSegments(points: Point[], frequency: string): { from: string; to: string; gapDays: number }[] {
-  const threshold =
-    frequency === "daily" ? 10 : frequency === "weekly" ? 21 : frequency === "monthly" ? 75 : frequency === "quarterly" ? 200 : 550;
-  const out: { from: string; to: string; gapDays: number }[] = [];
-  for (let i = 1; i < points.length; i += 1) {
-    const prev = points[i - 1]?.date ?? "";
-    const cur = points[i]?.date ?? "";
-    const gap = Math.round((Date.parse(cur) - Date.parse(prev)) / 86400000);
-    if (gap > threshold) out.push({ from: prev, to: cur, gapDays: gap });
-  }
-  return out.slice(0, 20);
-}
-
 export async function computeCoverageAudit(
   ctx: Ctx,
   fredSource: Map<string, { first: string | null; last: string | null; count: number | null; notes: string | null }>,
@@ -1050,34 +1812,69 @@ export async function computeCoverageAudit(
   const now = new Date();
   const vintageSeries = new Set(VINTAGE_SERIES.map((s) => `fred:${s}`));
   let written = 0;
+  // Aggregate in SQL instead of loading every observation (413k rows)
+  // per audit read. Gap detection uses a LAG window and returns only
+  // the gaps themselves.
+  const aggregates = await db.all<{
+    series_pk: string; n: number; first: string | null; last: string | null;
+  }>(sql`
+    SELECT series_pk, count(*) AS n, min(period_date) AS first, max(period_date) AS last
+    FROM indicator_observations GROUP BY series_pk
+  `);
+  const aggByPk = new Map(aggregates.map((r) => [r.series_pk, r]));
+  const gapRows = await db.all<{ series_pk: string; prev: string; cur: string; gap: number }>(sql`
+    SELECT series_pk, prev, cur,
+           CAST(julianday(cur) - julianday(prev) AS INTEGER) AS gap
+    FROM (
+      SELECT series_pk, period_date AS cur,
+             LAG(period_date) OVER (PARTITION BY series_pk ORDER BY period_date) AS prev
+      FROM indicator_observations
+    ) WHERE prev IS NOT NULL AND julianday(cur) - julianday(prev) > 10
+  `);
+  const gapsByPk = new Map<string, { from: string; to: string; gapDays: number }[]>();
+  for (const g of gapRows) {
+    const list = gapsByPk.get(g.series_pk) ?? [];
+    list.push({ from: g.prev, to: g.cur, gapDays: Number(g.gap) });
+    gapsByPk.set(g.series_pk, list);
+  }
   for (const def of SERIES_CATALOG) {
     const pk = seriesPk(def);
-    const rows = await db
-      .select({ date: schema.indicatorObservations.periodDate, value: schema.indicatorObservations.value })
-      .from(schema.indicatorObservations)
-      .where(eq(schema.indicatorObservations.seriesPk, pk))
-      .orderBy(schema.indicatorObservations.periodDate);
-    const points = rows.map((r) => ({ date: r.date, value: r.value }));
+    const agg = aggByPk.get(pk);
+    const storedCount = Number(agg?.n ?? 0);
     const source = def.provider === "fred" ? fredSource.get(def.seriesId) : undefined;
     const sourceFirst = source?.first ?? null;
     const sourceLast = source?.last ?? null;
     const sourceCount = source?.count ?? null;
-    const storedFirst = points[0]?.date ?? null;
-    const storedLast = points[points.length - 1]?.date ?? null;
-    const coverage =
-      sourceCount && sourceCount > 0 ? Math.min(100, (points.length / sourceCount) * 100) : null;
+    const storedFirst = agg?.first ?? null;
+    const storedLast = agg?.last ?? null;
+    // Coverage definition (2026-12-17 audit fix): FRED's source row count
+    // includes missing-value rows ('.' on holidays etc.) that are never
+    // stored, so stored/sourceCount read ~95% even when the full source
+    // range was saved — contradicting the "전체 범위 저장" cause. When
+    // the stored range covers the whole source range, coverage is 100%
+    // by definition (missing rows excluded); the count ratio is only
+    // used when the stored range is actually shorter.
+    const rangeCovered = Boolean(
+      sourceFirst && storedFirst && storedFirst <= sourceFirst
+      && (!sourceLast || (storedLast !== null && storedLast >= sourceLast)),
+    );
+    const coverage = rangeCovered
+      ? 100
+      : sourceCount && sourceCount > 0
+        ? Math.min(100, (storedCount / sourceCount) * 100)
+        : null;
     const known = KNOWN_LIMITATIONS[pk];
     const shortfall =
-      sourceFirst && storedFirst ? storedFirst > sourceFirst : points.length === 0;
+      sourceFirst && storedFirst ? storedFirst > sourceFirst : storedCount === 0;
     const cause = known
       ? known.cause
-      : points.length === 0
+      : storedCount === 0
         ? "미수집 (소급 수집 대기)"
         : shortfall
           ? "요청 기간 제한 (소급 수집으로 보완 가능)"
           : sourceFirst
-            ? "없음 (원자료 전체 범위 저장)"
-            : "원자료 범위 감사 대기 (저장 범위는 전체 소급 수집 결과)";
+            ? "없음 (원자료 전체 범위 저장, 결측 행 제외)"
+            : "원자료 범위 메타데이터 미제공 — 전체 소급 수집 결과 (BLS·BEA·Treasury는 최초일 메타데이터가 없어 커버리지 %를 산정하지 않음)";
     const limitation =
       known?.limitation ??
       (def.provider === "bea"
@@ -1087,6 +1884,9 @@ export async function computeCoverageAudit(
           : def.provider === "treasury"
             ? "Debt to the Penny는 1993년 이후 일별 확정 잔액입니다."
             : null);
+    const threshold =
+      def.frequency === "daily" ? 10 : def.frequency === "weekly" ? 21 : def.frequency === "monthly" ? 75 : def.frequency === "quarterly" ? 200 : 550;
+    const missing = (gapsByPk.get(pk) ?? []).filter((g) => g.gapDays > threshold).slice(0, 20);
     const meta = seriesMeta(def);
     const row = {
       seriesPk: pk,
@@ -1100,14 +1900,14 @@ export async function computeCoverageAudit(
       sourceCount,
       storedFirst,
       storedLast,
-      storedCount: points.length,
+      storedCount,
       coveragePct: coverage,
-      missingJson: JSON.stringify(missingSegments(points, def.frequency)),
+      missingJson: JSON.stringify(missing),
       duplicateCount: 0, // unique index on (series_pk, period_date) prevents duplicates
       revisionPreserved: vintageSeries.has(pk),
       limitation,
       cause,
-      canBackfill: !known && (points.length === 0 || shortfall || (coverage !== null && coverage < 99)),
+      canBackfill: !known && (storedCount === 0 || shortfall),
       auditedAt: now,
     };
     await db
@@ -1217,7 +2017,7 @@ async function loadPoints(ctx: Ctx, kind: string, id: string): Promise<{ points:
   const db = ctx.db<typeof schema>();
   if (kind === "price") {
     const rows = await db
-      .select()
+      .select({ date: schema.priceHistory.date, close: schema.priceHistory.close })
       .from(schema.priceHistory)
       .where(eq(schema.priceHistory.symbol, id))
       .orderBy(schema.priceHistory.date);
@@ -1231,7 +2031,10 @@ async function loadPoints(ctx: Ctx, kind: string, id: string): Promise<{ points:
   }
   const def = SERIES_CATALOG.find((d) => seriesPk(d) === id);
   const rows = await db
-    .select()
+    .select({
+      periodDate: schema.indicatorObservations.periodDate,
+      value: schema.indicatorObservations.value,
+    })
     .from(schema.indicatorObservations)
     .where(eq(schema.indicatorObservations.seriesPk, id))
     .orderBy(schema.indicatorObservations.periodDate);
@@ -1263,6 +2066,320 @@ const normalizedValueSchema = z.object({
   originalFiled: z.string().nullable(),
 });
 
+// Starts (or resumes from checkpoints) the given backfill scopes.
+// Server-direct scopes (bls/treasury/prices/sec) run inline; connector
+// scopes spawn agent tasks whose ingest callbacks advance checkpoints
+// and close the job via markBackfillChunkDone.
+export async function startBackfillScopes(
+  ctx: Ctx,
+  deps: HistoryDeps,
+  scopes: string[],
+  force: boolean,
+): Promise<Record<string, unknown>> {
+  const db = ctx.db<typeof schema>();
+  const detail: Record<string, unknown> = {};
+  const before = await storedCounts(ctx);
+  for (const scope of scopes) {
+    try {
+      if (scope === "bls") {
+        const prior = await db.select().from(schema.backfillJobs).where(eq(schema.backfillJobs.jobKey, "bls")).limit(1);
+        const done = new Set(force ? [] : (prior[0]?.checkpoint ?? "").split(",").filter(Boolean));
+        await setBackfillJob(ctx, "bls", "bls", { status: "running", started: true, error: null });
+        const result = await collectBlsBackfill(
+          ctx,
+          async (chunk) => appendCheckpoint(ctx, "bls", "bls", chunk),
+          done,
+        );
+        await setBackfillJob(ctx, "bls", "bls", {
+          status: result.failures.length ? "partial" : "succeeded",
+          finished: true,
+          detail: { failures: result.failures },
+          counts: { savedThisRun: result.total, chunks: result.chunks },
+          error: result.failures.join("; ") || null,
+        });
+        detail.bls = result;
+      } else if (scope === "treasury") {
+        await setBackfillJob(ctx, "treasury", "treasury", { status: "running", started: true, error: null });
+        const result = await runProvider(ctx, "treasury", { force: true });
+        await setBackfillJob(ctx, "treasury", "treasury", {
+          status: result.ok ? "succeeded" : "failed",
+          finished: true,
+          counts: { saved: result.itemCount },
+          error: result.error,
+        });
+        detail.treasury = result;
+      } else if (scope === "prices") {
+        const watch = await db.select().from(schema.watchlist);
+        const symbols = [
+          ...INSTRUMENTS.map((i) => ({ key: i.key, group: i.group as string })),
+          ...watch
+            .filter((w) => !INSTRUMENTS.some((i) => i.key === w.ticker))
+            .map((w) => ({ key: w.ticker, group: "watchlist" })),
+        ];
+        await setBackfillJob(ctx, "prices", "nasdaq", { status: "running", started: true, error: null });
+        const result = await collectNasdaqHistory(ctx, symbols, "1990-01-01", async (symbol) =>
+          appendCheckpoint(ctx, "prices", "nasdaq", symbol),
+        );
+        await setBackfillJob(ctx, "prices", "nasdaq", {
+          status: result.failures.length ? "partial" : "succeeded",
+          finished: true,
+          detail: { failures: result.failures, perSymbol: result.perSymbol },
+          counts: { saved: result.total },
+          error: result.failures.join("; ") || null,
+        });
+        detail.prices = { total: result.total, failures: result.failures };
+      } else if (scope === "sec") {
+        const email = await deps.readContactEmail(ctx);
+        if (email === deps.defaultContactEmail) {
+          detail.sec = { skipped: "실제 SEC 연락 이메일이 적용되지 않아 자동 수집을 실행하지 않았습니다." };
+          await setBackfillJob(ctx, "sec", "sec", {
+            status: "failed",
+            finished: true,
+            error: "실제 SEC 연락 이메일 미적용",
+          });
+        } else {
+          await setBackfillJob(ctx, "sec", "sec", { status: "running", started: true, error: null });
+          await deps.refreshSecFilings(ctx);
+          const fin = await collectCompanyFinancials(ctx, email);
+          await setBackfillJob(ctx, "sec", "sec", {
+            status: fin.failures.length ? "partial" : "succeeded",
+            finished: true,
+            detail: { failures: fin.failures, perTicker: fin.perTicker },
+            counts: { financialFacts: fin.total },
+            error: fin.failures.join("; ") || null,
+          });
+          detail.sec = fin;
+        }
+      } else if (scope === "fred" || scope === "bea") {
+        const prior = await db.select().from(schema.backfillJobs).where(eq(schema.backfillJobs.jobKey, scope)).limit(1);
+        // Chunks with recorded per-series failures are recollected on
+        // resume instead of being skipped via the checkpoint, so
+        // clearing the failure record below cannot hide missing series.
+        const retryChunks = new Set(
+          parseChunkFailures(prior[0]?.detailJson ?? null).map((f) => f.split(":")[0] ?? ""),
+        );
+        const done = new Set(
+          (force ? [] : (prior[0]?.checkpoint ?? "").split(",").filter(Boolean))
+            .filter((label) => !retryChunks.has(label)),
+        );
+        await setBackfillJob(ctx, scope, scope, {
+          status: "running",
+          started: true,
+          error: null,
+          detail: { failedChunks: [], chunkFailures: [] },
+          checkpoint: [...done].join(","),
+          counts: { before: Object.fromEntries(Object.entries(before).filter(([k]) => k.startsWith(`${scope}:`))) },
+        });
+        const expected = expectedBackfillChunks(scope) ?? [];
+        const remaining = expected.filter((label) => !done.has(label));
+        if (remaining.length === 0) {
+          // Every chunk already landed; only the terminal transition
+          // was missing. Close the job instead of spawning an empty task.
+          await setBackfillJob(ctx, scope, scope, {
+            status: "succeeded", finished: true, error: null,
+          });
+          detail[scope] = { started: false, alreadyComplete: true, skippedChunks: [...done] };
+          continue;
+        }
+        const message = scope === "fred" ? buildFredBackfillMessage(done) : buildBeaBackfillMessage(done);
+        const spawn = await ctx.agent.spawnTask(message, {
+          expectsAction: "ingestConnectorData",
+          dedupeKey: `backfill-${scope}-${new Date().toISOString().slice(0, 13)}`,
+        });
+        detail[scope] = spawn.ok
+          ? { started: true, skippedChunks: [...done] }
+          : { started: false, error: spawn.error };
+        if (!spawn.ok) {
+          await setBackfillJob(ctx, scope, scope, { status: "failed", finished: true, error: spawn.error });
+        }
+      } else if (scope === "vintages") {
+        await setBackfillJob(ctx, "vintages", "fred", { status: "running", started: true, error: null });
+        const spawn = await ctx.agent.spawnTask(buildVintageBackfillMessage(), {
+          expectsAction: "ingestVintages",
+          dedupeKey: `backfill-vintages-${new Date().toISOString().slice(0, 13)}`,
+        });
+        detail.vintages = spawn.ok ? { started: true } : { started: false, error: spawn.error };
+        if (!spawn.ok) await setBackfillJob(ctx, "vintages", "fred", { status: "failed", finished: true, error: spawn.error });
+      } else if (scope === "events") {
+        const existing = await db.select({ id: schema.historicalEvents.id }).from(schema.historicalEvents);
+        await setBackfillJob(ctx, "events", "agent", { status: "running", started: true, error: null });
+        const spawn = await ctx.agent.spawnTask(buildEventsMessage(existing.map((e) => e.id)), {
+          expectsAction: "ingestHistoricalEvents",
+          dedupeKey: `backfill-events-${new Date().toISOString().slice(0, 13)}`,
+        });
+        detail.events = spawn.ok ? { started: true } : { started: false, error: spawn.error };
+        if (!spawn.ok) await setBackfillJob(ctx, "events", "agent", { status: "failed", finished: true, error: spawn.error });
+      } else if (scope === "v12") {
+        // V1.2 targeted backfill: SEC Company Facts recollection
+        // (period-start identity fix) + new FRED series full
+        // history + coverage audit. Existing schedules untouched.
+        const email = await deps.readContactEmail(ctx);
+        const priorV12 = await db.select().from(schema.backfillJobs).where(eq(schema.backfillJobs.jobKey, "v12")).limit(1);
+        const retryV12 = new Set(
+          parseChunkFailures(priorV12[0]?.detailJson ?? null).map((f) => f.split(":")[0] ?? ""),
+        );
+        const doneV12 = new Set(
+          (force ? [] : (priorV12[0]?.checkpoint ?? "").split(",").filter(Boolean))
+            .filter((label) => !retryV12.has(label)),
+        );
+        await setBackfillJob(ctx, "v12", "fred", {
+          status: "running", started: true, error: null,
+          detail: { failedChunks: [], chunkFailures: [] },
+          checkpoint: [...doneV12].join(","),
+        });
+        let fin: { total: number; failures: string[]; perTicker: Record<string, number> } | null = null;
+        if (email === deps.defaultContactEmail) {
+          detail.v12sec = { skipped: "실제 SEC 연락 이메일이 적용되지 않아 재무 재수집을 실행하지 않았습니다." };
+        } else {
+          fin = await collectCompanyFinancials(ctx, email);
+          detail.v12sec = fin;
+        }
+        const remainingV12 = (expectedBackfillChunks("v12") ?? [])
+          .filter((label) => !doneV12.has(label));
+        if (remainingV12.length === 0) {
+          await setBackfillJob(ctx, "v12", "fred", {
+            status: fin && fin.failures.length ? "partial" : "succeeded",
+            finished: true,
+            counts: { financialFacts: fin?.total ?? 0 },
+            detail: fin ? { failures: fin.failures, perTicker: fin.perTicker } : undefined,
+            error: fin?.failures.join("; ") || null,
+          });
+          detail.v12fred = { started: false, alreadyComplete: true };
+          continue;
+        }
+        const spawn = await ctx.agent.spawnTask(buildV12Message(doneV12), {
+          expectsAction: "ingestConnectorData",
+          dedupeKey: `backfill-v12-${new Date().toISOString().slice(0, 13)}`,
+        });
+        detail.v12fred = spawn.ok ? { started: true } : { started: false, error: spawn.error };
+        if (!spawn.ok) {
+          await setBackfillJob(ctx, "v12", "fred", {
+            status: fin && !fin.failures.length ? "partial" : "failed",
+            finished: true,
+            counts: { financialFacts: fin?.total ?? 0 },
+            error: spawn.error,
+          });
+        } else if (fin) {
+          await setBackfillJob(ctx, "v12", "fred", {
+            counts: { financialFacts: fin.total },
+            detail: { failures: fin.failures, perTicker: fin.perTicker },
+          });
+        }
+      } else if (scope === "audit") {
+        await setBackfillJob(ctx, "audit", "fred", { status: "running", started: true, error: null });
+        // Local audit first (stored ranges), then the connector task
+        // fills FRED source ranges via ingestCoverageAudit.
+        const written = await computeCoverageAudit(ctx, new Map());
+        const spawn = await ctx.agent.spawnTask(buildAuditMessage(), {
+          expectsAction: "ingestCoverageAudit",
+          dedupeKey: `backfill-audit-${new Date().toISOString().slice(0, 13)}`,
+        });
+        detail.audit = { localRows: written, sourceAuditStarted: spawn.ok };
+        if (!spawn.ok) {
+          await setBackfillJob(ctx, "audit", "fred", { status: "partial", finished: true, error: spawn.error });
+        }
+      }
+    } catch (error) {
+      detail[scope] = { error: error instanceof Error ? error.message : String(error) };
+      await setBackfillJob(ctx, scope, scope, {
+        status: "failed",
+        finished: true,
+        error: error instanceof Error ? error.message : String(error),
+      }).catch(() => undefined);
+    }
+}
+  return detail;
+}
+
+/** Restart incomplete agent-task backfill scopes from checkpoints.
+ * Succeeded and freshly-running scopes are left alone. */
+export async function resumeIncompleteBackfills(
+  ctx: Ctx, deps: HistoryDeps,
+): Promise<string[]> {
+  const db = ctx.db<typeof schema>();
+  await reapStaleBackfillJobs(ctx);
+  const jobs = await db.select().from(schema.backfillJobs);
+  const scopes = ["fred", "bea", "vintages", "events", "v12"].filter((scope) => {
+    const job = jobs.find((j) => j.jobKey === scope);
+    if (!job || job.status === "partial" || job.status === "failed") return true;
+    // A succeeded job whose expected chunk set grew (e.g. the
+    // pre-1900 FRED gap chunk) is incomplete again.
+    const expected = expectedBackfillChunks(scope);
+    if (expected && job.status === "succeeded") {
+      const done = new Set((job.checkpoint ?? "").split(",").filter(Boolean));
+      return expected.some((label) => !done.has(label));
+    }
+    return false;
+  });
+  if (scopes.length > 0) await startBackfillScopes(ctx, deps, scopes, false);
+  return scopes;
+}
+
+async function coverageResponse(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const [items, jobs] = await Promise.all([
+    db.select().from(schema.coverageAudit).orderBy(schema.coverageAudit.provider, schema.coverageAudit.seriesPk),
+    db.select().from(schema.backfillJobs).orderBy(schema.backfillJobs.jobKey),
+  ]);
+  const countOf = async (tableName: string) => {
+    const rows = await db.all<{ n: number }>(sql.raw(`SELECT count(*) AS n FROM ${tableName}`));
+    return Number(rows[0]?.n ?? 0);
+  };
+  return {
+    items: items.map((r) => ({
+      seriesPk: r.seriesPk,
+      provider: r.provider,
+      titleKo: r.titleKo,
+      definitionKo: r.definitionKo,
+      unit: r.unit,
+      frequency: r.frequency,
+      sourceFirst: r.sourceFirst,
+      sourceLast: r.sourceLast,
+      sourceCount: r.sourceCount,
+      storedFirst: r.storedFirst,
+      storedLast: r.storedLast,
+      storedCount: r.storedCount,
+      coveragePct: r.coveragePct,
+      missing: (() => {
+        try {
+          const parsed: unknown = JSON.parse(r.missingJson ?? "[]");
+          return Array.isArray(parsed) ? (parsed as { from: string; to: string; gapDays: number }[]) : [];
+        } catch {
+          return [];
+        }
+      })(),
+      duplicateCount: r.duplicateCount,
+      revisionPreserved: r.revisionPreserved,
+      limitation: r.limitation,
+      cause: r.cause,
+      canBackfill: r.canBackfill,
+      auditedAt: r.auditedAt.toISOString(),
+    })),
+    jobs: jobs.map((j) => ({
+      jobKey: j.jobKey,
+      provider: j.provider,
+      status: j.status,
+      checkpoint: j.checkpoint,
+      detailJson: j.detailJson,
+      countsJson: j.countsJson,
+      startedAt: j.startedAt?.toISOString() ?? null,
+      finishedAt: j.finishedAt?.toISOString() ?? null,
+      updatedAt: j.updatedAt.toISOString(),
+      error: j.error,
+    })),
+    totals: {
+      indicatorObservations: await countOf("indicator_observations"),
+      priceRows: await countOf("price_history"),
+      filings: await countOf("filings"),
+      financialFacts: await countOf("company_financials"),
+      vintages: await countOf("indicator_vintages"),
+      events: await countOf("historical_events"),
+      seriesTracked: SERIES_CATALOG.length,
+      needsBackfill: items.filter((i) => i.canBackfill).length,
+    },
+  };
+}
+
 export function createHistoryActions(deps: HistoryDeps) {
   return {
     runBackfill: defineAction({
@@ -1270,182 +2387,29 @@ export function createHistoryActions(deps: HistoryDeps) {
         "Runs checkpointed long-history backfill separate from routine refresh: FRED full range and BEA from 1929/1947 via Secure Vault connector agent tasks, BLS in 10-year chunks, Treasury full pagination, Nasdaq full daily OHLCV, SEC Company Facts financials and 10-year filings, ALFRED vintages from 1990, historical events, and the coverage audit. Resumes from checkpoints; never deletes stored data.",
       request: z.object({
         scope: z
-          .enum(["all", "fred", "bea", "bls", "treasury", "prices", "sec", "vintages", "events", "audit", "v12"])
+          .enum(["all", "fred", "bea", "bls", "treasury", "prices", "sec", "vintages", "events", "audit", "v12", "resume"])
           .default("all"),
         force: z.boolean().default(false),
       }),
       response: backfillResultSchema,
       async handler(ctx, args): Promise<z.infer<typeof backfillResultSchema>> {
-        const db = ctx.db<typeof schema>();
-        const detail: Record<string, unknown> = {};
-        const before = await storedCounts(ctx);
-        const scopes =
-          args.scope === "all"
-            ? ["bls", "treasury", "prices", "sec", "fred", "bea", "vintages", "events", "audit"]
-            : [args.scope];
-        for (const scope of scopes) {
-          try {
-            if (scope === "bls") {
-              const prior = await db.select().from(schema.backfillJobs).where(eq(schema.backfillJobs.jobKey, "bls")).limit(1);
-              const done = new Set(args.force ? [] : (prior[0]?.checkpoint ?? "").split(",").filter(Boolean));
-              await setBackfillJob(ctx, "bls", "bls", { status: "running", started: true, error: null });
-              const result = await collectBlsBackfill(
+        // Close jobs stuck in "running" from a dead agent task first,
+        // so their checkpoints resume instead of appearing in progress.
+        await reapStaleBackfillJobs(ctx);
+        // scope=resume is the permanent form of the retired one-off
+        // stall-recovery action: restart only incomplete scopes from
+        // their checkpoints, leaving succeeded/running scopes alone.
+        const detail =
+          args.scope === "resume"
+            ? { resumed: await resumeIncompleteBackfills(ctx, deps) }
+            : await startBackfillScopes(
                 ctx,
-                async (chunk) => appendCheckpoint(ctx, "bls", "bls", chunk),
-                done,
+                deps,
+                args.scope === "all"
+                  ? ["bls", "treasury", "prices", "sec", "fred", "bea", "vintages", "events", "audit"]
+                  : [args.scope],
+                args.force,
               );
-              await setBackfillJob(ctx, "bls", "bls", {
-                status: result.failures.length ? "partial" : "succeeded",
-                finished: true,
-                detail: { failures: result.failures },
-                counts: { savedThisRun: result.total, chunks: result.chunks },
-                error: result.failures.join("; ") || null,
-              });
-              detail.bls = result;
-            } else if (scope === "treasury") {
-              await setBackfillJob(ctx, "treasury", "treasury", { status: "running", started: true, error: null });
-              const result = await runProvider(ctx, "treasury", { force: true });
-              await setBackfillJob(ctx, "treasury", "treasury", {
-                status: result.ok ? "succeeded" : "failed",
-                finished: true,
-                counts: { saved: result.itemCount },
-                error: result.error,
-              });
-              detail.treasury = result;
-            } else if (scope === "prices") {
-              const watch = await db.select().from(schema.watchlist);
-              const symbols = [
-                ...INSTRUMENTS.map((i) => ({ key: i.key, group: i.group as string })),
-                ...watch
-                  .filter((w) => !INSTRUMENTS.some((i) => i.key === w.ticker))
-                  .map((w) => ({ key: w.ticker, group: "watchlist" })),
-              ];
-              await setBackfillJob(ctx, "prices", "nasdaq", { status: "running", started: true, error: null });
-              const result = await collectNasdaqHistory(ctx, symbols, "1990-01-01", async (symbol) =>
-                appendCheckpoint(ctx, "prices", "nasdaq", symbol),
-              );
-              await setBackfillJob(ctx, "prices", "nasdaq", {
-                status: result.failures.length ? "partial" : "succeeded",
-                finished: true,
-                detail: { failures: result.failures, perSymbol: result.perSymbol },
-                counts: { saved: result.total },
-                error: result.failures.join("; ") || null,
-              });
-              detail.prices = { total: result.total, failures: result.failures };
-            } else if (scope === "sec") {
-              const email = await deps.readContactEmail(ctx);
-              if (email === deps.defaultContactEmail) {
-                detail.sec = { skipped: "실제 SEC 연락 이메일이 적용되지 않아 자동 수집을 실행하지 않았습니다." };
-                await setBackfillJob(ctx, "sec", "sec", {
-                  status: "failed",
-                  finished: true,
-                  error: "실제 SEC 연락 이메일 미적용",
-                });
-              } else {
-                await setBackfillJob(ctx, "sec", "sec", { status: "running", started: true, error: null });
-                await deps.refreshSecFilings(ctx);
-                const fin = await collectCompanyFinancials(ctx, email);
-                await setBackfillJob(ctx, "sec", "sec", {
-                  status: fin.failures.length ? "partial" : "succeeded",
-                  finished: true,
-                  detail: { failures: fin.failures, perTicker: fin.perTicker },
-                  counts: { financialFacts: fin.total },
-                  error: fin.failures.join("; ") || null,
-                });
-                detail.sec = fin;
-              }
-            } else if (scope === "fred" || scope === "bea") {
-              const prior = await db.select().from(schema.backfillJobs).where(eq(schema.backfillJobs.jobKey, scope)).limit(1);
-              const done = new Set(args.force ? [] : (prior[0]?.checkpoint ?? "").split(",").filter(Boolean));
-              await setBackfillJob(ctx, scope, scope, {
-                status: "running",
-                started: true,
-                error: null,
-                checkpoint: args.force ? "" : (prior[0]?.checkpoint ?? ""),
-                counts: { before: Object.fromEntries(Object.entries(before).filter(([k]) => k.startsWith(`${scope}:`))) },
-              });
-              const message = scope === "fred" ? buildFredBackfillMessage(done) : buildBeaBackfillMessage(done);
-              const spawn = await ctx.agent.spawnTask(message, {
-                expectsAction: "ingestConnectorData",
-                dedupeKey: `backfill-${scope}-${new Date().toISOString().slice(0, 13)}`,
-              });
-              detail[scope] = spawn.ok
-                ? { started: true, skippedChunks: [...done] }
-                : { started: false, error: spawn.error };
-              if (!spawn.ok) {
-                await setBackfillJob(ctx, scope, scope, { status: "failed", finished: true, error: spawn.error });
-              }
-            } else if (scope === "vintages") {
-              await setBackfillJob(ctx, "vintages", "fred", { status: "running", started: true, error: null });
-              const spawn = await ctx.agent.spawnTask(buildVintageBackfillMessage(), {
-                expectsAction: "ingestVintages",
-                dedupeKey: `backfill-vintages-${new Date().toISOString().slice(0, 13)}`,
-              });
-              detail.vintages = spawn.ok ? { started: true } : { started: false, error: spawn.error };
-              if (!spawn.ok) await setBackfillJob(ctx, "vintages", "fred", { status: "failed", finished: true, error: spawn.error });
-            } else if (scope === "events") {
-              const existing = await db.select({ id: schema.historicalEvents.id }).from(schema.historicalEvents);
-              await setBackfillJob(ctx, "events", "agent", { status: "running", started: true, error: null });
-              const spawn = await ctx.agent.spawnTask(buildEventsMessage(existing.map((e) => e.id)), {
-                expectsAction: "ingestHistoricalEvents",
-                dedupeKey: `backfill-events-${new Date().toISOString().slice(0, 13)}`,
-              });
-              detail.events = spawn.ok ? { started: true } : { started: false, error: spawn.error };
-              if (!spawn.ok) await setBackfillJob(ctx, "events", "agent", { status: "failed", finished: true, error: spawn.error });
-            } else if (scope === "v12") {
-              // V1.2 targeted backfill: SEC Company Facts recollection
-              // (period-start identity fix) + new FRED series full
-              // history + coverage audit. Existing schedules untouched.
-              const email = await deps.readContactEmail(ctx);
-              await setBackfillJob(ctx, "v12", "fred", { status: "running", started: true, error: null });
-              let fin: { total: number; failures: string[]; perTicker: Record<string, number> } | null = null;
-              if (email === deps.defaultContactEmail) {
-                detail.v12sec = { skipped: "실제 SEC 연락 이메일이 적용되지 않아 재무 재수집을 실행하지 않았습니다." };
-              } else {
-                fin = await collectCompanyFinancials(ctx, email);
-                detail.v12sec = fin;
-              }
-              const spawn = await ctx.agent.spawnTask(buildV12Message(), {
-                expectsAction: "ingestConnectorData",
-                dedupeKey: `backfill-v12-${new Date().toISOString().slice(0, 13)}`,
-              });
-              detail.v12fred = spawn.ok ? { started: true } : { started: false, error: spawn.error };
-              if (!spawn.ok) {
-                await setBackfillJob(ctx, "v12", "fred", {
-                  status: fin && !fin.failures.length ? "partial" : "failed",
-                  finished: true,
-                  counts: { financialFacts: fin?.total ?? 0 },
-                  error: spawn.error,
-                });
-              } else if (fin) {
-                await setBackfillJob(ctx, "v12", "fred", {
-                  counts: { financialFacts: fin.total },
-                  detail: { failures: fin.failures, perTicker: fin.perTicker },
-                });
-              }
-            } else if (scope === "audit") {
-              await setBackfillJob(ctx, "audit", "fred", { status: "running", started: true, error: null });
-              // Local audit first (stored ranges), then the connector task
-              // fills FRED source ranges via ingestCoverageAudit.
-              const written = await computeCoverageAudit(ctx, new Map());
-              const spawn = await ctx.agent.spawnTask(buildAuditMessage(), {
-                expectsAction: "ingestCoverageAudit",
-                dedupeKey: `backfill-audit-${new Date().toISOString().slice(0, 13)}`,
-              });
-              detail.audit = { localRows: written, sourceAuditStarted: spawn.ok };
-              if (!spawn.ok) {
-                await setBackfillJob(ctx, "audit", "fred", { status: "partial", finished: true, error: spawn.error });
-              }
-            }
-          } catch (error) {
-            detail[scope] = { error: error instanceof Error ? error.message : String(error) };
-            await setBackfillJob(ctx, scope, scope, {
-              status: "failed",
-              finished: true,
-              error: error instanceof Error ? error.message : String(error),
-            }).catch(() => undefined);
-          }
-        }
         ctx.invalidateQueries();
         return {
           scope: args.scope,
@@ -1456,6 +2420,7 @@ export function createHistoryActions(deps: HistoryDeps) {
         };
       },
     }),
+
 
     ingestCoverageAudit: defineAction({
       description:
@@ -1481,8 +2446,8 @@ export function createHistoryActions(deps: HistoryDeps) {
                   notes: z.string().max(2000).nullable().optional(),
                 }),
               )
-              .max(120),
-            failures: z.array(z.string().max(300)).max(120),
+              .max(200),
+            failures: z.array(z.string().max(300)).max(200),
           })
           .safeParse(payload);
         if (!parsed.success) return { ok: false, written: 0, failures: ["감사 결과 형식이 예상과 다릅니다."] };
@@ -1509,8 +2474,8 @@ export function createHistoryActions(deps: HistoryDeps) {
 
     getCoverage: defineAction({
       description:
-        "Data Coverage: per-series source range vs stored range, observation counts, coverage percent, missing segments, duplicates, revision preservation, limitation and shortfall cause, plus backfill job progress and totals. Computed from stored rows and the last audit.",
-      request: z.object({}),
+        "Data Coverage: per-series source range vs stored range, observation counts, coverage percent, missing segments, duplicates, revision preservation, limitation and shortfall cause, plus backfill job progress and totals. Reads the stored audit (auditedAt shows its age); pass refresh=true to recompute it from stored rows, preserving source ranges from the last connector audit. It also recomputes automatically when no audit exists or the stored audit is over 24 hours old.",
+      request: z.object({ refresh: z.boolean().default(false) }),
       response: z.object({
         items: z.array(
           z.object({
@@ -1561,11 +2526,18 @@ export function createHistoryActions(deps: HistoryDeps) {
           needsBackfill: z.number(),
         }),
       }),
-      async handler(ctx) {
+      async handler(ctx, args) {
         const db = ctx.db<typeof schema>();
-        // Refresh stored-side numbers live so the screen is never stale;
-        // source ranges from the last connector audit are preserved.
         const priorAudit = await db.select().from(schema.coverageAudit);
+        const auditAgeMs = priorAudit.length
+          ? Date.now() - Math.max(...priorAudit.map((r) => r.auditedAt.getTime()))
+          : Number.POSITIVE_INFINITY;
+        if (!args.refresh && auditAgeMs < 24 * 3600_000) {
+          await reapStaleBackfillJobs(ctx);
+          return coverageResponse(ctx);
+        }
+        // Recompute stored-side numbers; source ranges from the last
+        // connector audit are preserved.
         const fredSource = new Map<string, { first: string | null; last: string | null; count: number | null; notes: string | null }>();
         for (const row of priorAudit) {
           if (row.provider === "fred" && row.sourceFirst) {
@@ -1578,67 +2550,9 @@ export function createHistoryActions(deps: HistoryDeps) {
           }
         }
         await computeCoverageAudit(ctx, fredSource);
-        const [items, jobs] = await Promise.all([
-          db.select().from(schema.coverageAudit).orderBy(schema.coverageAudit.provider, schema.coverageAudit.seriesPk),
-          db.select().from(schema.backfillJobs).orderBy(schema.backfillJobs.jobKey),
-        ]);
-        const countOf = async (tableName: string) => {
-          const rows = await db.all<{ n: number }>(sql.raw(`SELECT count(*) AS n FROM ${tableName}`));
-          return Number(rows[0]?.n ?? 0);
-        };
-        return {
-          items: items.map((r) => ({
-            seriesPk: r.seriesPk,
-            provider: r.provider,
-            titleKo: r.titleKo,
-            definitionKo: r.definitionKo,
-            unit: r.unit,
-            frequency: r.frequency,
-            sourceFirst: r.sourceFirst,
-            sourceLast: r.sourceLast,
-            sourceCount: r.sourceCount,
-            storedFirst: r.storedFirst,
-            storedLast: r.storedLast,
-            storedCount: r.storedCount,
-            coveragePct: r.coveragePct,
-            missing: (() => {
-              try {
-                const parsed: unknown = JSON.parse(r.missingJson ?? "[]");
-                return Array.isArray(parsed) ? (parsed as { from: string; to: string; gapDays: number }[]) : [];
-              } catch {
-                return [];
-              }
-            })(),
-            duplicateCount: r.duplicateCount,
-            revisionPreserved: r.revisionPreserved,
-            limitation: r.limitation,
-            cause: r.cause,
-            canBackfill: r.canBackfill,
-            auditedAt: r.auditedAt.toISOString(),
-          })),
-          jobs: jobs.map((j) => ({
-            jobKey: j.jobKey,
-            provider: j.provider,
-            status: j.status,
-            checkpoint: j.checkpoint,
-            detailJson: j.detailJson,
-            countsJson: j.countsJson,
-            startedAt: j.startedAt?.toISOString() ?? null,
-            finishedAt: j.finishedAt?.toISOString() ?? null,
-            updatedAt: j.updatedAt.toISOString(),
-            error: j.error,
-          })),
-          totals: {
-            indicatorObservations: await countOf("indicator_observations"),
-            priceRows: await countOf("price_history"),
-            filings: await countOf("filings"),
-            financialFacts: await countOf("company_financials"),
-            vintages: await countOf("indicator_vintages"),
-            events: await countOf("historical_events"),
-            seriesTracked: SERIES_CATALOG.length,
-            needsBackfill: items.filter((i) => i.canBackfill).length,
-          },
-        };
+        // Never present a days-old "running" backfill as in progress.
+        await reapStaleBackfillJobs(ctx);
+        return coverageResponse(ctx);
       },
     }),
 
@@ -2194,31 +3108,70 @@ export function createHistoryActions(deps: HistoryDeps) {
         note: z.string(),
       }),
       async handler(ctx, args) {
-        const items = [];
-        for (const symbol of args.symbols) {
-          const { points: all, titleKo } = await loadPoints(ctx, "price", symbol);
-          const latest = all[all.length - 1] ?? null;
-          let points = all;
-          if (args.days !== null && latest) {
-            const cutoff = new Date(`${latest.date}T00:00:00Z`);
-            cutoff.setUTCDate(cutoff.getUTCDate() - args.days);
-            const cutoffKey = cutoff.toISOString().slice(0, 10);
-            // Keep the last bar on/before the cutoff as the return base.
-            const base = nearestBefore(all, cutoffKey);
-            points = all.filter((p) => p.date > cutoffKey);
-            if (base && points[0]?.date !== base.date) points = [base, ...points];
+        // Windowed, parallel bar loading: a 30-day chart used to read
+        // the symbol's full ~10y history (all columns), sequentially
+        // per symbol. Now each symbol reads only the requested window
+        // plus its return-base bar, date/close only, and symbols load
+        // concurrently; stored range comes from a min/max aggregate.
+        const db = ctx.db<typeof schema>();
+        const loadSymbol = async (symbol: string) => {
+          const agg = await db
+            .select({
+              first: sql<string | null>`min(${schema.priceHistory.date})`,
+              last: sql<string | null>`max(${schema.priceHistory.date})`,
+            })
+            .from(schema.priceHistory)
+            .where(eq(schema.priceHistory.symbol, symbol));
+          const storedFrom = agg[0]?.first ?? null;
+          const latestDate = agg[0]?.last ?? null;
+          const inst = INSTRUMENTS.find((i) => i.key === symbol);
+          const titleKo = inst?.labelKo ?? `${symbol} 일봉 종가`;
+          let points: Point[] = [];
+          let cutoffKey: string | null = null;
+          if (latestDate) {
+            if (args.days === null) {
+              const rows = await db
+                .select({ date: schema.priceHistory.date, close: schema.priceHistory.close })
+                .from(schema.priceHistory)
+                .where(eq(schema.priceHistory.symbol, symbol))
+                .orderBy(schema.priceHistory.date);
+              points = rows.map((r) => ({ date: r.date, value: r.close }));
+            } else {
+              const cutoff = new Date(`${latestDate}T00:00:00Z`);
+              cutoff.setUTCDate(cutoff.getUTCDate() - args.days);
+              cutoffKey = cutoff.toISOString().slice(0, 10);
+              const [rows, baseRows] = await Promise.all([
+                db
+                  .select({ date: schema.priceHistory.date, close: schema.priceHistory.close })
+                  .from(schema.priceHistory)
+                  .where(sql`${schema.priceHistory.symbol} = ${symbol} AND ${schema.priceHistory.date} > ${cutoffKey}`)
+                  .orderBy(schema.priceHistory.date),
+                // Keep the last bar on/before the cutoff as return base.
+                db
+                  .select({ date: schema.priceHistory.date, close: schema.priceHistory.close })
+                  .from(schema.priceHistory)
+                  .where(sql`${schema.priceHistory.symbol} = ${symbol} AND ${schema.priceHistory.date} <= ${cutoffKey}`)
+                  .orderBy(desc(schema.priceHistory.date))
+                  .limit(1),
+              ]);
+              points = rows.map((r) => ({ date: r.date, value: r.close }));
+              const base = baseRows[0];
+              if (base && points[0]?.date !== base.date) {
+                points = [{ date: base.date, value: base.close }, ...points];
+              }
+            }
           }
           const first = points[0] ?? null;
           const last = points[points.length - 1] ?? null;
           const rets = logReturns(points);
           const dd = maxDrawdown(points);
-          items.push({
+          return {
             symbol,
             labelKo: titleKo,
             sampleFrom: first?.date ?? null,
             sampleTo: last?.date ?? null,
             sampleCount: points.length,
-            storedFrom: all[0]?.date ?? null,
+            storedFrom,
             latestClose: last?.value ?? null,
             periodReturnPct:
               first && last && first.value > 0 && last.date > first.date
@@ -2235,19 +3188,14 @@ export function createHistoryActions(deps: HistoryDeps) {
               return head && sampled[0]?.date !== head.date ? [head, ...sampled] : sampled;
             })(),
             limitation:
-              all.length === 0
+              storedFrom === null || latestDate === null
                 ? "저장된 일봉이 없습니다. Nasdaq 소급 수집 후 표시됩니다."
-                : args.days !== null && all[0] && latest
-                  ? (() => {
-                      const cutoff = new Date(`${latest.date}T00:00:00Z`);
-                      cutoff.setUTCDate(cutoff.getUTCDate() - args.days);
-                      return all[0].date > cutoff.toISOString().slice(0, 10)
-                        ? `요청 기간보다 저장 범위가 짧습니다 (저장 ${all[0].date}~${latest.date}, Nasdaq 무료 범위 최근 약 10년).`
-                        : null;
-                    })()
+                : cutoffKey !== null && storedFrom > cutoffKey
+                  ? `요청 기간보다 저장 범위가 짧습니다 (저장 ${storedFrom}~${latestDate}, Nasdaq 무료 범위 최근 약 10년).`
                   : null,
-          });
-        }
+          };
+        };
+        const items = await Promise.all(args.symbols.map(loadSymbol));
         return {
           items,
           note: "종가는 Nasdaq 공식 API 공표값입니다. 수익률은 배당 제외 가격수익률이며 배당 조정가·총수익률은 제공되지 않아 계산하지 않습니다. 변동성은 일별 로그수익률 표준편차×√252, 최대 낙폭은 선택 기간 내 고점 대비 최대 하락입니다.",
@@ -2463,7 +3411,11 @@ export function createHistoryActions(deps: HistoryDeps) {
           }),
         ),
         ratios: z.array(
-          z.object({ labelKo: z.string(), valuePct: z.number().nullable(), formula: z.string(), periodEnd: z.string().nullable() }),
+          z.object({
+            labelKo: z.string(), valuePct: z.number().nullable(),
+            formula: z.string(), periodEnd: z.string().nullable(),
+            gate: gateSchema,
+          }),
         ),
         completeness: z.object({
           latest10kReportDate: z.string().nullable(),
@@ -2490,54 +3442,99 @@ export function createHistoryActions(deps: HistoryDeps) {
           return metric.latestInstant?.periodEnd === periodEnd ? metric.latestInstant : null;
         };
         const revenue = byId.get("revenue")?.latestAnnual ?? null;
-        const ratio = (labelKo: string, numeratorId: string, formula: string) => {
+        // Plausibility gate (P0-1) on the period-matched ratios: same
+        // bands as PRAC/screener; raw values stay visible with state.
+        const gateAsOf = new Date().toISOString().slice(0, 10);
+        const revChecks = revenueContinuityChecks(
+          revenue?.value ?? null,
+          (byId.get("revenue")?.annualHistory ?? [])
+            .map((v) => ({ value: v.value, periodEnd: v.periodEnd })),
+          "최신 연간 매출",
+        );
+        const ratio = (
+          labelKo: string, numeratorId: string, formula: string, bandKey: string,
+        ) => {
           const numerator = revenue ? annualAt(numeratorId, revenue.periodEnd) : null;
+          const valuePct =
+            numerator && revenue && revenue.value !== 0 && !numerator.conflict && !revenue.conflict
+              ? (numerator.value / revenue.value) * 100
+              : null;
           return {
             labelKo,
-            valuePct:
-              numerator && revenue && revenue.value !== 0 && !numerator.conflict && !revenue.conflict
-                ? (numerator.value / revenue.value) * 100
-                : null,
+            valuePct,
             formula,
             periodEnd: numerator?.periodEnd ?? null,
+            gate: valuePct === null ? gateFrom([]) : gateFrom([
+              bandCheck(valuePct, labelKo, FUNDAMENTAL_BANDS[bandKey] as Band),
+              stalenessCheck(revenue?.periodEnd ?? null, gateAsOf),
+              ...revChecks,
+            ] as (GateCheck | null)[]),
           };
         };
         const netIncome = byId.get("net_income")?.latestAnnual ?? null;
         const equityLatest = byId.get("equity")?.latestInstant ?? null;
         const liabilitiesLatest = byId.get("liabilities")?.latestInstant ?? null;
+        const assetsLatest = byId.get("assets")?.latestInstant ?? null;
         const equityAtNet = netIncome ? instantAt("equity", netIncome.periodEnd) : null;
         const assetsAtNet = netIncome ? instantAt("assets", netIncome.periodEnd) : null;
+        const debtEquityPct =
+          liabilitiesLatest && equityLatest &&
+          liabilitiesLatest.periodEnd === equityLatest.periodEnd && equityLatest.value !== 0
+            ? (liabilitiesLatest.value / equityLatest.value) * 100
+            : null;
+        const roePct =
+          netIncome && equityAtNet && equityAtNet.value !== 0
+            ? (netIncome.value / equityAtNet.value) * 100
+            : null;
+        const roaPct =
+          netIncome && assetsAtNet && assetsAtNet.value !== 0
+            ? (netIncome.value / assetsAtNet.value) * 100
+            : null;
         const ratios = [
-          ratio("매출총이익률", "gross_profit", "매출총이익 ÷ 매출 × 100 (같은 연간 기간, 충돌 없는 정규화 값)"),
-          ratio("영업이익률", "operating_income", "영업이익 ÷ 매출 × 100 (같은 연간 기간)"),
-          ratio("순이익률", "net_income", "순이익 ÷ 매출 × 100 (같은 연간 기간)"),
+          ratio("매출총이익률", "gross_profit", "매출총이익 ÷ 매출 × 100 (같은 연간 기간, 충돌 없는 정규화 값)", "grossMarginPct"),
+          ratio("영업이익률", "operating_income", "영업이익 ÷ 매출 × 100 (같은 연간 기간)", "operatingMarginPct"),
+          ratio("순이익률", "net_income", "순이익 ÷ 매출 × 100 (같은 연간 기간)", "netMarginPct"),
           {
             labelKo: "부채비율 (부채/자본)",
-            valuePct:
-              liabilitiesLatest && equityLatest &&
-              liabilitiesLatest.periodEnd === equityLatest.periodEnd && equityLatest.value !== 0
-                ? (liabilitiesLatest.value / equityLatest.value) * 100
-                : null,
+            valuePct: debtEquityPct,
             formula: "총부채 ÷ 자본총계 × 100 (같은 기준일)",
             periodEnd: liabilitiesLatest?.periodEnd ?? null,
+            gate: debtEquityPct === null ? gateFrom([]) : gateFrom([
+              bandCheck(debtEquityPct, "부채비율 (부채/자본)", {
+                cautionAbove: 300, quarantineAbove: 1000, unitKo: "%",
+                aboveReasonKo: "자본이 극소이거나 레버리지가 극단적입니다",
+              }),
+              ...denominatorChecks(equityLatest?.value ?? null, "자본", assetsLatest?.value ?? null, "총자산"),
+              stalenessCheck(liabilitiesLatest?.periodEnd ?? null, gateAsOf, "부채 기준일"),
+              liabilitiesLatest !== null && liabilitiesLatest.value === 0
+                ? {
+                    level: "quarantined" as const,
+                    reason: "총부채가 정확히 0으로 잡혀 부채비율 0%는 부채 개념 결측이 0으로 표시된 것으로 보입니다",
+                  }
+                : null,
+            ] as (GateCheck | null)[]),
           },
           {
             labelKo: "ROE (순이익/자본)",
-            valuePct:
-              netIncome && equityAtNet && equityAtNet.value !== 0
-                ? (netIncome.value / equityAtNet.value) * 100
-                : null,
+            valuePct: roePct,
             formula: "연간 순이익 ÷ 자본총계(같은 기간말) × 100. 평균자본이 아닌 기말자본 기준입니다.",
             periodEnd: netIncome?.periodEnd ?? null,
+            gate: roePct === null ? gateFrom([]) : gateFrom([
+              bandCheck(roePct, "ROE", FUNDAMENTAL_BANDS.roePct as Band),
+              ...denominatorChecks(equityAtNet?.value ?? null, "자본", assetsAtNet?.value ?? null, "총자산"),
+              stalenessCheck(netIncome?.periodEnd ?? null, gateAsOf, "순이익 기간말"),
+            ] as (GateCheck | null)[]),
           },
           {
             labelKo: "ROA (순이익/자산)",
-            valuePct:
-              netIncome && assetsAtNet && assetsAtNet.value !== 0
-                ? (netIncome.value / assetsAtNet.value) * 100
-                : null,
+            valuePct: roaPct,
             formula: "연간 순이익 ÷ 총자산(같은 기간말) × 100",
             periodEnd: netIncome?.periodEnd ?? null,
+            gate: roaPct === null ? gateFrom([]) : gateFrom([
+              bandCheck(roaPct, "ROA", FUNDAMENTAL_BANDS.roaPct as Band),
+              ...denominatorChecks(assetsAtNet?.value ?? null, "총자산", null, "시가총액"),
+              stalenessCheck(netIncome?.periodEnd ?? null, gateAsOf, "순이익 기간말"),
+            ] as (GateCheck | null)[]),
           },
         ];
         // Latest-statement completeness: compare normalized latest
@@ -2635,15 +3632,17 @@ export function createHistoryActions(deps: HistoryDeps) {
     }),
     refreshCompanyFinancials: defineAction({
       description:
-        "Manually recollects SEC Company Facts XBRL financials for core and watchlist companies with the period-start fact identity, preserving every fact's concept, accession, period, filed date and filing link. Requires the user-entered SEC contact email; never deletes stored facts.",
-      request: z.object({}),
+        "Manually recollects SEC Company Facts XBRL financials for core and watchlist companies, or for one requested ticker (any top-500 constituent, CIK from the constituent list), with the period-start fact identity, preserving every fact's concept, accession, period, filed date and filing link. Requires the user-entered SEC contact email; never deletes stored facts.",
+      request: z.object({
+        ticker: z.string().trim().min(1).max(10).optional(),
+      }),
       response: z.object({
         ok: z.boolean(),
         total: z.number(),
         failures: z.array(z.string()),
         message: z.string(),
       }),
-      async handler(ctx) {
+      async handler(ctx, args) {
         const email = await deps.readContactEmail(ctx);
         if (email === deps.defaultContactEmail) {
           return {
@@ -2653,13 +3652,125 @@ export function createHistoryActions(deps: HistoryDeps) {
             message: "실제 SEC 연락 이메일이 적용되지 않아 수집을 실행하지 않았습니다.",
           };
         }
-        const result = await collectCompanyFinancials(ctx, email);
+        const result = await collectCompanyFinancials(ctx, email, args.ticker);
         ctx.invalidateQueries();
         return {
           ok: result.failures.length === 0,
           total: result.total,
           failures: result.failures,
           message: `SEC Company Facts ${result.total.toLocaleString("ko-KR")}건을 재수집했습니다.`,
+        };
+      },
+    }),
+    getFinancialCoverage: defineAction({
+      description:
+        "Financial-statement coverage across the full listed-equity universe (common stock + ADR, ~5,600; S&P 500 subset before the first full refresh): how many CIK-known companies have stored SEC XBRL facts, total fact count, and per-company symbol/name/sector/market cap/grade/fact count/latest filed date/last attempt/error, so any listed company can be searched and opened. Reads stored rows only.",
+      request: z.object({}),
+      response: z.object({
+        memberCount: z.number(),
+        withFinancials: z.number(),
+        storedTickers: z.number(),
+        totalFacts: z.number(),
+        members: z.array(
+          z.object({
+            symbol: z.string(),
+            name: z.string(),
+            sector: z.string().nullable(),
+            marketCap: z.number().nullable(),
+            factCount: z.number(),
+            latestFiled: z.string().nullable(),
+            financialFetchedAt: z.string().nullable(),
+            financialError: z.string().nullable(),
+            watchlisted: z.boolean(),
+            core: z.boolean(),
+            grade: z.string().nullable(),
+            gradeLabelKo: z.string(),
+            inSp500: z.boolean(),
+            cik: z.string().nullable(),
+          }),
+        ),
+      }),
+      async handler(ctx) {
+        return loadFinancialCoverage(ctx);
+      },
+    }),
+    collectFinancialsBatch: defineAction({
+      description:
+        "Collects SEC Company Facts XBRL financials for the full listed-equity universe grade-first (core, extended, watch, excluded; missing first, largest cap first within grade, then stalest). With maxBatches above 1 (or onlyMissing) it repeats missing-only batches within maxSeconds; with refreshAll it re-collects every CIK-known listed company once. Each company is saved as it finishes so an interrupted run resumes from the remaining companies. Companies without XBRL facts stay empty and are reported, never estimated. Requires the user-entered SEC contact email.",
+      request: z.object({
+        maxCompanies: z.number().int().min(1).max(50).default(25),
+        maxBatches: z.number().int().min(1).max(40).default(1),
+        maxSeconds: z.number().int().min(30).max(540).default(420),
+        onlyMissing: z.boolean().default(false),
+        refreshAll: z.boolean().default(false),
+      }),
+      response: z.object({
+        ok: z.boolean(),
+        attempted: z.number(),
+        batches: z.number(),
+        total: z.number(),
+        failures: z.array(z.string()),
+        memberCount: z.number(),
+        withFinancials: z.number(),
+        remaining: z.number(),
+        complete: z.boolean(),
+        message: z.string(),
+      }),
+      async handler(ctx, args) {
+        const email = await deps.readContactEmail(ctx);
+        if (email === deps.defaultContactEmail) {
+          const coverage = await loadFinancialCoverage(ctx);
+          const remaining = Math.max(0, coverage.memberCount - coverage.withFinancials);
+          return {
+            ok: false,
+            attempted: 0,
+            batches: 0,
+            total: 0,
+            failures: [],
+            memberCount: coverage.memberCount,
+            withFinancials: coverage.withFinancials,
+            remaining,
+            complete: remaining === 0,
+            message: "실제 SEC 연락 이메일이 적용되지 않아 수집을 실행하지 않았습니다.",
+          };
+        }
+        if (args.maxBatches > 1 || args.onlyMissing || args.refreshAll) {
+          const result = await collectFinancialsRepeatedly(ctx, email, {
+            batchSize: args.maxCompanies,
+            maxBatches: args.maxBatches,
+            maxSeconds: args.maxSeconds,
+            refreshAll: args.refreshAll,
+          });
+          ctx.invalidateQueries();
+          return {
+            ok: result.failures.length === 0,
+            attempted: result.attempted,
+            batches: result.batches,
+            total: result.total,
+            failures: result.failures,
+            memberCount: result.memberCount,
+            withFinancials: result.withFinancials,
+            remaining: result.remaining,
+            complete: result.complete,
+            message: result.complete
+              ? `일괄 수집을 ${result.batches}회 반복해 ${result.attempted}개 기업 재무 ${result.total.toLocaleString("ko-KR")}건을 수집했습니다. 재무 보유 ${result.withFinancials}/${result.memberCount}개 기업으로 전 기업 완료입니다.`
+              : `일괄 수집을 ${result.batches}회 반복해 ${result.attempted}개 기업 재무 ${result.total.toLocaleString("ko-KR")}건을 수집했습니다. 재무 보유 ${result.withFinancials}/${result.memberCount}개 기업, ${args.refreshAll ? "재수집" : "미수집"} ${result.remaining}개 기업이 남았습니다. 다시 실행하면 남은 기업부터 이어서 수집합니다.`,
+          };
+        }
+        const result = await collectFinancialsBatch(ctx, email, args.maxCompanies);
+        ctx.invalidateQueries();
+        const remaining = Math.max(0, result.memberCount - result.withFinancials);
+        return {
+          ok: result.failures.length === 0,
+          attempted: result.attempted,
+          batches: 1,
+          total: result.total,
+          failures: result.failures,
+          memberCount: result.memberCount,
+          withFinancials: result.withFinancials,
+          remaining,
+          complete: remaining === 0,
+          message: `${result.attempted}개 기업 재무 ${result.total.toLocaleString("ko-KR")}건을 수집했습니다. 재무 보유 ${result.withFinancials}/${result.memberCount}개 기업.`,
         };
       },
     }),

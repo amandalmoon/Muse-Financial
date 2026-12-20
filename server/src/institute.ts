@@ -383,7 +383,7 @@ export const METHODOLOGIES: MethodologyEntry[] = [
     validation: "구성 규칙 전체 공개로 재현 가능. 배당 포함 총수익률 기준임을 명시.",
     forecastEval: "요인 노출 회귀의 절편(알파)과 설명력으로 모형 적합도를 평가. 표본 외 기간 검증이 표준.",
     requiredInputs: "전 상장기업 수익률·시가총액·회계 데이터(CRSP/Compustat) 또는 공개 요인 파일",
-    have: "24개 자산 가격수익률(배당 제외)과 3개 기업 재무 보유",
+    have: "24개 자산 가격수익률(배당 제외)과 상위 500종목 재무(수집 진행 중, 커버리지 화면에서 기업 수 확인)",
     missing: "요인 수익률 파일, 전체 시장·상장폐지 포함 수익률, 배당 조정 가격",
     adopt: "공시 시차 반영, 기준점 공개, 총수익률/가격수익률 구분을 연구 D·E에 적용",
     sourceUrl: "https://mba.tuck.dartmouth.edu/pages/faculty/Ken.french/Data_Library/f-f_5_factors_2x3.html",
@@ -397,7 +397,7 @@ export const METHODOLOGIES: MethodologyEntry[] = [
     validation: "내포 프리미엄의 이후 수익률 예측력을 역사 프리미엄과 비교한 검증 제시.",
     forecastEval: "월별 내포 ERP 기록을 축적해 사후 수익률과 대조.",
     requiredInputs: "지수 배당·바이백 총액, 이익 전망, 산업 분류 재무 집계",
-    have: "3개 기업 현금흐름·주식보상·주가와 국채 수익률 보유",
+    have: "상위 500종목 현금흐름·주식보상·주가(수집 진행 중)와 국채 수익률 보유",
     missing: "지수 전체 배당·바이백, 애널리스트 이익 전망, 산업 집계",
     adopt: "가격에서 역산한 기대와 실현 성장의 괴리를 분리하는 관점을 연구 E에 적용",
     sourceUrl: "https://pages.stern.nyu.edu/~adamodar/podcasts/valspr23/session6slides.pdf",
@@ -1142,7 +1142,22 @@ async function studyD(ctx: Ctx): Promise<Study> {
 
 async function studyE(ctx: Ctx): Promise<Study> {
   const db = ctx.db<typeof schema>();
-  const tickers = ["NVDA", "AAPL", "MSFT"];
+  // Every company with stored XBRL facts is in scope; the table shows the
+  // 25 largest by market cap so it stays readable as coverage grows to
+  // the whole constituent list.
+  const [factAgg, members] = await Promise.all([
+    db
+      .select({ ticker: schema.companyFinancials.ticker, count: sql<number>`count(*)` })
+      .from(schema.companyFinancials)
+      .groupBy(schema.companyFinancials.ticker),
+    db.select().from(schema.universeMembers),
+  ]);
+  const capBySymbol = new Map(members.map((m) => [m.symbol, m.marketCap ?? -1]));
+  const storedTickers = factAgg
+    .filter((r) => Number(r.count) > 0)
+    .map((r) => r.ticker)
+    .sort((a, b) => (capBySymbol.get(b) ?? -1) - (capBySymbol.get(a) ?? -1));
+  const tickers = (storedTickers.length ? storedTickers : ["NVDA", "AAPL", "MSFT"]).slice(0, 25);
   const priceRows = await db
     .select({ symbol: schema.priceHistory.symbol, date: schema.priceHistory.date, close: schema.priceHistory.close })
     .from(schema.priceHistory)
@@ -1221,17 +1236,18 @@ async function studyE(ctx: Ctx): Promise<Study> {
       `(주가 ${price ? `${fmt(price.value)}달러, ${price.date}` : "없음"}).`,
     );
   }
+  const coverageNote = `재무 보유 ${storedTickers.length}개 기업 중 시가총액 상위 ${tickers.length}개를 표로 표시`;
   return {
     id: "E", code: "연구 E", title: "기업 성장과 시장 가치",
-    question: "NVDA·AAPL·MSFT의 성장·수익성·현금흐름은 현재 시장 가치와 어떤 관계인가?",
+    question: "재무 보유 기업들의 성장·수익성·현금흐름은 현재 시장 가치와 어떤 관계인가?",
     priorResearch: [
       { label: "Damodaran 내포 프리미엄·가치평가 데이터", url: "https://pages.stern.nyu.edu/~adamodar/podcasts/valspr23/session6slides.pdf" },
       { label: "Kenneth French 수익성·투자 요인 구성", url: "https://mba.tuck.dartmouth.edu/pages/faculty/Ken.french/Data_Library/f-f_5_factors_2x3.html" },
     ],
     method: "SEC Company Facts 정규화 재무(개념 연결·충돌 검사 적용)의 연간 이력으로 성장률·마진·FCF(영업현금흐름−자본적 지출)·ROE·부채비율·주식보상 비중을 계산. 시장 가치는 최신 종가×유통주식 수, 배수는 최신 연간 매출·희석 EPS 기준. 회계연도와 달력연도를 구분하고 제출일 기준 최신 공시를 사용.",
-    sample: "3개 기업, 연간 재무 이력과 최신 종가",
+    sample: `${coverageNote}, 연간 재무 이력과 최신 종가`,
     verdict: findings[0] ?? "데이터 부족",
-    findings,
+    findings: [`${coverageNote}합니다. 아래는 시가총액 상위 기업의 개별 수치입니다.`, ...findings.slice(0, 5)],
     tables: [{
       title: "성장·수익성·현금흐름·가치평가",
       columns: ["기업", "연간 매출", "매출 CAGR 5년/10년", "마진 총/영업/순", "FCF (매출 대비)", "ROE", "부채/자본", "주식보상/매출", "희석주식 5년 변화", "시가총액", "P/S", "P/E", "FCF 수익률"],
@@ -1241,9 +1257,9 @@ async function studyE(ctx: Ctx): Promise<Study> {
     charts: [],
     diagnostics: [
       { check: "XBRL 개념 충돌", result: "검사 적용", detail: "정규화 단계에서 후보 개념 충돌·수정 공시를 표시하며 충돌 수치는 자동 병합하지 않음." },
-      { check: "회계연도 차이", result: "명시", detail: "NVDA·AAPL은 비달력 회계연도. 기업 간 같은 '최신 연간'이라도 기간말이 다름을 표에 표기." },
+      { check: "회계연도 차이", result: "명시", detail: "비달력 회계연도 기업이 섞여 있어 기업 간 같은 '최신 연간'이라도 기간말이 다름을 표에 표기." },
       { check: "가치평가 해석", result: "주의", detail: "배수는 성장 기대를 내포한 가격이며 저평가/고평가 단정 근거가 아님. 내포 성장 역산은 별도 모형 필요." },
-      { check: "생존자 편향", result: "존재", detail: "성공한 3개 기업만 분석. 산업 전체로 일반화 금지." },
+      { check: "생존자 편향", result: "존재", detail: `현재 구성종목 중 재무 보유 ${storedTickers.length}개 기업 기준. 상장폐지·지수 제외 기업이 빠져 산업 전체로 일반화 금지.` },
     ],
     limitations: ["애널리스트 전망·지수 배당 데이터가 없어 내포 ERP 역산 불가", "사업부별 수치는 Company Facts 연결 기준에 포함되지 않음"],
     missingInputs: ["산업별 배수·베타(Damodaran)", "이익 전망 컨센서스"],
@@ -1497,7 +1513,11 @@ async function fingerprint(ctx: Ctx): Promise<string> {
     count: sql<number>`count(*)`, maxFetched: sql<number>`max(${schema.indicatorObservations.fetchedAt})`,
   }).from(schema.indicatorObservations);
   const prices = await db.select({ count: sql<number>`count(*)` }).from(schema.priceHistory);
-  return `${Number(obs[0]?.count ?? 0)}:${Number(obs[0]?.maxFetched ?? 0)}:${Number(prices[0]?.count ?? 0)}`;
+  const fins = await db.select({
+    count: sql<number>`count(*)`,
+    tickers: sql<number>`count(distinct ${schema.companyFinancials.ticker})`,
+  }).from(schema.companyFinancials);
+  return `${Number(obs[0]?.count ?? 0)}:${Number(obs[0]?.maxFetched ?? 0)}:${Number(prices[0]?.count ?? 0)}:${Number(fins[0]?.count ?? 0)}:${Number(fins[0]?.tickers ?? 0)}`;
 }
 
 async function generateWorkspace(ctx: Ctx): Promise<Workspace> {
@@ -1517,7 +1537,7 @@ async function generateWorkspace(ctx: Ctx): Promise<Workspace> {
     studies,
     validationChecks: [
       { check: "미래 정보 참조 편향", status: "통제·명시", detail: "합성지수는 확장창 표준화, 표본 외 평가는 purge 구간 적용, 분석 도구는 기준일(asOf) 이후 관측을 구조적으로 제외하고 빈티지 보유 시리즈는 당시 값을 사용한다. 빈티지 미보유 시리즈의 수정 이력은 각 연구에 명시." },
-      { check: "생존자 편향", status: "존재·명시", detail: "24개 자산과 3개 기업은 현재 표본. 상장폐지 데이터가 없어 과거 구조·성과가 과대평가될 수 있음을 연구 D·E에 명시." },
+      { check: "생존자 편향", status: "존재·명시", detail: "24개 자산과 현재 구성종목 재무는 현재 표본. 상장폐지 데이터가 없어 과거 구조·성과가 과대평가될 수 있음을 연구 D·E에 명시." },
       { check: "허위 회귀(비정상 시계열)", status: "통제", detail: "수준이 아닌 변화율·연율·스프레드로 변환해 회귀. 변환식은 각 연구 방법에 선언." },
       { check: "자기상관", status: "조정", detail: "중첩 구간 회귀는 Newey–West, AR 잔차는 DW로 점검." },
       { check: "구조 변화", status: "점검", detail: "부분 표본 상관·계수 비교를 병기하고 차이가 크면 결론을 제한." },

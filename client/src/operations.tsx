@@ -31,7 +31,13 @@ function fmtNext(value: string): string {
 
 function JobRow({ job, setNotice }: { job: Job; setNotice: (m: string) => void }) {
   const queryClient = useQueryClient();
-  const invalidate = () => queryClient.invalidateQueries();
+  // Stage 4: a job toggle/run only invalidates operations + diagnosis.
+  // Other screens refetch on mount (staleTime 0), so a blanket
+  // invalidateQueries() here just re-ran every mounted query.
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ["operations"] });
+    void queryClient.invalidateQueries({ queryKey: ["system-optimization"] });
+  };
   const toggle = useMutation({
     mutationFn: (enabled: boolean) =>
       api.setOperationJobEnabled({

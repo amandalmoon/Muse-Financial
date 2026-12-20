@@ -10,6 +10,7 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { fmtKstFull } from "./lib";
 import { EmptyState, SectionTitle } from "./components";
+import { EmpiricalSection } from "./empirical";
 
 const FIELDS = actionFields<typeof Actions>();
 type Workspace = ApiResponse<typeof api, "getIntelligenceWorkspace">;
@@ -796,6 +797,7 @@ function BenchmarkView({ data, setNotice }: { data: Workspace; setNotice: (m: st
         </button>
       </form>
       {formError && <p className="mt-3 text-sm font-semibold text-[var(--bad)]" role="alert">{formError}</p>}
+      <EmpiricalSection setNotice={setNotice} />
     </div>
   );
 }

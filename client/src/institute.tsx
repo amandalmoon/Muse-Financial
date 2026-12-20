@@ -9,6 +9,7 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { fmtKstFull } from "./lib";
 import { EmptyState, MultiSeriesChart, SectionTitle } from "./components";
+import { MarketImpact } from "./impact";
 import { IntelligenceSection } from "./intelligence";
 import { AgentView } from "./agent";
 
@@ -88,6 +89,27 @@ function StudyView({ study }: { study: Study }) {
       <ul className="mt-3 list-disc space-y-1.5 pl-5 text-sm leading-relaxed">
         {study.findings.map((f) => <li key={f}>{f}</li>)}
       </ul>
+      <MarketImpact
+        title={`${study.code} 연구 결과가 시장에 의미하는 바`}
+        items={[
+          {
+            label: "적용 경로",
+            text: `이 결과는 표본(${study.sample}) 안에서 확인된 관계입니다. 시장에 적용하려면 그 관계가 할인율·이익 기대·위험 프리미엄·유동성 중 어느 경로로 전달되는지를 특정해야 하며, 경로가 특정되지 않은 통계적 관계만으로 포지션을 정하면 표본 밖 국면에서 깨질 수 있습니다. 관계가 표본 밖에서도 유지된다면, 같은 조건이 다시 나타날 때 시장 반응의 방향과 크기를 가늠하는 기준이 됩니다.`,
+          },
+          study.limitations.length > 0 || study.missingInputs.length > 0
+            ? {
+                label: "반대 시나리오·한계",
+                text: `${study.limitations[0] ?? ""}${study.missingInputs.length > 0 ? ` 부족 입력(${study.missingInputs.join(", ")})이 채워지면 결론이 바뀔 수 있습니다.` : ""} 한계가 해소되기 전에는 이 결과를 확정된 시장 법칙이 아니라 조건부 가설로 취급해야 합니다.`,
+              }
+            : null,
+          study.diagnostics.length > 0
+            ? {
+                label: `통계 진단 ${study.diagnostics.length}건`,
+                text: "진단에서 문제가 지적된 항목이 있으면 효과 크기를 그대로 시장에 외삽하지 말고, 진단이 통과한 범위 안에서만 해석해야 합니다. 아래 진단 세부와 함께 읽으세요.",
+              }
+            : null,
+        ]}
+      />
       {study.charts.map((chart) => (
         <div key={chart.title} className="mt-4">
           <MultiSeriesChart
@@ -276,6 +298,22 @@ function Ledger({ data, setNotice }: { data: Workspace; setNotice: (m: string) =
           {summary.evaluated > 0 && ` · MAE ${summary.mae?.toFixed(3)} · RMSE ${summary.rmse?.toFixed(3)} · 편향 ${summary.bias?.toFixed(3)}`}
           . 예측값·생성 시각·데이터 빈티지는 고정되며 실제값은 한 번만 기록할 수 있습니다.
         </p>
+        {summary.evaluated > 0 && summary.bias !== null && summary.mae !== null && (
+          <MarketImpact
+            title="전망 평가 결과의 시장 영향"
+            items={[
+              {
+                label: `편향 ${summary.bias >= 0 ? "+" : ""}${summary.bias.toFixed(3)} · MAE ${summary.mae.toFixed(3)} (평가 ${summary.evaluated}건)`,
+                text: summary.bias > 0
+                  ? "실제값이 예측보다 높게 나온 경향(과소 예측)이 있습니다. 이런 전망을 시장 판단에 쓰면 금리·이익 기대를 실제보다 낮게 잡을 수 있어, 편향만큼 보정하거나 전망의 가중치를 낮춰야 합니다."
+                  : summary.bias < 0
+                    ? "실제값이 예측보다 낮게 나온 경향(과대 예측)이 있습니다. 이런 전망을 시장 판단에 쓰면 기대를 실제보다 높게 잡아 발표 시점 실망 매물이 커질 수 있어, 편향만큼 보정하거나 가중치를 낮춰야 합니다."
+                    : "평균 오차가 0에 가까워 체계적 편향은 보이지 않습니다. 다만 MAE만큼의 개별 오차는 남아 있어 단일 전망에 크게 베팅하는 것은 위험합니다.",
+              },
+            ]}
+            caution="평가 건수가 적으면 편향·MAE 자체가 표본 오차를 포함합니다. 건수가 쌓이기 전에는 전망 품질의 확정 판정이 아니라 잠정 신호로 읽으세요."
+          />
+        )}
         {data.forecasts.length === 0 ? (
           <EmptyState>아직 기록된 전망이 없습니다. 아래에서 첫 전망을 고정하세요.</EmptyState>
         ) : (
@@ -428,6 +466,9 @@ export function InstituteView({ setNotice }: { setNotice: (m: string) => void })
           {run.isPending ? "계산 중…" : "엔진 다시 실행"}
         </button>
       </div>
+      <p className="mt-3 border border-[var(--border-strong)] bg-[var(--surface-alt)] px-3 py-2 text-sm leading-relaxed" role="status">
+        <strong>동결 상태</strong> · 연구 층은 신규 확장을 멈추고 기록을 보존합니다. 핵심 모니터(뉴스·시장·지표·정치·기업·일정)와 분리돼 이 화면을 열 때만 불러오며, 엔진 재실행과 실험은 명시적으로 실행할 때만 수행됩니다. 파일럿 누락 셀 등 미측정 항목은 미측정으로 유지됩니다.
+      </p>
       {ws.stale && (
         <p className="mt-3 border border-[var(--warn)] bg-[var(--warn-bg)] px-3 py-2 text-sm leading-relaxed" role="status">
           실행 이후 저장 데이터가 바뀌었습니다. 아래 결과는 실행 시점 스냅샷이며, 최신 데이터로 보려면 엔진을 다시 실행하세요.

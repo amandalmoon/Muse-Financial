@@ -722,8 +722,25 @@ async function loadResearchData(ctx: Ctx): Promise<ResearchData> {
     list.push(row);
     newsSources.set(row.eventId, list);
   }
+  // Financials cover every constituent collected so far; the workspace
+  // loads the 25 largest by market cap (plus NVDA for the worked example
+  // below) so report generation stays bounded as coverage grows.
+  const [factAgg, members] = await Promise.all([
+    db
+      .select({ ticker: schema.companyFinancials.ticker, count: sql<number>`count(*)` })
+      .from(schema.companyFinancials)
+      .groupBy(schema.companyFinancials.ticker),
+    db.select().from(schema.universeMembers),
+  ]);
+  const capBySymbol = new Map(members.map((m) => [m.symbol, m.marketCap ?? -1]));
+  const storedTickers = factAgg
+    .filter((r) => Number(r.count) > 0)
+    .map((r) => r.ticker)
+    .sort((a, b) => (capBySymbol.get(b) ?? -1) - (capBySymbol.get(a) ?? -1));
+  const financialTickers = [...new Set([...storedTickers.slice(0, 25), "NVDA"])]
+    .filter((t) => storedTickers.includes(t));
   const financials = new Map<string, Awaited<ReturnType<typeof loadNormalizedFinancials>>>();
-  for (const ticker of ["AAPL", "NVDA", "MSFT"]) {
+  for (const ticker of financialTickers.length ? financialTickers : ["AAPL", "NVDA", "MSFT"]) {
     financials.set(ticker, await loadNormalizedFinancials(ctx, ticker));
   }
   const countRow = counts[0];
@@ -1555,7 +1572,7 @@ const DOMAIN_SPECS: DomainSpec[] = [
       const orders = latestValue(data, "fred:DGORDER");
       const profits = latestValue(data, "fred:CP");
       const nvda = data.financials.get("NVDA")?.metrics.find((m) => m.id === "revenue")?.latestQuarter;
-      return `산업생산 전년 대비 ${fmtSigned(indpro, 1, "%")}, 내구재 수주 ${fmtSigned(orders, 1, "%")}, 세후 기업이익 ${fmtSigned(profits, 1, "%")}입니다. 다만 AAPL·NVDA·MSFT 재무는 대형 기술기업 표본이라 경제 전체 기업활동으로 일반화하지 않습니다. 예컨대 NVDA 최신 분기 매출은 ${nvda ? `${fmt(nvda.value / 1e9, 1)}십억 달러(${nvda.periodEnd})` : "확인 불가"}이지만, 이는 AI 투자 사이클의 한 단면입니다.`;
+      return `산업생산 전년 대비 ${fmtSigned(indpro, 1, "%")}, 내구재 수주 ${fmtSigned(orders, 1, "%")}, 세후 기업이익 ${fmtSigned(profits, 1, "%")}입니다. 다만 기업 재무는 현재 구성종목 표본이라 경제 전체 기업활동으로 일반화하지 않습니다. 예컨대 NVDA 최신 분기 매출은 ${nvda ? `${fmt(nvda.value / 1e9, 1)}십억 달러(${nvda.periodEnd})` : "확인 불가"}이지만, 이는 AI 투자 사이클의 한 단면입니다.`;
     },
     disagreement: () =>
       "대형 기술기업 실적 강세와 제조업·소기업 활동 약세는 동시에 성립할 수 있습니다. 기업이익 총계와 상장기업 표본, 수주와 실제 출하를 구분합니다.",
@@ -2804,7 +2821,7 @@ function buildAudit(
     "overgeneralization",
     "과도한 일반화 점검",
     "warn",
-    "AAPL·NVDA·MSFT 재무와 대형 ETF는 경제 전체·전체 상장기업을 대표하지 않습니다. 보고서에 표본 한계를 명시했습니다.",
+    "현재 구성종목 재무와 대형 ETF는 경제 전체·전체 상장기업을 대표하지 않습니다. 보고서에 표본 한계를 명시했습니다.",
     "기업 breadth, 소기업, 가계 분포 데이터가 필요합니다.",
   );
 
