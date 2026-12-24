@@ -12,7 +12,7 @@ import {
   factorLongShortStats, impliedVolPct, quintileFormation, rebalanceTrades,
   screenerRatios, surpriseZScore,
 } from "../server/src/finance-math";
-import { regression, riskStats } from "../server/src/practitioner";
+import { regression, riskStats } from "../server/src/practitioner-math";
 import { bandCheck, gateFrom, SCREENER_BANDS, type Band } from "../server/src/plausibility";
 
 let failures = 0;

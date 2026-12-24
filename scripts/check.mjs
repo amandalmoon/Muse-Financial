@@ -2,7 +2,7 @@
 // Guards the invariants the 2026-12-17 full audit found broken:
 // Korean html lang/title, zoom allowed, no external font requests,
 // no API keys in source, coverage definition documented in code.
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -639,6 +639,31 @@ check("P1 run ownership verified before ingest writes",
 check("P1 stability test wired into gate",
   packageJson.scripts?.["p1-stability-check"] === "bun scripts/p1-stability-check.ts"
   && (packageJson.scripts?.["build:gate"] ?? "").includes("p1-stability-check"));
+
+// Windows checkout gate (2026-12-25): a plain GitHub checkout has no
+// Muse-only @hatch/space-sdk (/opt/hatch path in package.json), so
+// the gate's formula/routing checks must import only SDK-free real
+// modules, and stale pre-research-layer root duplicates (which the
+// snapshot push could not delete) must not reappear in the tree.
+check("no stale root research duplicates",
+  ["agent", "empirical", "institute", "intelligence", "optimization"]
+    .every((name) =>
+      !existsSync(join(root, "server", "src", `${name}.ts`))
+      && !existsSync(join(root, "client", "src", `${name}.tsx`))));
+const formulaCheckSrc = readFileSync(
+  join(root, "scripts", "formula-check.ts"), "utf8");
+const sdkFreeGateModules = [
+  "server/src/contribution.ts", "server/src/optimizer.ts",
+  "server/src/finance-math.ts", "server/src/practitioner-math.ts",
+  "server/src/plausibility.ts", "server/src/idempotency.ts",
+  "client/src/routing.ts",
+];
+check("gate formula modules are SDK-free",
+  !formulaCheckSrc.includes('from "../server/src/practitioner"')
+  && sdkFreeGateModules.every((rel) =>
+    !/from "@hatch\/space-sdk"/.test(
+      readFileSync(join(root, ...rel.split("/")), "utf8")
+        .replace(/import type[^;]*;/g, ""))));
 
 if (failures > 0) {
   console.error(`${failures} check(s) failed`);

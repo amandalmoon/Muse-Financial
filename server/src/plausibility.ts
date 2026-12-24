@@ -58,7 +58,7 @@
 //   stale/missing basis cautions. Fresh extreme moves only caution
 //   above 200% (unadjusted splits), because real small-cap moves
 //   above 50% do happen.
-import { z } from "@hatch/space-sdk";
+import { z } from "zod";
 
 export type GateStatus = "ok" | "caution" | "quarantined";
 

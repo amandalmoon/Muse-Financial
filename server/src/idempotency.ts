@@ -32,7 +32,8 @@
 //   status="completed" with a null owner and replay as before.
 // Records are pruned after 30 days on write (never in-progress ones).
 
-import { z, type Ctx } from "@hatch/space-sdk";
+import { z } from "zod";
+import type { Ctx } from "@hatch/space-sdk";
 import { and, eq, lt, ne, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
