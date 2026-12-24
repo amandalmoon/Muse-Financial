@@ -74,7 +74,9 @@ export async function pruneObservabilityLogs(ctx: Ctx): Promise<PruneResult> {
         DELETE FROM operation_runs
         WHERE started_at < ${cutoff} AND status != 'running'`);
     } else if (policy.table === "idempotency_records") {
-      await db.run(sql`DELETE FROM idempotency_records WHERE created_at < ${cutoff}`);
+      // Never prune a live claim: deleting it would let a concurrent
+      // same-key request claim and execute the body a second time.
+      await db.run(sql`DELETE FROM idempotency_records WHERE created_at < ${cutoff} AND status != 'in_progress'`);
     }
     const remaining = await countRows(ctx, policy.table);
     deleted.push({

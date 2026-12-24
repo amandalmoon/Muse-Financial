@@ -37,7 +37,7 @@
 // deletes stored rows; freshness is shown with stale badges against
 // each source's publication cadence.
 import { defineAction, z, type Ctx } from "@hatch/space-sdk";
-import { desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import { invalidate } from "./invalidate";
 import { idempotencyKeySchema, withIdempotency } from "./idempotency";
@@ -1410,6 +1410,17 @@ export function createFreeDataActions(deps: {
             });
             continue;
           }
+          // Ownership re-check before each source writes data: if
+          // this execution's lease expired and another took over,
+          // stop instead of writing over the new owner's collection.
+          const leaseRow = await readJobState(ctx, "free-data");
+          if (leaseRow?.leaseOwner !== leaseOwner) {
+            steps.push({
+              source, ok: false, skipped: true, complete: false,
+              detailKo: "리스가 만료돼 다른 실행이 이어받아 이 실행은 중단 (데이터 쓰기 없음)",
+            });
+            continue;
+          }
           await heartbeatJob(ctx, "free-data", leaseOwner, FREE_DATA_LEASE_TTL_MS);
           try {
             const result = await (runners[source] as () => Promise<CollectResult>)();
@@ -1444,11 +1455,19 @@ export function createFreeDataActions(deps: {
             ? failed.map((s) => `${s.source}: ${s.detailKo}`).join(" | ").slice(0, 500)
             : null,
           detailJson: JSON.stringify(steps).slice(0, 8000),
-        }).where(eq(schema.operationRuns.id, runId));
+        }).where(and(
+          eq(schema.operationRuns.id, runId),
+          eq(schema.operationRuns.status, "running"),
+        ));
         if (ran.length > 0 && failed.length < ran.length) {
+          // Only the lease owner moves last-success; a superseded
+          // execution leaves the new owner's state untouched.
           await db.update(schema.operationJobState)
             .set({ lastSuccessAt: new Date(), updatedAt: new Date() })
-            .where(eq(schema.operationJobState.jobKey, "free-data"));
+            .where(and(
+              eq(schema.operationJobState.jobKey, "free-data"),
+              eq(schema.operationJobState.leaseOwner, leaseOwner),
+            ));
         }
         await releaseJobLease(ctx, "free-data", leaseOwner);
         invalidate(ctx, "freedata", "operations", "dashboard");

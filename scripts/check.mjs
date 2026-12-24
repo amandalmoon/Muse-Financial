@@ -3,34 +3,42 @@
 // Korean html lang/title, zoom allowed, no external font requests,
 // no API keys in source, coverage definition documented in code.
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const root = new URL("..", import.meta.url).pathname;
+// fileURLToPath (not URL.pathname) so Windows drive letters and
+// percent-encoded characters in the checkout path resolve correctly.
+const root = fileURLToPath(new URL("..", import.meta.url));
+// Walked paths use the platform separator (backslashes on Windows);
+// normalize to a POSIX-style root-relative path before matching on
+// directory names, so checks behave identically on every platform.
+const relPosix = (p) => relative(root, p).split(sep).join("/");
+const isResearchLayer = (p) => relPosix(p).split("/").includes("research-layer");
 let failures = 0;
 const check = (name, ok) => {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}`);
   if (!ok) failures += 1;
 };
 
-const indexHtml = readFileSync(join(root, "client/index.html"), "utf8");
+const indexHtml = readFileSync(join(root, "client", "index.html"), "utf8");
 check("index.html lang=ko", indexHtml.includes('lang="ko"'));
 check("index.html title is Financial Monitor", indexHtml.includes("<title>Financial Monitor</title>"));
 check("index.html allows zoom", !indexHtml.includes("user-scalable=no"));
 
-const theme = readFileSync(join(root, "client/src/theme.css"), "utf8");
+const theme = readFileSync(join(root, "client", "src", "theme.css"), "utf8");
 check("theme.css has no external @import url", !/@import\s+url\(/.test(theme));
 
 const walk = (dir) => readdirSync(dir).flatMap((name) => {
   const path = join(dir, name);
   return statSync(path).isDirectory() ? walk(path) : [path];
 });
-const sources = [...walk(join(root, "server/src")), ...walk(join(root, "client/src"))]
+const sources = [...walk(join(root, "server", "src")), ...walk(join(root, "client", "src"))]
   .filter((p) => /\.(ts|tsx)$/.test(p));
 // P2-3: the frozen research layer is excluded from the core gate's
 // source scans; scripts/check-research.mjs validates its invariants
 // separately (bun run check:research). Catalog completeness below
 // still walks every server file so no action escapes classification.
-const coreSources = sources.filter((p) => !p.includes("/research-layer/"));
+const coreSources = sources.filter((p) => !isResearchLayer(p));
 const allSource = coreSources.map((p) => readFileSync(p, "utf8")).join("\n");
 check("no api_key/token literals with values in source",
   !/(api_key|apikey|token)\s*[:=]\s*["'][A-Za-z0-9_-]{16,}["']/.test(allSource));
@@ -66,11 +74,11 @@ check("price upserts key on source",
 // action-catalog.ts; a new defineAction without a catalog entry (or
 // a stale entry) fails the build instead of silently joining the
 // flat read/write/collect/ingest/research surface.
-const serverSources = walk(join(root, "server/src")).filter((p) => p.endsWith(".ts"));
+const serverSources = walk(join(root, "server", "src")).filter((p) => p.endsWith(".ts"));
 const actionNames = new Set(serverSources.flatMap((p) =>
   [...readFileSync(p, "utf8").matchAll(/^\s+([a-z][A-Za-z0-9]*): defineAction/gm)]
     .map((m) => m[1])));
-const catalogSource = readFileSync(join(root, "server/src/action-catalog.ts"), "utf8");
+const catalogSource = readFileSync(join(root, "server", "src", "action-catalog.ts"), "utf8");
 const catalogNames = new Set([...catalogSource.matchAll(
   /^  ([a-z][A-Za-z0-9]*): (?:read|write|collect|expensiveCollect|base64Ingest|structuredIngest|destructive|research|expensiveResearch)\(/gm)]
   .map((m) => m[1]));
@@ -85,7 +93,7 @@ check("destructive deletes require confirm",
 // in step: every FK clause and at least the enum/range CHECKs are in
 // the migration, and the schema declares the same references.
 const migration29 = readFileSync(
-  join(root, "drizzle/0029_p1_2_fk_check_constraints.sql"), "utf8");
+  join(root, "drizzle", "0029_p1_2_fk_check_constraints.sql"), "utf8");
 check("P1-2 migration carries FK and CHECK constraints",
   (migration29.match(/FOREIGN KEY/g) ?? []).length >= 14
   && (migration29.match(/CHECK \(/g) ?? []).length >= 55
@@ -102,7 +110,7 @@ check("base64 ingest accepts checksum and idempotency key",
 // exist; clients must not go back to downloading the whole coverage
 // list (bare getFinancialCoverage({}) / getScreener({}) calls).
 const migration30 = readFileSync(
-  join(root, "drizzle/0030_p1_3_analysis_snapshot_cache.sql"), "utf8");
+  join(root, "drizzle", "0030_p1_3_analysis_snapshot_cache.sql"), "utf8");
 check("P1-3 snapshot cache table migration",
   migration30.includes("CREATE TABLE analysis_snapshots"));
 check("P1-3 screener and coverage are paginated",
@@ -152,12 +160,12 @@ check("shell restore decided before first paint",
 // calendar/13F-manager catalogs live as data under server/src/catalog/
 // (adding an entry is a data edit there); providers/freedata must not
 // re-inline definitions, and catalog keys stay unique.
-const catalogSeries = readFileSync(join(root, "server/src/catalog/series.ts"), "utf8");
-const catalogInstruments = readFileSync(join(root, "server/src/catalog/instruments.ts"), "utf8");
-const catalogCalendar = readFileSync(join(root, "server/src/catalog/calendar.ts"), "utf8");
-const catalogManagers = readFileSync(join(root, "server/src/catalog/managers13f.ts"), "utf8");
-const providersSrc = readFileSync(join(root, "server/src/providers.ts"), "utf8");
-const freedataSrc = readFileSync(join(root, "server/src/freedata.ts"), "utf8");
+const catalogSeries = readFileSync(join(root, "server", "src", "catalog", "series.ts"), "utf8");
+const catalogInstruments = readFileSync(join(root, "server", "src", "catalog", "instruments.ts"), "utf8");
+const catalogCalendar = readFileSync(join(root, "server", "src", "catalog", "calendar.ts"), "utf8");
+const catalogManagers = readFileSync(join(root, "server", "src", "catalog", "managers13f.ts"), "utf8");
+const providersSrc = readFileSync(join(root, "server", "src", "providers.ts"), "utf8");
+const freedataSrc = readFileSync(join(root, "server", "src", "freedata.ts"), "utf8");
 check("P2-1 catalogs are data modules",
   catalogSeries.includes("export const SERIES_CATALOG")
   && catalogInstruments.includes("export const INSTRUMENTS")
@@ -194,7 +202,7 @@ check("formula/routing checks are package scripts",
 check("every build entry point runs the gate",
   (packageJson.scripts?.build ?? "").startsWith("bun run build:gate")
   && (packageJson.scripts?.["build:server"] ?? "").startsWith("bun run build:gate")
-  && readFileSync(join(root, "client/build.mjs"), "utf8")
+  && readFileSync(join(root, "client", "build.mjs"), "utf8")
     .includes("scripts/formula-check.ts"));
 check("snapshot persistence is reported, not swallowed",
   allSource.includes("persisted: snap.persisted")
@@ -214,7 +222,7 @@ check("dashboard snapshot + segment timing wired",
   && allSource.includes("dashboardTimingSchema")
   && allSource.includes("fromSnapshot: snap.fromCache"));
 check("indicator summaries use per-series indexed limit",
-  readFileSync(join(root, "server/src/dashboard-data.ts"), "utf8")
+  readFileSync(join(root, "server", "src", "dashboard-data.ts"), "utf8")
     .includes("ORDER BY period_date DESC LIMIT ${obsLimit}"));
 check("polls stop while page hidden",
   // dashboard + alerts + operations in core source; the frozen
@@ -237,7 +245,9 @@ const LINE_BUDGETS = {
   "client/src/design.tsx": 2325,
 };
 for (const [file, budget] of Object.entries(LINE_BUDGETS)) {
-  const lines = readFileSync(join(root, file), "utf8").split("\n").length;
+  // LINE_BUDGETS keys stay POSIX-style for display; split before
+  // joining so the actual file access is platform-independent.
+  const lines = readFileSync(join(root, ...file.split("/")), "utf8").split("\n").length;
   check(`giant-file budget ${file} (${lines}/${budget})`, lines <= budget);
 }
 
@@ -247,7 +257,7 @@ for (const [file, budget] of Object.entries(LINE_BUDGETS)) {
 // name match stays a candidate (never fills cusip or holdings
 // security_id), and list refreshes keep syncing new symbols.
 const migration31 = readFileSync(
-  join(root, "drizzle/0031_p2_2b_security_master.sql"), "utf8");
+  join(root, "drizzle", "0031_p2_2b_security_master.sql"), "utf8");
 check("P2-2b security master migration",
   migration31.includes("CREATE TABLE securities")
   && migration31.includes("CREATE TABLE security_tickers")
@@ -269,7 +279,7 @@ check("P2-2b name match stays candidate",
 // into list refresh and grade recomputation; the baseline is never
 // backdated (earlier intervals stay "시점 정보 없음").
 const migration32 = readFileSync(
-  join(root, "drizzle/0032_p2_2c_grade_universe_history.sql"), "utf8");
+  join(root, "drizzle", "0032_p2_2c_grade_universe_history.sql"), "utf8");
 check("P2-2c history migration",
   migration32.includes("CREATE TABLE grade_history")
   && migration32.includes("CREATE TABLE universe_history")
@@ -292,13 +302,13 @@ check("P2-2c baseline honesty (no backfill)",
 // instead of filling them, and read prices through the canonical
 // view. Dropping any of these reopens lookahead silently.
 const migration33 = readFileSync(
-  join(root, "drizzle/0033_p2_2d_consensus_security_link.sql"), "utf8");
+  join(root, "drizzle", "0033_p2_2d_consensus_security_link.sql"), "utf8");
 check("P2-2d consensus security link migration",
   migration33.includes("ALTER TABLE consensus_snapshots ADD COLUMN security_id")
   && migration33.includes("consensus_snapshots_symbol_as_of_idx")
   && !/ALTER TABLE (price_history|company_financials)/.test(migration33));
 const pointInTimeSrc = readFileSync(
-  join(root, "server/src/point-in-time.ts"), "utf8");
+  join(root, "server", "src", "point-in-time.ts"), "utf8");
 check("P2-2d as-of contract filters stay in place",
   pointInTimeSrc.includes("getPointInTime")
   && pointInTimeSrc.includes("fact.filed <= asOfDate")
@@ -319,13 +329,13 @@ check("P2-2d consensus sync stamps security_id",
 // name-matched symbol, and accumulates through the daily free-data
 // source as well as the explicit collect action.
 const migration34 = readFileSync(
-  join(root, "drizzle/0034_p2_2e_cusip_ftd_observations.sql"), "utf8");
+  join(root, "drizzle", "0034_p2_2e_cusip_ftd_observations.sql"), "utf8");
 check("P2-2e CUSIP observation migration",
   migration34.includes("CREATE TABLE cusip_symbol_observations")
   && migration34.includes("institutional_holdings_cusip_idx")
   && !/ALTER TABLE (price_history|company_financials)/.test(migration34)
   && !/DROP|DELETE FROM/.test(migration34));
-const cusipSrc = readFileSync(join(root, "server/src/cusip-links.ts"), "utf8");
+const cusipSrc = readFileSync(join(root, "server", "src", "cusip-links.ts"), "utf8");
 check("P2-2e confirmation rule stays mutual-latest 1:1",
   cusipSrc.includes("classifyObservations")
   && cusipSrc.includes("PLACEHOLDER_SYMBOL")
@@ -357,12 +367,12 @@ check("P2-3 core never imports frozen internals",
     && !/import\(["']\.\/(institute|intelligence|agent|empirical)["']\)/.test(line)));
 const boundaryImporters = coreImportLines
   .filter(({ line }) => /research-layer["']/.test(line))
-  .map(({ path }) => path.split("/").slice(-2).join("/"));
+  .map(({ path }) => relPosix(path).split("/").slice(-2).join("/"));
 check("P2-3 boundary entry imported only by composition roots",
   boundaryImporters.length === 2
   && boundaryImporters.includes("src/actions.ts")
   && boundaryImporters.includes("src/design.tsx"));
-const frozenSources = sources.filter((p) => p.includes("/research-layer/"));
+const frozenSources = sources.filter((p) => isResearchLayer(p));
 const frozenSource = frozenSources
   .map((p) => readFileSync(p, "utf8")).join("\n");
 check("P2-3 frozen layer does not import core composition",
@@ -381,14 +391,14 @@ check("P2-3 manifest and status action wired",
 // wraps every api call with the report actions excluded; client
 // errors are reported from the boundary and window handlers.
 const migration35 = readFileSync(
-  join(root, "drizzle/0035_p2_4_observability_recovery.sql"), "utf8");
+  join(root, "drizzle", "0035_p2_4_observability_recovery.sql"), "utf8");
 check("P2-4 observability migration",
   migration35.includes("CREATE TABLE action_telemetry")
   && migration35.includes("CREATE TABLE client_error_reports")
   && migration35.includes("CREATE TABLE restore_drills")
   && !/ALTER TABLE|DROP/.test(migration35));
 const observabilitySrc = readFileSync(
-  join(root, "server/src/observability.ts"), "utf8");
+  join(root, "server", "src", "observability.ts"), "utf8");
 check("P2-4 retention prunes log tables only",
   observabilitySrc.includes("RETENTION_POLICY")
   && observabilitySrc.includes("pruneObservabilityLogs")
@@ -407,7 +417,7 @@ check("P2-4 telemetry and error reporting wired",
 // hide, weekly success at snapshot time, freedata gate single
 // source, consensus sync riding the earnings ingest.
 const migration36 = readFileSync(
-  join(root, "drizzle/0036_ops_verification_runs.sql"), "utf8");
+  join(root, "drizzle", "0036_ops_verification_runs.sql"), "utf8");
 check("ops verification migration",
   migration36.includes("CREATE TABLE ops_verification_runs")
   && migration36.includes("action_telemetry ADD COLUMN source"));
@@ -476,7 +486,7 @@ check("consensus sync rides earnings ingest",
 // re-verification, canonical last-success shared by screen/alerts/
 // verification, coverage-audit key classification.
 const migration37 = readFileSync(
-  join(root, "drizzle/0037_ops_verification_restore_drill_trigger.sql"), "utf8");
+  join(root, "drizzle", "0037_ops_verification_restore_drill_trigger.sql"), "utf8");
 check("stage1 completeness matrix wired",
   allSource.includes("getCompletenessMatrix: read(")
   && allSource.includes("완결성 매트릭스 (도메인 × 등급)")
@@ -515,7 +525,7 @@ check("stage2 completion rides combined collect and bootstrap",
 // with no_text honesty, and news-tag precision (generic tickers,
 // source titles/claims, rejected reviews preserved).
 const migration38 = readFileSync(
-  join(root, "drizzle/0038_stage3_linkage_deepening.sql"), "utf8");
+  join(root, "drizzle", "0038_stage3_linkage_deepening.sql"), "utf8");
 check("stage3 linkage migration",
   migration38.includes("CREATE TABLE insider_collection_state")
   && migration38.includes("CREATE TABLE consensus_collection_state")
@@ -558,7 +568,7 @@ check("stage3 verification and matrix wired",
 // refresh and shares collect, baseline never backdated, point-in-time
 // read returns the new history with no_info before recording.
 const migration39 = readFileSync(
-  join(root, "drizzle/0039_stage4_attribute_history_accumulation.sql"), "utf8");
+  join(root, "drizzle", "0039_stage4_attribute_history_accumulation.sql"), "utf8");
 check("stage4 attribute history migration",
   migration39.includes("CREATE TABLE shares_history")
   && migration39.includes("CREATE TABLE market_cap_history")
@@ -603,6 +613,32 @@ check("stage5 does not seed empty loops",
     .test(allSource)
   && allSource.includes("예시 보유는 만들지 않습니다")
   && allSource.includes("사후 전망은 만들지 않습니다"));
+
+// P1 stabilization (2026-12-25): idempotency keys are claimed
+// atomically before the body runs, ingest callbacks carry runId and
+// verify ownership before writing, multi-result runs record parts
+// of their own run only, and no callback finishes "the latest" run.
+const migration40 = readFileSync(
+  join(root, "drizzle", "0040_p1_stabilization_idempotency_run_parts.sql"), "utf8");
+check("P1 stabilization migration",
+  migration40.includes("operation_run_parts")
+  && migration40.includes("owner_token")
+  && migration40.includes("lease_expires_at")
+  && !/DROP TABLE `operation_runs`|DELETE FROM/.test(migration40));
+check("P1 idempotency claim before body",
+  allSource.includes("claimIdempotencyKey")
+  && allSource.includes("onConflictDoUpdate")
+  && allSource.includes("IDEMPOTENCY_CLAIM_TTL_MS")
+  && !allSource.includes("finishLatestOperationRun"));
+check("P1 run ownership verified before ingest writes",
+  allSource.includes("verifyRunCallback")
+  && allSource.includes("staleCallbackReason")
+  && allSource.includes("recordRunPart")
+  && allSource.includes("runId=${runId}")
+  && (allSource.match(/runId: runIdSchema/g) ?? []).length >= 8);
+check("P1 stability test wired into gate",
+  packageJson.scripts?.["p1-stability-check"] === "bun scripts/p1-stability-check.ts"
+  && (packageJson.scripts?.["build:gate"] ?? "").includes("p1-stability-check"));
 
 if (failures > 0) {
   console.error(`${failures} check(s) failed`);

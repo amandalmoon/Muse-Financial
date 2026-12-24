@@ -728,14 +728,29 @@ export const operationJobState = sqliteTable("operation_job_state", {
 // payloadHash detects key reuse with different content; resultJson is
 // replayed (flagged duplicate) instead of re-executing. Pruned after
 // 30 days by server/src/idempotency.ts.
+//
+// P1 stabilization (2026-12-25): the row is claimed atomically BEFORE
+// the handler body runs (status="in_progress" + ownerToken +
+// leaseExpiresAt), so concurrent same-key requests cannot both
+// execute. Only the claiming owner may move the row to
+// completed/failed; an expired claim may be taken over, and the stale
+// owner's late completion then matches no row. Rows written before
+// this change carry status="completed" (migration default) with a
+// null owner and replay exactly as before.
 export const idempotencyRecords = sqliteTable("idempotency_records", {
   key: text("key").primaryKey(),
   action: text("action").notNull(),
   payloadHash: text("payload_hash").notNull(),
-  resultJson: text("result_json").notNull(),
+  resultJson: text("result_json"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  status: text("status").notNull().default("completed"),
+  ownerToken: text("owner_token"),
+  leaseExpiresAt: integer("lease_expires_at", { mode: "timestamp_ms" }),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }),
 }, (table) => [
   index("idempotency_records_created_idx").on(table.createdAt),
+  check("idempotency_records_status_check",
+    sql`${table.status} IN ('in_progress', 'completed', 'failed')`),
 ]);
 
 // P1-3 recalculation snapshot cache: heavy analyses whose inputs only
@@ -770,6 +785,33 @@ export const operationRuns = sqliteTable("operation_runs", {
     check("operation_runs_status_check", sql`${table.status} IN ('running', 'succeeded', 'failed', 'blocked')`),
     check("operation_runs_trigger_check", sql`${table.trigger} IN ('auto', 'manual', 'release', 'close', 'weekly', 'bootstrap', 'ingest', 'scheduled')`),
   ]);
+
+// P1 stabilization (2026-12-25): expected result parts of one
+// operation run. A run whose collection finishes through several
+// callbacks (calendar = FRED release dates + schedule agent,
+// politics = Federal Register + Congress ingest, releases = BLS +
+// BEA ingest) registers its parts at start; each callback records
+// exactly its own part (primary key run+part makes a duplicate
+// callback a no-op), and the run + job counters are finalized once,
+// only when every part of that same run has arrived. A delayed
+// callback from an older run therefore cannot finish, merge into,
+// or move the counters of a newer run.
+export const operationRunParts = sqliteTable("operation_run_parts", {
+  runId: integer("run_id").notNull()
+    .references(() => operationRuns.id, { onDelete: "cascade" }),
+  partKey: text("part_key").notNull(),
+  status: text("status").notNull().default("pending"),
+  summary: text("summary"),
+  inserted: integer("inserted"),
+  updated: integer("updated"),
+  excluded: integer("excluded"),
+  error: text("error"),
+  finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
+}, (table) => [
+  primaryKey({ columns: [table.runId, table.partKey] }),
+  check("operation_run_parts_status_check",
+    sql`${table.status} IN ('pending', 'succeeded', 'failed')`),
+]);
 
 export const weeklyReports = sqliteTable("weekly_reports", {
   id: integer("id").primaryKey({ autoIncrement: true }),

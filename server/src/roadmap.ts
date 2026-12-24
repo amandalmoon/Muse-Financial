@@ -2474,7 +2474,10 @@ export function createRoadmapActions(deps: {
             ? failedSteps.map((x) => `${x.step}: ${x.detailKo}`).join(" | ").slice(0, 500)
             : null,
           detailJson: JSON.stringify(steps).slice(0, 8000),
-        }).where(eq(schema.operationRuns.id, runId));
+        }).where(and(
+          eq(schema.operationRuns.id, runId),
+          eq(schema.operationRuns.status, "running"),
+        ));
         invalidate(ctx, "adjusted", "sec", "quarantine", "portfolio", "consensus", "annotations", "news", "freedata", "operations", "dashboard");
         return {
           steps,

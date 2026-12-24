@@ -9,9 +9,12 @@
 // Source, DATA-PLAN.md, app.db and blobs are never touched.
 // Usage: bun scripts/prune-artifacts.mjs [--dry-run]
 import { existsSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const root = new URL("..", import.meta.url).pathname;
+// fileURLToPath (not URL.pathname) so Windows drive letters and
+// percent-encoded characters in the checkout path resolve correctly.
+const root = fileURLToPath(new URL("..", import.meta.url));
 const dryRun = process.argv.includes("--dry-run");
 const KEEP_AUDITS = 2;
 let freed = 0;
@@ -34,7 +37,9 @@ const auditsDir = join(root, "audits");
 if (existsSync(auditsDir)) {
   let latestTarget = null;
   try {
-    latestTarget = readlinkSync(join(auditsDir, "latest"));
+    // The symlink target may be a relative/absolute path spelled
+    // with the platform separator; compare by directory name only.
+    latestTarget = basename(readlinkSync(join(auditsDir, "latest")));
   } catch {
     // No latest symlink; retention by name only.
   }
@@ -54,7 +59,7 @@ if (existsSync(auditsDir)) {
 
 // Probe sandbox database copies: only when the recorded probe
 // session process is gone, so a live audit session is never cut.
-const probeDir = join(root, ".harness/probe-ui");
+const probeDir = join(root, ".harness", "probe-ui");
 const databasesDir = join(probeDir, "databases");
 if (existsSync(databasesDir)) {
   let sessionAlive = false;

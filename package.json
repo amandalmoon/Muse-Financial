@@ -21,7 +21,7 @@
   "scripts": {
     "build": "bun run build:gate && cd server && bun build ./src/actions.ts --target=bun --outfile=./dist/actions.js && cd .. && FM_SKIP_BUILD_GATE=1 bun ./client/build.mjs",
     "build:client": "bun ./client/build.mjs",
-    "build:gate": "bun scripts/check.mjs && bun scripts/formula-check.ts && bun scripts/routing-check.ts",
+    "build:gate": "bun scripts/check.mjs && bun scripts/formula-check.ts && bun scripts/routing-check.ts && bun scripts/p1-stability-check.ts",
     "build:server": "bun run build:gate && cd server && bun build ./src/actions.ts --target=bun --outfile=./dist/actions.js",
     "check": "bun scripts/check.mjs",
     "check:research": "bun scripts/check-research.mjs",
@@ -29,7 +29,8 @@
     "prune": "bun scripts/prune-artifacts.mjs",
     "routing-check": "bun scripts/routing-check.ts",
     "test": "bun run typecheck && bun run build:gate",
-    "typecheck": "bun x tsc --noEmit -p client/tsconfig.json && bun x tsc --noEmit -p server/tsconfig.json"
+    "typecheck": "bun x tsc --noEmit -p client/tsconfig.json && bun x tsc --noEmit -p server/tsconfig.json",
+    "p1-stability-check": "bun scripts/p1-stability-check.ts"
   },
   "type": "module"
 }

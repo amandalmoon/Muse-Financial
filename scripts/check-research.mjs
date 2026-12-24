@@ -9,8 +9,11 @@
 // core gate.
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const root = new URL("..", import.meta.url).pathname;
+// fileURLToPath (not URL.pathname) so Windows drive letters and
+// percent-encoded characters in the checkout path resolve correctly.
+const root = fileURLToPath(new URL("..", import.meta.url));
 let failures = 0;
 const check = (name, ok) => {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}`);
@@ -21,14 +24,14 @@ const walk = (dir) => readdirSync(dir).flatMap((name) => {
   const path = join(dir, name);
   return statSync(path).isDirectory() ? walk(path) : [path];
 });
-const serverFiles = walk(join(root, "server/src/research-layer"))
+const serverFiles = walk(join(root, "server", "src", "research-layer"))
   .filter((p) => p.endsWith(".ts"));
-const clientFiles = walk(join(root, "client/src/research-layer"))
+const clientFiles = walk(join(root, "client", "src", "research-layer"))
   .filter((p) => p.endsWith(".tsx"));
 const layerSource = [...serverFiles, ...clientFiles]
   .map((p) => readFileSync(p, "utf8")).join("\n");
 const indexSource = readFileSync(
-  join(root, "server/src/research-layer/index.ts"), "utf8");
+  join(root, "server", "src", "research-layer", "index.ts"), "utf8");
 
 // Same hygiene invariants the core gate applies to core code.
 check("no api_key/token literals with values in frozen layer",
@@ -61,7 +64,7 @@ check("manifest actions match defineAction sites",
   definedActions.size === manifestActions.size
   && [...definedActions].every((name) => manifestActions.has(name)));
 const catalogSource = readFileSync(
-  join(root, "server/src/action-catalog.ts"), "utf8");
+  join(root, "server", "src", "action-catalog.ts"), "utf8");
 check("every frozen action is catalog-classified",
   [...manifestActions].every((name) =>
     new RegExp(`^  ${name}: (?:research|expensiveResearch|structuredIngest)\\(`, "m")
@@ -70,7 +73,7 @@ check("every frozen action is catalog-classified",
 // Manifest tables exist in the schema; records are preserved — the
 // only deletes allowed are the pre-existing snapshot prunes of
 // institute_runs / intelligence_audits, never experiment records.
-const schemaSource = readFileSync(join(root, "server/src/schema.ts"), "utf8");
+const schemaSource = readFileSync(join(root, "server", "src", "schema.ts"), "utf8");
 const tableBlock = indexSource.match(
   /FROZEN_RESEARCH_TABLES = \[([\s\S]*?)\] as const/)?.[1] ?? "";
 const manifestTables = [...tableBlock.matchAll(/name: "([a-z_]+)"/g)]

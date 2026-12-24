@@ -62,7 +62,8 @@ import { createOpsVerificationActions } from "./ops-verification";
 import { createCompletenessActions } from "./completeness";
 import { createEmptyLoopActions } from "./empty-loops";
 import { createPriceChartActions } from "./price-chart";
-import { claimJobLease, extendJobLeaseToRun, heartbeatJob, leaseStateOf, releaseJobLease } from "./job-lease";
+import { buildConnectorTaskMessage, buildScheduleTaskMessage, type ConnectorJob } from "./connector-tasks";
+import { claimJobLease, claimStandalonePartOrBlock, extendJobLeaseToRun, finishOwnedOperationRun, heartbeatJob, leaseStateOf, recordRunPart, registerRunParts, verifyRunCallback } from "./job-lease";
 import { dashboardDataVersion } from "./data-version";
 import { DASHBOARD_SNAPSHOT_KEY, getOrComputeSnapshot } from "./snapshot-cache";
 import { addDays, isTradingDay, marketState, nextSunday18KstIso, nextTradingOpenIso, zonedParts } from "./market-calendar";
@@ -229,7 +230,6 @@ async function writeSettingValue(ctx: Ctx, key: string, value: string): Promise<
     .onConflictDoUpdate({ target: schema.settings.key, set: { value } });
 }
 
-
 // FRED / BEA collection runs as an agent task through the user's Secure
 // Vault connectors (custom.fred / custom.bea): the task runs the connector
 // helper, which attaches a surrogate credential only on requests to the
@@ -237,80 +237,6 @@ async function writeSettingValue(ctx: Ctx, key: string, value: string): Promise<
 // ingestConnectorData. The API keys never enter this Space's code,
 // database, logs, or client; rotation/disconnect happen in Muse's
 // connector settings.
-type ConnectorJob = "fred" | "bea" | "congress" | "fred-vintages" | "fred-releases" | "finnhub";
-
-function buildConnectorTaskMessage(job: ConnectorJob, watchTickers: string[] = [], quotesOnly = false, rotationSymbols: string[] = []): string {
-  const guard =
-    "API 키를 직접 읽거나 출력하거나 다른 주소로 보내지 마라. 헬퍼 실행 자체가 실패해 파일이 없으면 실패 사유를 그대로 보고하고 종료해라. 임의의 값으로 대체하지 마라. 주입 액션을 호출할 때는 sha256sum으로 구한 파일 체크섬을 payloadSha256으로, 실행·구간마다 새로 만든 idempotencyKey(예: 작업명-날짜시각-체크섬 앞 12자)를 함께 보내라. 같은 호출을 재시도할 때는 같은 키를 쓰고, 응답에 duplicate=true가 오면 이미 저장된 것이니 다시 보내지 마라.";
-  if (job === "fred") {
-    const seriesIds = SERIES_CATALOG.filter((d) => d.provider === "fred")
-      .map((d) => d.seriesId)
-      .join(",");
-    const start = new Date(Date.now() - 6 * 365 * 24 * 3600 * 1000).toISOString().slice(0, 10);
-    return [
-      "Financial Intelligence Space의 FRED 데이터 수집 작업이다. 아래 절차를 정확히 실행해라.",
-      "",
-      `1. 다음 명령을 실행해라: python3 ~/workspace/custom-connectors/custom.fred/bin/fred_observations.py --series ${seriesIds} --start ${start} --out /tmp/fred_observations.json`,
-      "   이 헬퍼는 Muse Secure Vault의 custom.fred 커넥터를 사용해 api.stlouisfed.org에만 인증 요청을 보낸다.",
-      '2. 명령이 끝나면(일부 시리즈가 실패해도) ingestConnectorData 액션을 provider="fred", payloadBase64={"$file": "/tmp/fred_observations.json"} 로 호출해라. 파일 내용을 직접 옮겨 적지 마라.',
-      `3. ${guard}`,
-    ].join("\n");
-  }
-  if (job === "bea") {
-    const year = new Date().getUTCFullYear();
-    const years = [year - 6, year - 5, year - 4, year - 3, year - 2, year - 1, year].join(",");
-    return [
-      "Financial Intelligence Space의 BEA 데이터 수집 작업이다. 아래 절차를 정확히 실행해라.",
-      "",
-      `1. 다음 명령을 실행해라: python3 ~/workspace/custom-connectors/custom.bea/bin/bea_nipa.py --years ${years} --out /tmp/bea_nipa.json`,
-      "   이 헬퍼는 Muse Secure Vault의 custom.bea 커넥터를 사용해 apps.bea.gov에만 인증 요청을 보낸다.",
-      '2. 명령이 끝나면(일부 표가 실패해도) ingestConnectorData 액션을 provider="bea", payloadBase64={"$file": "/tmp/bea_nipa.json"} 로 호출해라. 파일 내용을 직접 옮겨 적지 마라.',
-      `3. ${guard}`,
-    ].join("\n");
-  }
-  if (job === "finnhub") {
-    const symbols = [...new Set([...INSTRUMENTS.map((i) => i.key), ...watchTickers])].join(",");
-    const earningsSymbols = quotesOnly ? "" : [...new Set(["AAPL", "NVDA", "MSFT", ...watchTickers, ...rotationSymbols])].join(",");
-    return [
-      "Financial Intelligence Space의 Finnhub 시세·실적 캘린더 수집 작업이다. 아래 절차를 정확히 실행해라.",
-      "",
-      `1. 다음 명령을 실행해라: python3 ~/workspace/custom-connectors/custom.finnhub/bin/finnhub_market.py --symbols ${symbols} --earnings-symbols ${earningsSymbols} --out /tmp/finnhub_market.json`,
-      "   이 헬퍼는 Muse Secure Vault의 custom.finnhub 커넥터를 사용해 finnhub.io에만 인증 요청을 보낸다. 주요 ETF 대리지표·업종 ETF·개별 종목 시세와 실적 캘린더를 수집한다.",
-      '2. 명령이 끝나면(일부 종목이 실패해도) ingestFinnhubData 액션을 payloadBase64={"$file": "/tmp/finnhub_market.json"} 로 호출해라. 파일 내용을 직접 옮겨 적지 마라.',
-      `3. ${guard}`,
-    ].join("\n");
-  }
-  if (job === "congress") {
-    return [
-      "Financial Intelligence Space의 Congress.gov 수집 작업이다. 아래 절차를 정확히 실행해라.",
-      "",
-      "1. 다음 명령을 실행해라: python3 ~/workspace/custom-connectors/custom.congress-gov/bin/congress_bills.py --limit 30 --out /tmp/congress_bills.json",
-      "   이 헬퍼는 Muse Secure Vault의 custom.congress-gov 커넥터를 사용해 api.congress.gov에만 인증 요청을 보낸다 (User-Agent + X-Api-Key 헤더). 최근 법안 30건의 상세·입법 활동·위원회와 위원회 청문회 일정을 수집한다.",
-      '2. 명령이 끝나면 ingestCongressData 액션을 payloadBase64={"$file": "/tmp/congress_bills.json"} 로 호출해라. 파일 내용을 직접 옮겨 적지 마라.',
-      `3. ${guard}`,
-    ].join("\n");
-  }
-  if (job === "fred-vintages") {
-    const start = new Date(Date.now() - 6 * 365 * 24 * 3600 * 1000).toISOString().slice(0, 10);
-    return [
-      "Financial Intelligence Space의 ALFRED 빈티지(수정치 이력) 수집 작업이다. 아래 절차를 정확히 실행해라.",
-      "",
-      `1. 다음 명령을 실행해라: python3 ~/workspace/custom-connectors/custom.fred/bin/fred_vintages.py --mode vintages --series ${VINTAGE_SERIES.join(",")} --start ${start} --out /tmp/fred_vintages.json`,
-      "   이 헬퍼는 Muse Secure Vault의 custom.fred 커넥터를 사용해 api.stlouisfed.org에만 인증 요청을 보낸다.",
-      '2. 명령이 끝나면 ingestVintages 액션을 payloadBase64={"$file": "/tmp/fred_vintages.json"} 로 호출해라. 파일 내용을 직접 옮겨 적지 마라.',
-      `3. ${guard}`,
-    ].join("\n");
-  }
-  return [
-    "Financial Intelligence Space의 FRED 발표일정 수집 작업이다. 아래 절차를 정확히 실행해라.",
-    "",
-    `1. 다음 명령을 실행해라: python3 ~/workspace/custom-connectors/custom.fred/bin/fred_vintages.py --mode releases --releases ${RELEASE_CALENDAR.map((r) => r.releaseId).join(",")} --out /tmp/fred_releases.json`,
-    "   이 헬퍼는 Muse Secure Vault의 custom.fred 커넥터를 사용해 api.stlouisfed.org에만 인증 요청을 보낸다.",
-    '2. 명령이 끝나면 ingestReleaseCalendar 액션을 payloadBase64={"$file": "/tmp/fred_releases.json"} 로 호출해라. 파일 내용을 직접 옮겨 적지 마라.',
-    `3. ${guard}`,
-  ].join("\n");
-}
-
 const CONNECTOR_JOB_META: Record<ConnectorJob, { provider: ProviderId; action: string; label: string }> = {
   fred: { provider: "fred", action: "ingestConnectorData", label: "FRED (custom.fred 커넥터)" },
   bea: { provider: "bea", action: "ingestConnectorData", label: "BEA (custom.bea 커넥터)" },
@@ -320,10 +246,18 @@ const CONNECTOR_JOB_META: Record<ConnectorJob, { provider: ProviderId; action: s
   finnhub: { provider: "finnhub", action: "ingestFinnhubData", label: "Finnhub 시세·실적 (custom.finnhub 커넥터)" },
 };
 
+const CONNECTOR_RUN_META: Record<ConnectorJob, { jobKey: JobKey; partKey: string }> = {
+  fred: { jobKey: "fred", partKey: "fred" },
+  bea: { jobKey: "releases", partKey: "bea" },
+  congress: { jobKey: "politics", partKey: "congress" },
+  "fred-vintages": { jobKey: "fred", partKey: "vintages" },
+  "fred-releases": { jobKey: "calendar", partKey: "fred-releases" },
+  finnhub: { jobKey: "quotes", partKey: "finnhub" },
+};
 async function startConnectorRefresh(
   ctx: Ctx,
   job: ConnectorJob,
-  options: { quotesOnly?: boolean } = {},
+  options: { quotesOnly?: boolean; runId?: number } = {},
 ): Promise<ProviderRunResult> {
   const meta = CONNECTOR_JOB_META[job];
   const minuteBucket = new Date().toISOString().slice(0, 16);
@@ -332,11 +266,28 @@ async function startConnectorRefresh(
   // Stage 3 consensus rotation within the Finnhub free 60/min cap (<=58 calls).
   const rotation = job === "finnhub" && !options.quotesOnly
     ? await selectConsensusRotation(ctx, ["AAPL", "NVDA", "MSFT", ...watch], Math.max(0, 29 - 2 * watch.length)).catch(() => []) : [];
-  const result = await ctx.agent.spawnTask(buildConnectorTaskMessage(job, watch, options.quotesOnly ?? false, rotation.map((r) => r.symbol)), {
+  // Standalone starts (refresh-all, add-watch) get their own run +
+  // channel lease so the ingest callback carries a verifiable
+  // runId instead of finishing whichever run is latest.
+  const runMeta = CONNECTOR_RUN_META[job];
+  let runId = options.runId;
+  if (runId === undefined) {
+    runId = await startOperationRun(ctx, runMeta.jobKey, "manual", {
+      agentTasks: 1, summary: `${meta.label} 수집 시작`, parts: [runMeta.partKey],
+    });
+    if (!(await claimStandalonePartOrBlock(ctx, runMeta.jobKey, runMeta.partKey, runId, JOB_TIMEOUT_MS[runMeta.jobKey]))) return { provider: meta.provider, ok: true, skipped: true, httpStatus: null, itemCount: null, error: null, message: "같은 수집이 이미 실행 중이라 중복 시작을 건너뜁니다." };
+  }
+  const result = await ctx.agent.spawnTask(buildConnectorTaskMessage(job, watch, options.quotesOnly ?? false, rotation.map((r) => r.symbol), runId), {
     expectsAction: meta.action,
     dedupeKey: `connector-${job}-${minuteBucket}`,
   });
   if (!result.ok) {
+    {
+      await recordRunPart(ctx, runId, runMeta.jobKey, runMeta.partKey, false, {
+        summary: `${meta.label} 수집 시작 실패`, error: result.error ?? "알 수 없는 오류",
+        cleanError: cleanErrorText,
+      });
+    }
     return { provider: meta.provider, ok: false, skipped: false, httpStatus: null, itemCount: null, error: `커넥터 수집 작업을 시작하지 못했습니다: ${result.error}`, message: null };
   }
   if (rotation.length > 0) await recordConsensusRequested(ctx, rotation).catch(() => undefined);
@@ -348,34 +299,27 @@ async function startConnectorRefresh(
 // earnings dates must be checked against company IR, so those two
 // calendar sources are collected by an agent task that verifies each
 // date on the official page before ingesting.
-function buildScheduleTaskMessage(watchTickers: string[]): string {
-  const today = new Date().toISOString().slice(0, 10);
-  const tickers = [...new Set(["AAPL", "NVDA", "MSFT", ...watchTickers])].join(", ");
-  return [
-    "Financial Intelligence Space의 일정 수집 작업이다. 오늘은 " + today + " (UTC)이다. 아래 두 가지를 공식 원문으로 확인해 ingestCalendarEvents 액션으로 저장하라.",
-    "",
-    "## 1. BLS 발표 일정",
-    "BLS 공식 일정 페이지(https://www.bls.gov/schedule/news_release/ 아래 cpi.htm, empsit.htm, ppi.htm, jolts.htm, eci.htm 등)를 직접 열어 향후 60일 안에 예정된 소비자물가지수(CPI), 고용상황(Employment Situation), 생산자물가지수(PPI), 구인·이직(JOLTS), 고용비용지수(ECI) 발표일과 동부시간 발표 시각(통상 08:30 ET)을 확인하라.",
-    "각 일정을 source='bls', kind='indicator'로 저장하라. id는 'bls:<지표영문소문자>:<YYYY-MM-DD>' 형식, titleKo는 한국어 지표명 + ' 발표', referencePeriod는 측정 기간(예: '2026년 11월'), relatedSeries는 CPI='bls:CUSR0000SA0', 고용='bls:LNS14000000', PPI='bls:WPSFD49207' (JOLTS·ECI는 생략), sourceUrl은 확인한 BLS 페이지 URL, confirmed=true.",
-    "",
-    "## 2. 기업 실적 일정",
-    `다음 기업의 다음 실적 발표 예정일을 각 기업 IR(투자자 관계) 공식 페이지에서 확인하라: ${tickers}.`,
-    "IR 페이지에서 날짜가 확정 공지된 경우만 confirmed=true로 저장하라. 제3자 추정일뿐이면 confirmed=false로 표시하고 titleKo에 '(예정, 미확정)'을 붙여라. 날짜를 확인할 수 없는 기업은 넣지 마라.",
-    "각 일정을 source='earnings', kind='earnings', id='earnings:<티커>:<YYYY-MM-DD>', titleKo='<티커> 실적 발표', eventTimeEt는 장전/장후가 공지된 경우 동부시간으로 환산해 넣고 아니면 생략, sourceUrl은 확인한 IR 페이지 URL로 저장하라.",
-    "",
-    "예상치(consensus)는 검증된 출처를 직접 확인한 경우에만 consensusValue와 consensusNote(출처명)를 함께 넣어라. 확인하지 못했으면 비워 둬라 — 추정값을 만들지 마라.",
-    "확인한 일정이 하나도 없으면 ingestCalendarEvents를 호출하지 말고 그 사유를 보고하라.",
-  ].join("\n");
-}
-
-async function startScheduleRefresh(ctx: Ctx): Promise<ProviderRunResult> {
+async function startScheduleRefresh(ctx: Ctx, runIdArg?: number): Promise<ProviderRunResult> {
   const watch = await ctx.db<typeof schema>().select().from(schema.watchlist);
   const hourBucket = new Date().toISOString().slice(0, 13);
+  let runId = runIdArg;
+  if (runId === undefined) {
+    runId = await startOperationRun(ctx, "calendar", "manual", {
+      agentTasks: 1, summary: "BLS·실적 일정 수집 시작", parts: ["schedule"],
+    });
+    if (!(await claimStandalonePartOrBlock(ctx, "calendar", "schedule", runId, JOB_TIMEOUT_MS.calendar))) return { provider: "calendar", ok: true, skipped: true, httpStatus: null, itemCount: null, error: null, message: "일정 수집이 이미 실행 중이라 중복 시작을 건너뜁니다." };
+  }
   const result = await ctx.agent.spawnTask(
-    buildScheduleTaskMessage(watch.map((w) => w.ticker)),
+    buildScheduleTaskMessage(watch.map((w) => w.ticker), runId),
     { expectsAction: "ingestCalendarEvents", dedupeKey: `schedule-agent-${hourBucket}` },
   );
   if (!result.ok) {
+    {
+      await recordRunPart(ctx, runId, "calendar", "schedule", false, {
+        summary: "일정 수집 시작 실패", error: result.error ?? "알 수 없는 오류",
+        cleanError: cleanErrorText,
+      });
+    }
     return {
       provider: "calendar", ok: false, skipped: false, httpStatus: null,
       itemCount: null, error: `일정 수집 작업을 시작하지 못했습니다: ${result.error}`, message: null,
@@ -387,7 +331,6 @@ async function startScheduleRefresh(ctx: Ctx): Promise<ProviderRunResult> {
     message: "BLS 일정과 기업 실적 일정(IR 확인) 수집을 시작했습니다.",
   };
 }
-
 
 // For each related series with ALFRED vintage history, what value was
 // known at the article's event time vs the latest revised value. When
@@ -439,7 +382,6 @@ async function loadVintageChecks(ctx: Ctx, relatedIds: string[], eventIso: strin
   }
   return checks;
 }
-
 
 // --- Operations: scheduled refresh, safety guards, monitoring ---
 // Five cron schedules drive ten logical jobs. Each scheduled action is
@@ -528,7 +470,14 @@ async function lastJobRun(ctx: Ctx, key: JobKey) {
 }
 async function startOperationRun(
   ctx: Ctx, key: JobKey, trigger: string,
-  opts: { apiCalls?: number | null; agentTasks?: number; summary?: string } = {},
+  opts: {
+    apiCalls?: number | null; agentTasks?: number; summary?: string;
+    /** Gate claim token to hand over; absent = manual/standalone
+     * start, which takes the lease only when free or expired. */
+    leaseOwner?: string;
+    /** Expected callback parts (multi-result runs). */
+    parts?: string[];
+  } = {},
 ): Promise<number> {
   const db = ctx.db<typeof schema>();
   const inserted = await db.insert(schema.operationRuns).values({
@@ -536,19 +485,26 @@ async function startOperationRun(
     summary: opts.summary ?? null, apiCalls: opts.apiCalls ?? null,
     agentTasks: opts.agentTasks ?? 0,
   }).returning({ id: schema.operationRuns.id });
-  // Keep run history bounded.
+  // Keep run history bounded (never a running run: its callback
+  // must still find the row to verify ownership against).
   const stale = await db.select({ id: schema.operationRuns.id }).from(schema.operationRuns)
+    .where(sql`${schema.operationRuns.status} != 'running'`)
     .orderBy(desc(schema.operationRuns.id)).offset(3000).catch(() => []);
   if (stale.length > 0) {
     await db.delete(schema.operationRuns)
       .where(inArray(schema.operationRuns.id, stale.map((r) => r.id))).catch(() => undefined);
   }
   const runId = inserted[0]?.id ?? 0;
-  // Take over the gate's starting lease for the job timeout (P0-3).
-  if (runId > 0) await extendJobLeaseToRun(ctx, key, runId, JOB_TIMEOUT_MS[key]);
+  if (runId > 0) {
+    await registerRunParts(ctx, runId, opts.parts ?? []);
+    // Hand over the gate's exact starting token, or take a free /
+    // expired lease on the manual path. An active lease owned by
+    // another run is never stolen; this run then finishes without
+    // moving job counters (finishOwnedOperationRun).
+    await extendJobLeaseToRun(ctx, key, runId, JOB_TIMEOUT_MS[key], opts.leaseOwner);
+  }
   return runId;
 }
-const BACKOFF_MS = [15, 30, 60, 120, 240].map((m) => m * 60_000);
 async function finishOperationRun(
   ctx: Ctx, runId: number, key: JobKey, ok: boolean,
   opts: {
@@ -556,91 +512,56 @@ async function finishOperationRun(
     excluded?: number | null; error?: string | null; detail?: unknown;
   } = {},
 ): Promise<void> {
-  const db = ctx.db<typeof schema>();
-  await db.update(schema.operationRuns).set({
-    status: ok ? "succeeded" : "failed", finishedAt: new Date(),
-    summary: opts.summary ?? null, inserted: opts.inserted ?? null,
-    updated: opts.updated ?? null, excluded: opts.excluded ?? null,
-    error: opts.error ? cleanErrorText(opts.error) : null,
-    detailJson: opts.detail !== undefined ? JSON.stringify(opts.detail).slice(0, 8000) : null,
-  }).where(eq(schema.operationRuns.id, runId));
-  const state = await ensureJobState(ctx, key);
-  if (ok) {
-    await db.update(schema.operationJobState).set({
-      consecutiveFailures: 0, autoPaused: false, pausedUntil: null,
-      lastSuccessAt: new Date(), updatedAt: new Date(),
-    }).where(eq(schema.operationJobState.jobKey, key));
-  } else if (/used all your credits|크레딧/i.test(opts.error ?? "")) {
-    // Credit exhaustion at agent-task start is not a provider failure:
-    // quotes/news auto-paused in Dec 2026 purely because credits ran
-    // out, then stayed paused after refill. Back off for an hour
-    // without counting toward auto-pause, so collection resumes on its
-    // own once credits are available again.
-    await db.update(schema.operationJobState).set({
-      autoPaused: false,
-      pausedUntil: new Date(Date.now() + 3600_000),
-      updatedAt: new Date(),
-    }).where(eq(schema.operationJobState.jobKey, key));
-  } else {
-    const failures = state.consecutiveFailures + 1;
-    const backoff = BACKOFF_MS[Math.min(failures - 1, BACKOFF_MS.length - 1)] ?? 240 * 60_000;
-    await db.update(schema.operationJobState).set({
-      consecutiveFailures: failures,
-      autoPaused: failures >= 5,
-      pausedUntil: new Date(Date.now() + backoff),
-      updatedAt: new Date(),
-    }).where(eq(schema.operationJobState.jobKey, key));
-  }
-  await releaseJobLease(ctx, key, `run:${runId}`);
+  await finishOwnedOperationRun(ctx, runId, key, ok, {
+    ...opts, cleanError: cleanErrorText,
+  });
 }
-// Ingest actions finish the running operation run for their job. When no
-// run is open (initial load, older manual path), the ingest itself is
-// recorded so call volume and outcomes stay complete.
-async function finishLatestOperationRun(
-  ctx: Ctx, keys: JobKey[], ok: boolean,
+// Ingest callback completion. With a runId, the result records only
+// that run's own part (multi-result runs finalize when all parts
+// arrive; counters move once, under lease ownership). Without a
+// runId (older manual/backfill callers) the ingest is recorded as
+// its own run — it never finishes or merges into whichever run
+// happens to be latest, so a delayed legacy callback cannot close
+// a newer execution. Ownership for data writes is verified by the
+// caller (verifyRunCallback) before this point.
+async function finishIngestRun(
+  ctx: Ctx, key: JobKey, ok: boolean,
   opts: {
+    runId?: number; partKey?: string;
     summary?: string; inserted?: number | null; updated?: number | null;
     excluded?: number | null; error?: string | null; apiCalls?: number | null;
   } = {},
 ): Promise<void> {
-  const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.operationRuns)
-    .where(inArray(schema.operationRuns.jobKey, keys))
-    .orderBy(desc(schema.operationRuns.id)).limit(10);
-  const running = rows.find(
-    (r) => r.status === "running" && Date.now() - r.startedAt.getTime() < 3 * 3600_000,
-  );
-  if (running) {
-    await finishOperationRun(ctx, running.id, running.jobKey as JobKey, ok, opts);
+  if (opts.runId !== undefined && opts.partKey !== undefined) {
+    await recordRunPart(ctx, opts.runId, key, opts.partKey, ok, {
+      ...opts, cleanError: cleanErrorText,
+    });
     return;
   }
-  // Calendar collection finishes through two ingests (FRED release
-  // dates + BLS/IR schedule). Merge the second into the just-finished
-  // run instead of double-counting one collection as two runs.
-  if (keys.includes("calendar")) {
-    const recent = rows.find(
-      (r) => r.jobKey === "calendar" && r.status === "succeeded"
-        && r.finishedAt && Date.now() - r.finishedAt.getTime() < 3600_000,
-    );
-    if (recent && ok) {
-      await db.update(schema.operationRuns).set({
-        summary: `${recent.summary ?? "캘린더 수집"} · ${opts.summary ?? ""}`.slice(0, 400),
-        updated: (recent.updated ?? 0) + (opts.updated ?? 0),
-        finishedAt: new Date(),
-      }).where(eq(schema.operationRuns.id, recent.id));
-      return;
-    }
+  if (opts.runId !== undefined) {
+    await finishOperationRun(ctx, opts.runId, key, ok, opts);
+    return;
   }
-  const key = keys[0] ?? "quotes";
   const runId = await startOperationRun(ctx, key, "ingest", { apiCalls: opts.apiCalls ?? null });
   await finishOperationRun(ctx, runId, key, ok, opts);
+}
+const runIdSchema = z.number().int().positive().optional();
+// Null when the callback may write data: either it carries no runId
+// (legacy manual/backfill path, recorded as its own run) or the run
+// still owns its lease/channel and the part is still pending.
+async function staleCallbackReason(
+  ctx: Ctx, key: JobKey, runId: number | undefined, partKey: string,
+): Promise<string | null> {
+  if (runId === undefined) return null;
+  const verdict = await verifyRunCallback(ctx, key, runId, partKey);
+  return verdict.ok ? null : verdict.reason;
 }
 // Gate: enabled / auto-paused / backoff / lease duplicate guard.
 // Dead running runs (heartbeat older than the job timeout) are
 // closed as failed so a lost agent task cannot block the job forever.
 async function gateJob(
   ctx: Ctx, key: JobKey, opts: { force?: boolean } = {},
-): Promise<{ ok: boolean; reason: string }> {
+): Promise<{ ok: boolean; reason: string; owner?: string }> {
   await touchJobCheck(ctx, key);
   const state = await ensureJobState(ctx, key);
   if (!opts.force) {
@@ -702,7 +623,7 @@ async function gateJob(
   if (!owner) {
     return { ok: false, reason: "같은 작업이 이미 실행 중이라 중복 실행을 건너뜁니다 (리스 경합)." };
   }
-  return { ok: true, reason: "" };
+  return { ok: true, reason: "", owner };
 }
 async function minutesSinceLastRun(ctx: Ctx, key: JobKey): Promise<number | null> {
   const last = await lastJobRun(ctx, key);
@@ -718,7 +639,14 @@ async function ensurePilotStarted(ctx: Ctx): Promise<string> {
 }
 
 // --- Job runners ---
-async function startNewsSpawn(ctx: Ctx): Promise<{ ok: boolean; error?: string }> {
+async function startNewsSpawn(ctx: Ctx, runIdArg?: number): Promise<{ ok: boolean; error?: string }> {
+  let runId = runIdArg;
+  if (runId === undefined) {
+    runId = await startOperationRun(ctx, "news", "manual", {
+      agentTasks: 1, summary: "뉴스 탐색·검증·편집 시작", parts: ["news"],
+    });
+    if (!(await claimStandalonePartOrBlock(ctx, "news", "news", runId, JOB_TIMEOUT_MS.news))) return { ok: false, error: "뉴스 수집이 이미 실행 중이라 중복 시작을 건너뜁니다." };
+  }
   const db = ctx.db<typeof schema>();
   const existing = await db.select().from(schema.newsEvents)
     .orderBy(desc(schema.newsEvents.updatedAt)).limit(80);
@@ -726,10 +654,18 @@ async function startNewsSpawn(ctx: Ctx): Promise<{ ok: boolean; error?: string }
   const snapshot = summaries.filter((i) => i.latestValue !== null)
     .map((i) => `- ${i.id} = ${i.latestValue} (${i.unit}, ${i.latestPeriod})`).join("\n");
   const minuteBucket = new Date().toISOString().slice(0, 16);
-  const result = await ctx.agent.spawnTask(buildNewsTaskMessage(existing, snapshot), {
+  const result = await ctx.agent.spawnTask(buildNewsTaskMessage(existing, snapshot, runId), {
     expectsAction: "ingestNews", dedupeKey: `news-refresh-${minuteBucket}`,
   });
-  if (!result.ok) return { ok: false, error: result.error };
+  if (!result.ok) {
+    {
+      await recordRunPart(ctx, runId, "news", "news", false, {
+        summary: "뉴스 수집 작업 시작 실패", error: result.error ?? "알 수 없는 오류",
+        cleanError: cleanErrorText,
+      });
+    }
+    return { ok: false, error: result.error };
+  }
   await writeSettingValue(ctx, "news_last_run_started_at", new Date().toISOString());
   return { ok: true };
 }
@@ -758,10 +694,12 @@ async function runNewsJob(
   }
   const runId = await startOperationRun(ctx, "news", trigger, {
     agentTasks: 1, summary: opts.reason ?? "뉴스 탐색·검증·편집 시작",
+    leaseOwner: gate.owner, parts: ["news"],
   });
-  const spawn = await startNewsSpawn(ctx);
+  const spawn = await startNewsSpawn(ctx, runId);
   if (!spawn.ok) {
-    await finishOperationRun(ctx, runId, "news", false, {
+    await finishIngestRun(ctx, "news", false, {
+      runId, partKey: "news",
       summary: "뉴스 수집 작업 시작 실패", error: spawn.error ?? "알 수 없는 오류",
     });
     return { jobKey: "news", ok: false, skipped: false, message: `뉴스 수집 작업을 시작하지 못했습니다: ${spawn.error ?? ""}`, runId };
@@ -801,10 +739,12 @@ async function runQuotesJob(
   const runId = await startOperationRun(ctx, "quotes", finalClose ? "close" : trigger, {
     apiCalls: 26 + watch.length + (full ? 3 : 0), agentTasks: 1,
     summary: finalClose ? "마감 최종 시세·실적 수집 시작" : "시세 수집 시작 (Finnhub 커넥터)",
+    leaseOwner: gate.owner, parts: ["finnhub"],
   });
-  const result = await startConnectorRefresh(ctx, "finnhub", { quotesOnly: !full });
+  const result = await startConnectorRefresh(ctx, "finnhub", { quotesOnly: !full, runId });
   if (!result.ok) {
-    await finishOperationRun(ctx, runId, "quotes", false, {
+    await finishIngestRun(ctx, "quotes", false, {
+      runId, partKey: "finnhub",
       summary: "Finnhub 수집 작업 시작 실패", error: result.error ?? "알 수 없는 오류",
     });
     return { jobKey: "quotes", ok: false, skipped: false, message: result.error ?? "시세 수집을 시작하지 못했습니다.", runId };
@@ -828,7 +768,7 @@ async function runFedRssJob(ctx: Ctx, trigger: string, opts: { force?: boolean }
   if (!gate.ok) return opsSkip("fed-rss", gate.reason);
   const since = await minutesSinceLastRun(ctx, "fed-rss");
   if (!opts.force && since !== null && since < 25) return opsSkip("fed-rss", "연준 RSS 30분 간격이 지나지 않았습니다.");
-  const runId = await startOperationRun(ctx, "fed-rss", trigger, { apiCalls: 3, summary: "연준 RSS 수집" });
+  const runId = await startOperationRun(ctx, "fed-rss", trigger, { apiCalls: 3, summary: "연준 RSS 수집", leaseOwner: gate.owner });
   const result = await runProvider(ctx, "fedrss", { force: true });
   await finishOperationRun(ctx, runId, "fed-rss", result.ok, {
     summary: result.ok ? `연준 발표 ${result.itemCount ?? 0}건 저장` : "연준 RSS 수집 실패",
@@ -844,14 +784,20 @@ async function runPoliticsJob(ctx: Ctx, trigger: string, opts: { force?: boolean
   if (!opts.force && since !== null && since < 110) return opsSkip("politics", "정치·입법 2시간 간격이 지나지 않았습니다.");
   const runId = await startOperationRun(ctx, "politics", trigger, {
     apiCalls: 133, agentTasks: 1, summary: "Federal Register 수집 + Congress.gov 수집 시작",
+    leaseOwner: gate.owner, parts: ["fedreg", "congress"],
   });
   const fedreg = await runProvider(ctx, "fedreg", { force: true });
+  await finishIngestRun(ctx, "politics", fedreg.ok, {
+    runId, partKey: "fedreg",
+    summary: fedreg.ok ? `Federal Register ${fedreg.itemCount ?? 0}건 저장` : "Federal Register 수집 실패",
+    updated: fedreg.itemCount, error: fedreg.error,
+  });
   await heartbeatJob(ctx, "politics", `run:${runId}`, JOB_TIMEOUT_MS.politics);
-  const congress = await startConnectorRefresh(ctx, "congress");
+  const congress = await startConnectorRefresh(ctx, "congress", { runId });
   if (!congress.ok) {
-    await finishOperationRun(ctx, runId, "politics", fedreg.ok, {
-      summary: fedreg.ok ? `Federal Register ${fedreg.itemCount ?? 0}건 저장, Congress 시작 실패` : "정치·입법 수집 실패",
-      updated: fedreg.itemCount, error: congress.error ?? fedreg.error,
+    await finishIngestRun(ctx, "politics", false, {
+      runId, partKey: "congress",
+      summary: "Congress.gov 수집 시작 실패", error: congress.error ?? "알 수 없는 오류",
     });
     return { jobKey: "politics", ok: fedreg.ok, skipped: false, message: congress.error ?? "Congress 수집을 시작하지 못했습니다.", runId };
   }
@@ -865,19 +811,31 @@ async function runCalendarJob(ctx: Ctx, trigger: string, opts: { force?: boolean
   if (!opts.force && since !== null && since < 20 * 60) return opsSkip("calendar", "캘린더 하루 1회 수집이 이미 실행됐습니다.");
   const runId = await startOperationRun(ctx, "calendar", trigger, {
     apiCalls: 39, agentTasks: 2, summary: "공식 일정 수집 + FRED 발표일정·BLS/실적 일정 확인 시작",
+    leaseOwner: gate.owner, parts: ["official", "fred-releases", "schedule"],
   });
   const [calendar, treasury] = await Promise.all([
     runProvider(ctx, "calendar", { force: true }),
     runProvider(ctx, "treasury", { force: true }),
   ]);
+  await finishIngestRun(ctx, "calendar", calendar.ok, {
+    runId, partKey: "official",
+    summary: calendar.ok ? `공식 일정 ${calendar.itemCount ?? 0}건 저장` : "공식 일정 수집 실패",
+    updated: calendar.itemCount, error: calendar.error,
+  });
+  void treasury;
   await heartbeatJob(ctx, "calendar", `run:${runId}`, JOB_TIMEOUT_MS.calendar);
-  const releases = await startConnectorRefresh(ctx, "fred-releases");
-  const schedule = await startScheduleRefresh(ctx);
-  if (!releases.ok && !schedule.ok) {
-    await finishOperationRun(ctx, runId, "calendar", calendar.ok, {
-      summary: calendar.ok ? `공식 일정 ${calendar.itemCount ?? 0}건 저장` : "캘린더 수집 실패",
-      updated: calendar.itemCount, error: calendar.error ?? releases.error,
-      detail: { treasuryOk: treasury.ok },
+  const releases = await startConnectorRefresh(ctx, "fred-releases", { runId });
+  if (!releases.ok) {
+    await finishIngestRun(ctx, "calendar", false, {
+      runId, partKey: "fred-releases",
+      summary: "FRED 발표일정 수집 시작 실패", error: releases.error ?? "알 수 없는 오류",
+    });
+  }
+  const schedule = await startScheduleRefresh(ctx, runId);
+  if (!schedule.ok) {
+    await finishIngestRun(ctx, "calendar", false, {
+      runId, partKey: "schedule",
+      summary: "BLS·실적 일정 수집 시작 실패", error: schedule.error ?? "알 수 없는 오류",
     });
   }
   return {
@@ -905,10 +863,12 @@ async function runFredJob(ctx: Ctx, trigger: string, opts: { force?: boolean } =
   }
   const runId = await startOperationRun(ctx, "fred", trigger, {
     apiCalls: 30, agentTasks: 1, summary: `FRED 수집 시작 (오늘 ${runsToday + 1}회째)`,
+    leaseOwner: gate.owner, parts: ["fred"],
   });
-  const result = await startConnectorRefresh(ctx, "fred");
+  const result = await startConnectorRefresh(ctx, "fred", { runId });
   if (!result.ok) {
-    await finishOperationRun(ctx, runId, "fred", false, {
+    await finishIngestRun(ctx, "fred", false, {
+      runId, partKey: "fred",
       summary: "FRED 수집 작업 시작 실패", error: result.error ?? "알 수 없는 오류",
     });
     return { jobKey: "fred", ok: false, skipped: false, message: result.error ?? "FRED 수집을 시작하지 못했습니다.", runId };
@@ -959,6 +919,7 @@ async function runReleasesJob(ctx: Ctx, trigger: string, opts: { force?: boolean
     apiCalls: (due.has("bls") ? 1 : 0) + (due.has("bea") ? 4 : 0),
     agentTasks: due.has("bea") ? 1 : 0,
     summary: `${[...due].map((d) => d.toUpperCase()).join("·")} 발표 데이터 수집 시작`,
+    leaseOwner: gate.owner, parts: [...due],
   });
   let blsOk = true;
   let blsCount: number | null = null;
@@ -967,22 +928,25 @@ async function runReleasesJob(ctx: Ctx, trigger: string, opts: { force?: boolean
     const bls = await runProvider(ctx, "bls", { force: true });
     blsOk = bls.ok; blsCount = bls.itemCount; blsError = bls.error;
   }
+  if (due.has("bls")) {
+    await finishIngestRun(ctx, "releases", blsOk, {
+      runId, partKey: "bls",
+      summary: blsOk ? `BLS 관측값 ${blsCount ?? 0}건 저장` : "BLS 수집 실패",
+      updated: blsCount, error: blsError,
+    });
+  }
   if (due.has("bea")) {
     await heartbeatJob(ctx, "releases", `run:${runId}`, JOB_TIMEOUT_MS.releases);
-    const bea = await startConnectorRefresh(ctx, "bea");
+    const bea = await startConnectorRefresh(ctx, "bea", { runId });
     if (!bea.ok) {
-      await finishOperationRun(ctx, runId, "releases", blsOk, {
-        summary: "BEA 수집 작업 시작 실패", updated: blsCount,
-        error: bea.error ?? blsError,
+      await finishIngestRun(ctx, "releases", false, {
+        runId, partKey: "bea",
+        summary: "BEA 수집 작업 시작 실패", error: bea.error ?? "알 수 없는 오류",
       });
       return { jobKey: "releases", ok: blsOk, skipped: false, message: bea.error ?? "BEA 수집을 시작하지 못했습니다.", runId };
     }
     return { jobKey: "releases", ok: true, skipped: false, message: "BEA·BLS 발표 데이터 수집을 시작했습니다.", runId };
   }
-  await finishOperationRun(ctx, runId, "releases", blsOk, {
-    summary: blsOk ? `BLS 관측값 ${blsCount ?? 0}건 저장` : "BLS 수집 실패",
-    updated: blsCount, error: blsError,
-  });
   return { jobKey: "releases", ok: blsOk, skipped: false, message: blsOk ? "BLS 발표 데이터를 수집했습니다." : `BLS 수집 실패: ${blsError ?? ""}`, runId };
 }
 
@@ -1007,7 +971,7 @@ async function runSecJob(ctx: Ctx, trigger: string, opts: { force?: boolean } = 
   const since = await minutesSinceLastRun(ctx, "sec");
   if (!opts.force && since !== null && since < 25) return opsSkip("sec", "SEC 평일 30분 간격이 지나지 않았습니다.");
   const companies = await resolveSecCompanies(ctx);
-  const runId = await startOperationRun(ctx, "sec", trigger, { apiCalls: companies.length + 10, summary: "SEC 공시·재무 수집" });
+  const runId = await startOperationRun(ctx, "sec", trigger, { apiCalls: companies.length + 10, summary: "SEC 공시·재무 수집", leaseOwner: gate.owner });
   let result: { ok: boolean };
   try {
     result = await refreshCompanies(ctx, companies, false);
@@ -1205,7 +1169,7 @@ async function runQualityAuditJob(ctx: Ctx, trigger: string, opts: { force?: boo
   if (!gate.ok) return opsSkip("quality-audit", gate.reason);
   const since = await minutesSinceLastRun(ctx, "quality-audit");
   if (!opts.force && since !== null && since < 20 * 60) return opsSkip("quality-audit", "데이터 품질 감사 하루 1회가 이미 실행됐습니다.");
-  const runId = await startOperationRun(ctx, "quality-audit", trigger, { apiCalls: 0, summary: "데이터 품질 감사" });
+  const runId = await startOperationRun(ctx, "quality-audit", trigger, { apiCalls: 0, summary: "데이터 품질 감사", leaseOwner: gate.owner });
   try {
     const audit = await computeQualityAudit(ctx);
     const failed = audit.checks.filter((c) => c.ok === false).length;
@@ -1385,11 +1349,11 @@ async function runWeeklyJob(ctx: Ctx, trigger: string, opts: { force?: boolean }
     set: { title, snapshotJson: JSON.stringify(snapshot), updatedAt: new Date() },
   });
   const runId = await startOperationRun(ctx, "weekly", trigger, {
-    agentTasks: 1, summary: "주간 스냅샷 생성, 서술 분석 작업 시작",
+    agentTasks: 1, summary: "주간 스냅샷 생성, 서술 분석 작업 시작", leaseOwner: gate.owner,
   });
   const message = [
     "Financial Monitor의 주간 종합 분석 작업이다. 아래 저장 데이터 스냅샷만 근거로 한국어 주간 분석을 작성해 ingestWeeklyAnalysis 액션으로 저장하라.",
-    `weekKey는 "${weekKey}"이다.`,
+    `weekKey는 "${weekKey}"이고 runId는 ${runId}이다. ingestWeeklyAnalysis 호출 시 runId를 함께 보내라.`,
     "원칙: 스냅샷에 없는 사실을 만들지 마라. 확인된 사실과 해석을 구분하라. 정치 뉴스는 진영 판단 없이 사건 자체의 중요성으로 다뤄라. 모든 기사에 시장 전망을 강제하지 마라. 수치는 스냅샷 값을 그대로 쓰고 단위·기준 기간을 밝혀라. ETF는 지수가 아닌 추종 ETF 가격임을 밝혀라.",
     "구성: 1) 이번 주 핵심 사건 2) 시장·금리·위험 3) 경제지표 4) 정치·정책 5) 다음 주 일정과 확인할 사항. 각 문단 끝에 근거 출처 URL을 스냅샷의 sources에서 골라 표기하라.",
     "historicalContext를 활용해 최신값 나열을 피하고, 현재 상태가 역사적으로 얼마나 이례적인지(장기 평균·5·10·20년 평균·백분위·경기침체기 평균 대비), 전주·전월·전년 대비 어떻게 달라졌는지 설명하라. 이전 경기순환·정책 국면과 비교할 때는 유사한 부분과 다른 부분을 모두 밝혀라. 비교 기간(sampleFrom~latestDate)과 계산 방법(method), limitation이 있는 지표의 한계(짧은 표본·정의 변경)를 함께 명시하라. 유사성만으로 미래를 단정하지 마라.",
@@ -1434,7 +1398,6 @@ async function runJobByKey(ctx: Ctx, key: JobKey, trigger: string, force: boolea
     case "weekly": return runWeeklyJob(ctx, trigger, { force });
   }
 }
-
 
 // Summarizes zod validation issues (path + code, never payload values)
 // so a format rejection is diagnosable from the run log alone. The Dec
@@ -1614,7 +1577,6 @@ export const Actions = {
       return result;
     },
   }),
-
 
   setContactEmail: defineAction({
     description:
@@ -2024,33 +1986,55 @@ export const Actions = {
       };
       const jobKey = jobByProvider[args.provider] ?? "calendar";
       const connector = ["fred", "bea", "congress", "finnhub", "fred-vintages"].includes(args.provider);
+      const partByProvider: Record<string, string> = {
+        fred: "fred", bea: "bea", congress: "congress",
+        finnhub: "finnhub", "fred-vintages": "vintages",
+      };
       const runId = await startOperationRun(ctx, jobKey, "manual", {
         agentTasks: connector || args.provider === "calendar" ? 1 : 0,
         summary: `${args.provider} 수동 새로고침`,
+        parts: args.provider === "calendar"
+          ? ["official", "fred-releases", "schedule"]
+          : connector ? [partByProvider[args.provider] as string] : [],
       });
       let result: ProviderRunResult;
       if (args.provider === "fred" || args.provider === "bea" || args.provider === "congress" || args.provider === "finnhub" || args.provider === "fred-vintages") {
-        result = await startConnectorRefresh(ctx, args.provider);
+        result = await startConnectorRefresh(ctx, args.provider, { runId });
         if (!result.ok) {
-          await finishOperationRun(ctx, runId, jobKey, false, {
+          await finishIngestRun(ctx, jobKey, false, {
+            runId, partKey: partByProvider[args.provider],
             summary: `${args.provider} 수동 수집 시작 실패`, error: result.error,
           });
         }
-        // On success the ingest action finishes this run.
+        // On success the ingest callback records this run's part.
       } else if (args.provider === "calendar") {
         result = await runProvider(ctx, "calendar", { force: args.force });
-        // FRED release dates + BLS/earnings agent collection run alongside.
-        await startConnectorRefresh(ctx, "fred-releases");
-        await startScheduleRefresh(ctx);
+        await finishIngestRun(ctx, "calendar", result.ok, {
+          runId, partKey: "official",
+          summary: result.ok ? `공식 일정 ${result.itemCount ?? 0}건 저장` : "캘린더 수동 수집 실패",
+          updated: result.itemCount, error: result.error,
+        });
+        // FRED release dates + BLS/earnings agent collection run
+        // alongside as parts of this same run.
+        const releases = await startConnectorRefresh(ctx, "fred-releases", { runId });
+        if (!releases.ok) {
+          await finishIngestRun(ctx, "calendar", false, {
+            runId, partKey: "fred-releases",
+            summary: "FRED 발표일정 수집 시작 실패", error: releases.error,
+          });
+        }
+        const schedule = await startScheduleRefresh(ctx, runId);
+        if (!schedule.ok) {
+          await finishIngestRun(ctx, "calendar", false, {
+            runId, partKey: "schedule",
+            summary: "BLS·실적 일정 수집 시작 실패", error: schedule.error,
+          });
+        }
         if (result.ok) {
           result = {
             ...result,
             message: "공식 일정(BEA·Census·EIA·국채 입찰·FOMC)을 수집했고, FRED 발표일정과 BLS·실적 일정 수집도 시작했습니다.",
           };
-        } else {
-          await finishOperationRun(ctx, runId, jobKey, false, {
-            summary: "캘린더 수동 수집 실패", error: result.error,
-          });
         }
       } else {
         result = await runProvider(ctx, args.provider, { force: args.force });
@@ -2074,11 +2058,17 @@ export const Actions = {
       idempotencyKey: idempotencyKeySchema,
       backfillJob: z.string().max(40).nullable().optional(),
       chunkLabel: z.string().max(80).nullable().optional(),
+      runId: runIdSchema,
     }),
     response: z.object({ result: providerRunSchema, duplicate: z.boolean().optional() }),
     async handler(ctx, args) {
     return withIngestGuard(ctx, "ingestConnectorData", args, async () => {
       const provider = args.provider;
+      const jobKey: JobKey = provider === "fred" ? "fred" : "releases";
+      const stale = await staleCallbackReason(ctx, jobKey, args.runId, provider);
+      if (stale) {
+        return { result: { provider, ok: false, skipped: true, httpStatus: null, itemCount: null, error: stale, message: null } as ProviderRunResult };
+      }
       const endpoint =
         provider === "fred"
           ? "https://api.stlouisfed.org/fred/series/observations (custom.fred 커넥터)"
@@ -2102,9 +2092,12 @@ export const Actions = {
           error,
           startedAt,
         });
-        await finishLatestOperationRun(ctx, [provider === "fred" ? "fred" : "releases"], false, {
-          summary: `${provider.toUpperCase()} 수집 실패 (기존 데이터 유지)`, error,
-        });
+        if (!args.backfillJob) {
+          await finishIngestRun(ctx, jobKey, false, {
+            runId: args.runId, partKey: provider,
+            summary: `${provider.toUpperCase()} 수집 실패 (기존 데이터 유지)`, error,
+          });
+        }
         invalidate(ctx, "indicators", "operations");
         return { provider, ok: false, skipped: false, httpStatus, itemCount: null, error, message: null };
       };
@@ -2247,9 +2240,12 @@ export const Actions = {
           total, failures,
         });
       }
-      await finishLatestOperationRun(ctx, [provider === "fred" ? "fred" : "releases"], true, {
-        summary: `${provider.toUpperCase()} 관측값 ${total}건 저장`, updated: total,
-      });
+      if (!args.backfillJob) {
+        await finishIngestRun(ctx, jobKey, true, {
+          runId: args.runId, partKey: provider,
+          summary: `${provider.toUpperCase()} 관측값 ${total}건 저장`, updated: total,
+        });
+      }
       invalidate(ctx, "indicators", "operations");
       return {
         result: {
@@ -2272,10 +2268,14 @@ export const Actions = {
   ingestFinnhubData: defineAction({
     description:
       "Receives Finnhub quotes and earnings-calendar rows collected through the custom.finnhub Secure Vault connector as a base64 JSON file, stores prices for the tracked ETF proxies/sector ETFs/stocks/watchlist (preserving daily history), stores earnings dates with EPS/revenue estimates as unconfirmed vendor schedule entries, and records the provider outcome. Contains no credentials.",
-    request: z.object({ payloadBase64: z.string().min(2).max(8_000_000), payloadSha256: payloadSha256Schema, idempotencyKey: idempotencyKeySchema }),
+    request: z.object({ payloadBase64: z.string().min(2).max(8_000_000), payloadSha256: payloadSha256Schema, idempotencyKey: idempotencyKeySchema, runId: runIdSchema }),
     response: z.object({ result: providerRunSchema, duplicate: z.boolean().optional() }),
     async handler(ctx, args) {
     return withIngestGuard(ctx, "ingestFinnhubData", args, async () => {
+      const stale = await staleCallbackReason(ctx, "quotes", args.runId, "finnhub");
+      if (stale) {
+        return { result: { provider: "finnhub", ok: false, skipped: true, httpStatus: null, itemCount: null, error: stale, message: null } as ProviderRunResult };
+      }
       const endpoint =
         "https://finnhub.io/api/v1/quote + /calendar/earnings (custom.finnhub 커넥터)";
       const db = ctx.db<typeof schema>();
@@ -2289,7 +2289,8 @@ export const Actions = {
         await recordProviderOutcome(ctx, "finnhub", {
           endpoint, httpStatus, itemCount: null, error, startedAt,
         });
-        await finishLatestOperationRun(ctx, ["quotes"], false, {
+        await finishIngestRun(ctx, "quotes", false, {
+          runId: args.runId, partKey: "finnhub",
           summary: "Finnhub 시세 수집 실패 (기존 시세 유지)", error,
         });
         invalidate(ctx, "quotes", "calendar", "operations");
@@ -2482,7 +2483,8 @@ export const Actions = {
         error: null,
         startedAt,
       });
-      await finishLatestOperationRun(ctx, ["quotes"], true, {
+      await finishIngestRun(ctx, "quotes", true, {
+        runId: args.runId, partKey: "finnhub",
         summary: `Finnhub 시세 ${storedQuotes}종목, 실적 일정 ${savedEarnings}건 저장`,
         updated: storedQuotes + savedEarnings,
       });
@@ -2541,18 +2543,31 @@ export const Actions = {
       }
       await writeSettingValue(ctx, "refresh_all_last_at", new Date().toISOString());
       const base: ProviderId[] = ["bls", "treasury", "fedreg", "fedrss", "quotes", "calendar"];
+      // Initial load: FRED observations + vintages share one fred
+      // run, release dates + schedule share one calendar run, so
+      // their callbacks record parts of the same execution instead
+      // of competing for the job lease.
+      const initialFredRun = args.initial
+        ? await startOperationRun(ctx, "fred", "manual", {
+          agentTasks: 2, summary: "FRED 관측값·빈티지 초기 수집", parts: ["fred", "vintages"],
+        }) : undefined;
+      const initialCalendarRun = args.initial
+        ? await startOperationRun(ctx, "calendar", "manual", {
+          agentTasks: 2, summary: "FRED 발표일정·BLS/실적 일정 초기 수집",
+          parts: ["fred-releases", "schedule"],
+        }) : undefined;
       const [results, sec] = await Promise.all([
         Promise.all([
           ...base.map((p) => runProvider(ctx, p, { force: args.force })),
-          startConnectorRefresh(ctx, "fred"),
+          startConnectorRefresh(ctx, "fred", { runId: initialFredRun }),
           startConnectorRefresh(ctx, "bea"),
           startConnectorRefresh(ctx, "congress"),
           startConnectorRefresh(ctx, "finnhub"),
           ...(args.initial
             ? [
-                startConnectorRefresh(ctx, "fred-releases"),
-                startConnectorRefresh(ctx, "fred-vintages"),
-                startScheduleRefresh(ctx),
+                startConnectorRefresh(ctx, "fred-releases", { runId: initialCalendarRun }),
+                startConnectorRefresh(ctx, "fred-vintages", { runId: initialFredRun }),
+                startScheduleRefresh(ctx, initialCalendarRun),
               ]
             : []),
         ]),
@@ -2575,12 +2590,11 @@ export const Actions = {
   },
   }),
 
-
-
   ingestNews: defineAction({
     description:
       "Receives verified news events from the collection pipeline, deduplicates against stored events (event key, then title similarity), merges sources/claims, preserves change history, and stores the result.",
     request: z.object({
+      runId: runIdSchema,
       runNote: z.string().max(1000).optional(),
       events: z
         .array(
@@ -2629,6 +2643,8 @@ export const Actions = {
     }),
     response: z.object({ inserted: z.number(), updated: z.number(), excluded: z.number(), total: z.number() }),
     async handler(ctx, args) {
+      const stale = await staleCallbackReason(ctx, "news", args.runId, "news");
+      if (stale) throw new Error(stale);
       const db = ctx.db<typeof schema>();
       const now = new Date();
       const recent = await db
@@ -2757,7 +2773,8 @@ export const Actions = {
         verificationJson: JSON.stringify(verificationMix),
         runNote: args.runNote ?? null,
       });
-      await finishLatestOperationRun(ctx, ["news"], true, {
+      await finishIngestRun(ctx, "news", true, {
+        runId: args.runId, partKey: "news",
         summary: inserted + updated === 0
           ? "새 사실이 없어 기사를 생성하지 않았습니다"
           : `뉴스 신규 ${inserted}건, 기존 사건 갱신 ${updated}건, 제외 ${excluded}건`,
@@ -2767,8 +2784,6 @@ export const Actions = {
       return { inserted, updated, excluded, total: all.length };
     },
   }),
-
-
 
   getDataCatalog: defineAction({
     description:
@@ -3316,10 +3331,14 @@ export const Actions = {
   ingestCongressData: defineAction({
     description:
       "Receives bills and committee meetings collected through the custom.congress-gov Secure Vault connector as a base64 JSON file, derives each bill's legislative stage from its full action list, stores bills, hearing calendar entries, and records the provider outcome. Contains no credentials.",
-    request: z.object({ payloadBase64: z.string().min(2).max(16_000_000), payloadSha256: payloadSha256Schema, idempotencyKey: idempotencyKeySchema }),
+    request: z.object({ payloadBase64: z.string().min(2).max(16_000_000), payloadSha256: payloadSha256Schema, idempotencyKey: idempotencyKeySchema, runId: runIdSchema }),
     response: z.object({ result: providerRunSchema, duplicate: z.boolean().optional() }),
     async handler(ctx, args) {
     return withIngestGuard(ctx, "ingestCongressData", args, async () => {
+      const stale = await staleCallbackReason(ctx, "politics", args.runId, "congress");
+      if (stale) {
+        return { result: { provider: "congress", ok: false, skipped: true, httpStatus: null, itemCount: null, error: stale, message: null } as ProviderRunResult };
+      }
       const db = ctx.db<typeof schema>();
       const endpoint = "https://api.congress.gov/v3/bill (custom.congress-gov 커넥터)";
       const statusRows = await db
@@ -3332,7 +3351,8 @@ export const Actions = {
         await recordProviderOutcome(ctx, "congress", {
           endpoint, httpStatus, itemCount: null, error, startedAt,
         });
-        await finishLatestOperationRun(ctx, ["politics"], false, {
+        await finishIngestRun(ctx, "politics", false, {
+          runId: args.runId, partKey: "congress",
           summary: "Congress.gov 수집 실패 (기존 법안 유지)", error,
         });
         invalidate(ctx, "policy", "calendar", "operations");
@@ -3516,7 +3536,8 @@ export const Actions = {
         error: null,
         startedAt,
       });
-      await finishLatestOperationRun(ctx, ["politics"], true, {
+      await finishIngestRun(ctx, "politics", true, {
+        runId: args.runId, partKey: "congress",
         summary: `Congress.gov 법안 ${billCount}건 저장`, updated: billCount,
       });
       invalidate(ctx, "policy", "calendar", "operations");
@@ -3654,10 +3675,15 @@ export const Actions = {
       idempotencyKey: idempotencyKeySchema,
       backfillJob: z.string().max(40).nullable().optional(),
       chunkLabel: z.string().max(80).nullable().optional(),
+      runId: runIdSchema,
     }),
     response: z.object({ result: providerRunSchema, duplicate: z.boolean().optional() }),
     async handler(ctx, args) {
     return withIngestGuard(ctx, "ingestVintages", args, async () => {
+      const stale = await staleCallbackReason(ctx, "fred", args.runId, "vintages");
+      if (stale) {
+        return { result: { provider: "fred", ok: false, skipped: true, httpStatus: null, itemCount: null, error: stale, message: null } as ProviderRunResult };
+      }
       const db = ctx.db<typeof schema>();
       const endpoint = "https://api.stlouisfed.org/fred/series/observations?output_type=1 (ALFRED 빈티지, custom.fred 커넥터)";
       const startedAt = new Date();
@@ -3745,6 +3771,14 @@ export const Actions = {
           counts: { vintageRows: total },
         });
       }
+      if (!args.backfillJob) {
+        await finishIngestRun(ctx, "fred", total > 0, {
+          runId: args.runId, partKey: "vintages",
+          summary: total > 0 ? `ALFRED 빈티지 ${total}건 저장` : "빈티지 수집 실패",
+          updated: total,
+          error: total === 0 ? `빈티지 수집 실패: ${parsed.data.failures.join(", ") || "데이터 없음"}` : null,
+        });
+      }
       invalidate(ctx, "vintages", "operations", "dashboard");
       return {
         result: {
@@ -3757,7 +3791,6 @@ export const Actions = {
     });
   },
   }),
-
 
   getVintages: defineAction({
     description:
@@ -3831,10 +3864,14 @@ export const Actions = {
   ingestReleaseCalendar: defineAction({
     description:
       "Receives FRED release-calendar dates collected through the custom.fred connector and stores them as calendar events with each agency's standard Eastern release time.",
-    request: z.object({ payloadBase64: z.string().min(2).max(4_000_000), payloadSha256: payloadSha256Schema, idempotencyKey: idempotencyKeySchema }),
+    request: z.object({ payloadBase64: z.string().min(2).max(4_000_000), payloadSha256: payloadSha256Schema, idempotencyKey: idempotencyKeySchema, runId: runIdSchema }),
     response: z.object({ result: providerRunSchema, duplicate: z.boolean().optional() }),
     async handler(ctx, args) {
     return withIngestGuard(ctx, "ingestReleaseCalendar", args, async () => {
+      const stale = await staleCallbackReason(ctx, "calendar", args.runId, "fred-releases");
+      if (stale) {
+        return { result: { provider: "calendar", ok: false, skipped: true, httpStatus: null, itemCount: null, error: stale, message: null } as ProviderRunResult };
+      }
       const startedAt = new Date();
       let payload: unknown;
       try {
@@ -3888,7 +3925,8 @@ export const Actions = {
         }
       }
       const { saved } = await saveCalendarEvents(ctx, events);
-      await finishLatestOperationRun(ctx, ["calendar"], true, {
+      await finishIngestRun(ctx, "calendar", true, {
+        runId: args.runId, partKey: "fred-releases",
         summary: `FRED 발표일정 ${saved}건 저장`, updated: saved,
       });
       await recordProviderOutcome(ctx, "calendar", {
@@ -3914,6 +3952,7 @@ export const Actions = {
     description:
       "Receives calendar events verified by the schedule agent task (BLS release schedule from bls.gov, earnings dates from company IR) and stores them with reschedule tracking. Consensus values are stored only when the task cites a verified source.",
     request: z.object({
+      runId: runIdSchema,
       events: z
         .array(
           z.object({
@@ -3937,11 +3976,14 @@ export const Actions = {
     }),
     response: z.object({ saved: z.number(), changed: z.number() }),
     async handler(ctx, args) {
+      const stale = await staleCallbackReason(ctx, "calendar", args.runId, "schedule");
+      if (stale) throw new Error(stale);
       const result = await saveCalendarEvents(
         ctx,
         args.events.map((e) => ({ ...e, eventTimeEt: e.eventTimeEt ?? null })),
       );
-      await finishLatestOperationRun(ctx, ["calendar"], true, {
+      await finishIngestRun(ctx, "calendar", true, {
+        runId: args.runId, partKey: "schedule",
         summary: `BLS·실적 일정 ${result.saved}건 저장 (변경 ${result.changed}건)`,
         updated: result.saved,
       });
@@ -4061,7 +4103,6 @@ export const Actions = {
       };
     },
   }),
-
 
   getActionCatalog: defineAction({
     description:
@@ -4618,6 +4659,7 @@ export const Actions = {
     request: z.object({
       weekKey: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       narrative: z.string().trim().min(50).max(120000),
+      runId: runIdSchema,
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -4629,15 +4671,16 @@ export const Actions = {
         narrative: args.narrative, updatedAt: new Date(),
       }).where(eq(schema.weeklyReports.weekKey, args.weekKey));
       // The weekly run already finished at snapshot creation; the
-      // narrative arrival only annotates that record.
-      const latestWeekly = await db.select().from(schema.operationRuns)
-        .where(eq(schema.operationRuns.jobKey, "weekly"))
-        .orderBy(desc(schema.operationRuns.id)).limit(1);
-      if (latestWeekly[0]) {
+      // narrative arrival only annotates that same run (by runId,
+      // never whichever weekly run is latest).
+      if (args.runId !== undefined) {
         await db.update(schema.operationRuns).set({
           summary: "주간 종합 분석 완료 (스냅샷·서술 저장)",
           updated: 1,
-        }).where(eq(schema.operationRuns.id, latestWeekly[0].id));
+        }).where(and(
+          eq(schema.operationRuns.id, args.runId),
+          eq(schema.operationRuns.jobKey, "weekly"),
+        ));
       }
       invalidate(ctx, "research", "indicators", "operations");
       return { ok: true };
@@ -4959,6 +5002,7 @@ function titleSimilarity(a: string, b: string): number {
 function buildNewsTaskMessage(
   existing: { eventKey: string; titleKo: string; updatedAt: Date }[],
   indicatorSnapshot: string,
+  runId?: number,
 ): string {
   const existingList =
     existing.length > 0
@@ -4999,6 +5043,6 @@ function buildNewsTaskMessage(
     "## 5단계 품질 감사 (audit)",
     "저장 전에 스스로 점검하라: 분야 누락, 중복 사건, 날짜 오류, 수치 오류, 사실과 추론의 혼합, 정치 보도 편향(특정 진영에 유리한 사건 선별·표현이 없는지, 반대 측 공식 반응이 있으면 포함했는지), 원문 링크 유효성, whatChanged와 whyItMatters가 모든 기사에 있는지. 문제가 있으면 고친 뒤 저장하라. 점검 결과와 탐색 공백은 runNote에 한 문단으로 적어라.",
     "",
-    "완료하면 ingestNews 액션을 호출해 events 배열과 runNote를 저장하라. 새 사실이 하나도 없으면 events를 빈 배열로 호출해 실행 기록만 남기고, 기존 기사를 반복 게시하지 마라. 검증되지 않은 사건은 UNVERIFIED로 표시하되, 근거 없는 추측성 사건은 아예 넣지 마라. runNote에는 탐색한 분야와 출처 수, 검증 수준별 건수, 중복으로 통합한 건수, 근거 부족으로 제외한 후보와 그 사유, 탐색 공백을 구체적으로 적어라 (신규·갱신·제외 건수는 시스템이 실제 저장 결과로 계산해 화면에 표시한다).",
+    `완료하면 ingestNews 액션을 호출해 events 배열과 runNote${runId ? `와 runId=${runId}` : ""}를 저장하라. 새 사실이 하나도 없으면 events를 빈 배열로 호출해 실행 기록만 남기고, 기존 기사를 반복 게시하지 마라. 검증되지 않은 사건은 UNVERIFIED로 표시하되, 근거 없는 추측성 사건은 아예 넣지 마라. runNote에는 탐색한 분야와 출처 수, 검증 수준별 건수, 중복으로 통합한 건수, 근거 부족으로 제외한 후보와 그 사유, 탐색 공백을 구체적으로 적어라 (신규·갱신·제외 건수는 시스템이 실제 저장 결과로 계산해 화면에 표시한다).`,
   ].join("\n");
 }
