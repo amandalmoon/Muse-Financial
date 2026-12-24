@@ -20,6 +20,7 @@ seriesPk,
 type SeriesDef,
 } from "./providers";
 import * as schema from "./schema";
+import { invalidate } from "./invalidate";
 import {
 REGIMES,
 downsample,
@@ -647,13 +648,13 @@ async function loadResearchData(ctx: Ctx): Promise<ResearchData> {
 
   const priceRows = await db
     .select({
-      symbol: schema.priceHistory.symbol,
-      date: schema.priceHistory.date,
-      close: schema.priceHistory.close,
-      volume: schema.priceHistory.volume,
+      symbol: schema.priceHistoryCanonical.symbol,
+      date: schema.priceHistoryCanonical.date,
+      close: schema.priceHistoryCanonical.close,
+      volume: schema.priceHistoryCanonical.volume,
     })
-    .from(schema.priceHistory)
-    .orderBy(schema.priceHistory.symbol, schema.priceHistory.date);
+    .from(schema.priceHistoryCanonical)
+    .orderBy(schema.priceHistoryCanonical.symbol, schema.priceHistoryCanonical.date);
   const prices = new Map<string, Point[]>();
   const priceMeta = new Map<string, { first: string | null; last: string | null; count: number; volumeCount: number }>();
   for (const row of priceRows) {
@@ -3023,12 +3024,51 @@ async function generateAndStore(ctx: Ctx): Promise<ResearchWorkspace> {
       inArray(schema.researchReports.id, old.map((row) => row.id)),
     );
   }
-  ctx.invalidateQueries();
+  invalidate(ctx, "research");
   return workspace;
 }
 
 export function createResearchActions() {
   return {
+    // Lightweight heads for the home report buttons: reads the
+    // latest stored bundle only and never generates one, so the
+    // home screen can show each report's as-of date and first
+    // summary line without loading the full workspace.
+    getResearchReportHeads: defineAction({
+      description:
+        "Returns the three stored research reports' heads (id, code, title, as-of date, generated time, first executive-summary line) from the latest stored bundle for the home screen buttons. Read-only; returns an empty list when no bundle is stored and never generates one.",
+      request: z.object({}),
+      response: z.object({
+        generatedAt: z.string().nullable(),
+        heads: z.array(z.object({
+          id: z.string(), code: z.string(), title: z.string(),
+          asOf: z.string(), summaryLine: z.string().nullable(),
+        })),
+      }),
+      async handler(ctx) {
+        const db = ctx.db<typeof schema>();
+        const rows = await db
+          .select()
+          .from(schema.researchReports)
+          .where(eq(schema.researchReports.reportType, "bundle"))
+          .orderBy(desc(schema.researchReports.generatedAt))
+          .limit(1);
+        const row = rows[0];
+        if (!row) return { generatedAt: null, heads: [] };
+        try {
+          const parsed = researchWorkspaceSchema.parse(JSON.parse(row.payloadJson) as unknown);
+          return {
+            generatedAt: parsed.generatedAt,
+            heads: parsed.reports.map((r) => ({
+              id: r.id, code: r.code, title: r.title, asOf: r.asOf,
+              summaryLine: r.executiveSummary[0] ?? null,
+            })),
+          };
+        } catch {
+          return { generatedAt: null, heads: [] };
+        }
+      },
+    }),
     getResearchWorkspace: defineAction({
       description:
         "Returns the analytical research workspace: pre-analysis data inspection, quantitative methods with computed examples, 11-domain economic-state analysis, historical regime comparison, cross-market interactions, event studies, the three test reports (Daily Market Intelligence, US Macroeconomic Historical Review, Financial Risk Assessment), self-audit checks and unanswered questions. Uses the latest stored report bundle when available and flags it stale when underlying data changed; generates and stores a bundle on first use. No composite risk score or crisis probability is produced.",

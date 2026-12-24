@@ -4,15 +4,156 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f3ee" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111820" />
     <!-- Empty inline icon: stops the browser fetching /favicon.ico, which
          lives outside the space's routes and fails auth. -->
     <link rel="icon" href="data:," />
     <title>Financial Monitor</title>
+    <!-- Boot styles are inline in <head> so the fallback below paints
+         even if the hashed CSS asset stalls or 404s. The external
+         stylesheet the build injects is render-blocking: nothing in
+         <body> paints, and no body script runs, until it settles. -->
+    <style>
+      [data-fm-boot] {
+        font-family: -apple-system, "Segoe UI", "Malgun Gothic", sans-serif;
+        padding: 48px 20px;
+        color: #192b32;
+        background: #f5f3ee;
+        min-height: 60vh;
+      }
+      [data-fm-boot] .fm-boot-title { font-size: 24px; font-weight: 700; margin: 0; }
+      [data-fm-boot] .fm-boot-title span { color: #856844; }
+      [data-fm-boot-msg] { font-size: 14px; color: #42545c; margin: 12px 0 0; line-height: 1.6; }
+      [data-fm-boot-bar] {
+        margin-top: 18px; height: 3px; width: 180px; max-width: 70vw;
+        background: #d9d2c2; overflow: hidden;
+      }
+      [data-fm-boot-bar] i {
+        display: block; height: 100%; width: 40%; background: #856844;
+        animation: fm-boot-slide 1.2s ease-in-out infinite alternate;
+      }
+      @keyframes fm-boot-slide {
+        from { transform: translateX(-60%); }
+        to { transform: translateX(210%); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        [data-fm-boot-bar] i { animation: none; width: 100%; }
+      }
+      [data-fm-boot-reload] {
+        margin-top: 16px; padding: 10px 18px; font-size: 14px; font-weight: 700;
+        border: 1px solid #b9b09a; background: #fbfaf6; color: #192b32; cursor: pointer;
+      }
+      @media (prefers-color-scheme: dark) {
+        [data-fm-boot] { color: #e9e4d8; background: #111820; }
+        [data-fm-boot-msg] { color: #b8c5cf; }
+        [data-fm-boot-bar] { background: #2c3a47; }
+        [data-fm-boot-reload] { border-color: #44586c; background: #17212c; color: #e9e4d8; }
+      }
+    </style>
+    <!-- Boot watchdog. This inline script must stay BEFORE the module
+         script tag below: the build replaces that tag with the hashed
+         CSS+JS assets in place, and a pending stylesheet blocks both
+         body painting and body scripts — a watchdog in <body> can be
+         stalled by the very failure it exists to report.
+         Failure it covers: a cached copy of this HTML pointing at a
+         hashed bundle a newer build deleted (meta http-equiv
+         Cache-Control does not stop document caching; only a real
+         response header does, and that is the host's). The asset
+         error fires immediately, so retry once with a cache-busting
+         URL instead of leaving the user on a stuck loading screen;
+         location.reload() alone can re-serve the same cached HTML. -->
+    <script>
+      (function () {
+        var RELOAD_KEY = "fm-boot-reload-at";
+        var pendingMsg = null;
+        function bootEl() {
+          return document.querySelector("[data-fm-boot]");
+        }
+        function show(msg) {
+          pendingMsg = msg;
+          var boot = bootEl();
+          if (!boot) return;
+          var msgEl = boot.querySelector("[data-fm-boot-msg]");
+          var btn = boot.querySelector("[data-fm-boot-reload]");
+          if (msgEl) msgEl.textContent = msg;
+          if (btn) btn.hidden = false;
+        }
+        function cacheBustReload() {
+          try {
+            sessionStorage.setItem(RELOAD_KEY, String(Date.now()));
+          } catch (e) { /* storage is only a loop guard */ }
+          location.replace(location.pathname + "?fm-reload=" + Date.now());
+        }
+        window.__fmBootReload = cacheBustReload;
+        function autoRetryOnce() {
+          var last = 0;
+          try {
+            last = Number(sessionStorage.getItem(RELOAD_KEY) || 0);
+          } catch (e) { /* fall through and retry */ }
+          if (Date.now() - last < 5 * 60 * 1000) return false;
+          cacheBustReload();
+          return true;
+        }
+        // Hashed CSS/JS failed to load before React mounted: almost
+        // always stale cached HTML. Retry fresh once, right away.
+        window.addEventListener("error", function (ev) {
+          var t = ev.target;
+          if (!t || (t.tagName !== "SCRIPT" && t.tagName !== "LINK")) return;
+          if (window.__fmMounted) return;
+          if (!autoRetryOnce()) {
+            show("화면 파일을 불러오지 못했습니다. 연결 상태를 확인한 뒤 다시 불러오세요. 저장된 데이터는 그대로입니다.");
+          }
+        }, true);
+        document.addEventListener("DOMContentLoaded", function () {
+          if (pendingMsg && bootEl()) show(pendingMsg);
+        });
+        // Slow device / slow connection: say so and offer the reload
+        // early instead of a silent 20s wait.
+        setTimeout(function () {
+          if (bootEl() && !window.__fmMounted) {
+            show("평소보다 오래 걸리고 있습니다. 연결이 느리거나 수집 작업이 동시에 실행 중일 수 있습니다. 잠시 기다리거나 다시 불러오세요.");
+          }
+        }, 8000);
+        // Still not mounted: one automatic fresh retry, then a clear
+        // message with the manual button.
+        setTimeout(function () {
+          if (!bootEl() || window.__fmMounted) return;
+          if (!autoRetryOnce()) {
+            show("화면을 불러오지 못했습니다. 연결 상태를 확인한 뒤 다시 불러오세요. 저장된 데이터는 그대로입니다.");
+          }
+        }, 20000);
+      })();
+    </script>
     <script src="./src/main.tsx" type="module"></script>
   </head>
   <body>
     <div
       data-generated-space-root=""
-    ></div>
+    >
+      <!-- Static boot fallback: visible until React mounts and replaces
+           it. If the JS bundle fails to load/parse on the device, this
+           is what the user sees instead of a blank white page. -->
+      <div data-fm-boot="">
+        <p class="fm-boot-title">
+          Financial <span>Monitor</span>
+        </p>
+        <div data-fm-boot-bar="" aria-hidden="true"><i></i></div>
+        <p data-fm-boot-msg="" role="status">
+          화면을 불러오는 중입니다…
+        </p>
+        <button
+          data-fm-boot-reload=""
+          type="button"
+          hidden
+          onclick="window.__fmBootReload ? window.__fmBootReload() : location.reload()"
+        >
+          다시 불러오기
+        </button>
+        <noscript>
+          <p>이 화면은 JavaScript가 필요합니다. 브라우저 설정에서 JavaScript를 켜 주세요.</p>
+        </noscript>
+      </div>
+    </div>
   </body>
 </html>

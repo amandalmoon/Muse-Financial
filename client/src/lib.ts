@@ -1,7 +1,11 @@
 import type { ApiResponse } from "./api";
 import type { api } from "./api";
 
-export type Dashboard = ApiResponse<typeof api, "getDashboard">;
+// getDashboard/getAlerts are version-token gated (P0-2): the full
+// payload variant is what screens render; the unchanged variant is
+// resolved to the cached payload in query-scope.ts.
+export type Dashboard = Extract<ApiResponse<typeof api, "getDashboard">, { unchanged: false }>;
+export type AlertsData = Extract<ApiResponse<typeof api, "getAlerts">, { unchanged: false }>;
 export type Indicator = Dashboard["indicators"][number];
 export type Quote = Dashboard["quotes"][number];
 export type NewsItem = Dashboard["news"][number];
@@ -236,7 +240,17 @@ export function providerState(p: ProviderStatus): { label: string; tone: "ok" | 
     return { label: "커넥터 수집 중", tone: "warn" };
   }
   if (p.lastError && (!p.lastSuccessAt || new Date(p.lastAttemptAt) > new Date(p.lastSuccessAt))) {
-    return { label: p.lastSuccessAt ? "최근 수집 실패 · 기존 데이터 유지" : "수집 실패", tone: "bad" };
+    // Freshness budget aligns with the banner/quality audit (48h):
+    // a recent failure with a fresh stored success (incl. fallback
+    // sources) is degraded (warn), not an outage. bad is reserved
+    // for no success or success older than the budget, so the top
+    // alert only fires when displayed data is actually stale.
+    const successAgeH = p.lastSuccessAt
+      ? (Date.now() - new Date(p.lastSuccessAt).getTime()) / 3600000 : null;
+    if (successAgeH !== null && successAgeH <= 48) {
+      return { label: "최근 수집 실패 · 저장본 신선 (대체 출처 보완 가능)", tone: "warn" };
+    }
+    return { label: p.lastSuccessAt ? "수집 실패 · 데이터 오래됨" : "수집 실패", tone: "bad" };
   }
   if (p.lastSuccessAt) {
     const ageH = (Date.now() - new Date(p.lastSuccessAt).getTime()) / 3600000;

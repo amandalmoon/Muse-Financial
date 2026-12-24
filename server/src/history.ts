@@ -10,7 +10,15 @@
 
 import { defineAction, z, type Ctx } from "@hatch/space-sdk";
 import { desc, eq, sql } from "drizzle-orm";
-import type { BatchItem } from "drizzle-orm/batch";
+import {
+NORMALIZATION_PAUSE_MESSAGE,
+countAndLatestFiled,
+insertFacts,
+isNormalizationActive,
+loadFacts,
+type FactInsert,
+type FactRow,
+} from "./financials-store";
 import {
 INSTRUMENTS,
 SERIES_CATALOG,
@@ -23,17 +31,19 @@ seriesMeta,
 seriesPk,
 } from "./providers";
 import * as schema from "./schema";
+import { invalidate } from "./invalidate";
+import { idempotencyKeySchema, payloadSha256Schema, withIdempotency, withIngestGuard } from "./idempotency";
 import { GRADE_LABEL_KO, gradePriority, isEquityType, type Grade } from "./grades";
 import {
-  FUNDAMENTAL_BANDS,
-  bandCheck,
-  denominatorChecks,
-  gateFrom,
-  gateSchema,
-  revenueContinuityChecks,
-  stalenessCheck,
-  type Band,
-  type GateCheck,
+FUNDAMENTAL_BANDS,
+bandCheck,
+denominatorChecks,
+gateFrom,
+gateSchema,
+revenueContinuityChecks,
+stalenessCheck,
+type Band,
+type GateCheck,
 } from "./plausibility";
 
 // --- small statistics helpers (formulas are surfaced in the UI) ---
@@ -197,7 +207,7 @@ async function storedCounts(ctx: Ctx): Promise<Record<string, number>> {
 // --- FRED / BEA / vintage / audit / events agent-task messages ---
 
 const GUARD =
-  "API 키를 직접 읽거나 출력하거나 다른 주소로 보내지 마라. 헬퍼 실행이 실패해 파일이 없으면 실패 사유를 그대로 보고하고 다음 구간으로 넘어가라. 임의의 값으로 대체하지 마라.";
+  "API 키를 직접 읽거나 출력하거나 다른 주소로 보내지 마라. 헬퍼 실행이 실패해 파일이 없으면 실패 사유를 그대로 보고하고 다음 구간으로 넘어가라. 임의의 값으로 대체하지 마라. 주입 액션을 호출할 때는 sha256sum으로 구한 파일 체크섬을 payloadSha256으로, 실행·구간마다 새로 만든 idempotencyKey(예: 작업명-날짜시각-체크섬 앞 12자)를 함께 보내라. 같은 호출을 재시도할 때는 같은 키를 쓰고, 응답에 duplicate=true가 오면 이미 저장된 것이니 다시 보내지 마라.";
 
 function fredChunks(): { label: string; series: string[]; start: string }[] {
   // Daily series carry tens of thousands of observations; chunk by a few
@@ -1037,6 +1047,9 @@ export interface FinancialCollectResult {
   total: number;
   failures: string[];
   perTicker: Record<string, number>;
+  // True when the normalization migration window paused collection.
+  // Not a failure: callers must not count it toward auto-pause.
+  paused?: boolean;
 }
 
 // Stamp per-member collection progress so batch collection can walk the
@@ -1071,7 +1084,12 @@ async function collectForCompanies(
   companies: { ticker: string; cik: string }[],
   concurrency = 1,
 ): Promise<FinancialCollectResult> {
-  const db = ctx.db<typeof schema>();
+  // Normalization window: writing facts while the chunk migration copies
+  // ticker-by-ticker could lose rows at swap time, so collection pauses
+  // cleanly (not a failure) until the migration completes.
+  if (await isNormalizationActive(ctx)) {
+    return { total: 0, failures: [], perTicker: {}, paused: true };
+  }
   const failures: string[] = [];
   const perTicker: Record<string, number> = {};
   let total = 0;
@@ -1099,7 +1117,7 @@ async function collectForCompanies(
         const facts = isRecord(payload) && isRecord(payload.facts) ? payload.facts : null;
         if (!facts) throw new Error("Company Facts 응답에 facts가 없습니다.");
         const now = new Date();
-        const rows: (typeof schema.companyFinancials.$inferInsert)[] = [];
+        const rows: FactInsert[] = [];
         for (const def of FINANCIAL_CONCEPTS) {
           // Search every taxonomy (us-gaap, dei, ...) and record which one
           // the fact came from.
@@ -1144,34 +1162,9 @@ async function collectForCompanies(
             }
           }
         }
-        const statements: BatchItem<"sqlite">[] = [];
-        for (let i = 0; i < rows.length; i += 200) {
-          statements.push(
-            db
-              .insert(schema.companyFinancials)
-              .values(rows.slice(i, i + 200))
-              .onConflictDoUpdate({
-                target: [
-                  schema.companyFinancials.ticker,
-                  schema.companyFinancials.concept,
-                  schema.companyFinancials.unit,
-                  schema.companyFinancials.periodStartKey,
-                  schema.companyFinancials.periodEnd,
-                  schema.companyFinancials.filed,
-                  schema.companyFinancials.accession,
-                ],
-                set: {
-                  value: sql`excluded.value`,
-                  taxonomy: sql`excluded.taxonomy`,
-                  conceptLabel: sql`excluded.concept_label`,
-                  sourceUrl: sql`excluded.source_url`,
-                  fetchedAt: now,
-                },
-              }),
-          );
-        }
-        const [first, ...rest] = statements;
-        if (first) await db.batch([first, ...rest]);
+        // Dual-mode upsert: old table before the normalization swap,
+        // dictionary ids + normalized table after it.
+        await insertFacts(ctx, rows);
         perTicker[company.ticker] = rows.length;
         total += rows.length;
         // Stamp the true stored count/latest filed for THIS ticker only
@@ -1179,20 +1172,15 @@ async function collectForCompanies(
         // the per-member metadata instead of GROUP BY-ing the whole
         // multi-million-row facts table on every screen open and every
         // collection batch.
-        const stored = await db
-          .select({
-            count: sql<number>`count(*)`,
-            latestFiled: sql<string | null>`max(${schema.companyFinancials.filed})`,
-          })
-          .from(schema.companyFinancials)
-          .where(eq(schema.companyFinancials.ticker, company.ticker))
-          .catch(() => []);
+        const stored = await countAndLatestFiled(ctx, company.ticker).catch(
+          () => null,
+        );
         await stampFinancialProgress(
           ctx,
           company.ticker,
-          stored[0] ? Number(stored[0].count) : rows.length,
+          stored ? stored.count : rows.length,
           rows.length === 0 ? "SEC Company Facts에 정규화 대상 XBRL 사실이 없습니다." : null,
-          stored[0]?.latestFiled ?? null,
+          stored?.latestFiled ?? null,
         );
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -1344,6 +1332,126 @@ export async function loadFinancialCoverage(ctx: Ctx): Promise<FinancialCoverage
   };
 }
 
+
+// P1-3 paged coverage for screens: the company search and command
+// line used to download every listed-equity member (~5,600 rows) to
+// filter in the browser. Search, ordering (market cap desc, missing
+// cap last — same as loadFinancialCoverage) and limit/offset now run
+// in SQL; summary counts cover the whole scope regardless of page.
+// `symbol` returns one exact member (company-screen header) without
+// a search round-trip. loadFinancialCoverage above stays for
+// collection paths that need whole-scope counts in-process.
+export interface FinancialCoveragePage extends Omit<FinancialCoverage, "members"> {
+  members: FinancialCoverage["members"];
+  totalFiltered: number;
+  limit: number;
+  offset: number;
+  member: FinancialCoverage["members"][number] | null;
+}
+
+interface CoverageRow {
+  symbol: string; name: string; sector: string | null;
+  nasdaqSector: string | null; marketCap: number | null;
+  factCount: number; latestFiled: string | null;
+  financialFetchedAt: number | null; financialError: string | null;
+  watchlisted: number; grade: string | null;
+  provisionalGrade: string | null; inSp500: number; cik: string | null;
+}
+
+export async function loadFinancialCoveragePage(
+  ctx: Ctx,
+  args: { query: string; limit: number; offset: number; symbol: string },
+): Promise<FinancialCoveragePage> {
+  const db = ctx.db<typeof schema>();
+  const coreSet = new Set<string>(SEC_COMPANIES.map((c) => c.ticker));
+  // Same scope rule as loadFinancialCoverage: full listed equity once
+  // the screener inventory exists, S&P 500 subset before that.
+  const scopeRows = await db.all<{ n: number }>(sql`
+    SELECT count(*) AS n FROM universe_members
+    WHERE listed = 1 AND (security_type IN ('common', 'adr') OR security_type IS NULL)`);
+  const scope = (scopeRows[0]?.n ?? 0) > 0
+    ? sql`listed = 1 AND (security_type IN ('common', 'adr') OR security_type IS NULL)`
+    : sql`active = 1`;
+  const q = args.query.trim().toLowerCase();
+  const like = `%${q.replace(/[%_\\]/g, "\\$&")}%`;
+  const filter = q
+    ? sql`AND (lower(symbol) LIKE ${like} ESCAPE '\\' OR lower(name) LIKE ${like} ESCAPE '\\')`
+    : sql``;
+  const [summaryRows, countRows, pageRows, memberRows] = await Promise.all([
+    db.all<{ memberCount: number; withFinancials: number; totalFacts: number }>(sql`
+      SELECT
+        sum(CASE WHEN cik IS NOT NULL THEN 1 ELSE 0 END) AS memberCount,
+        sum(CASE WHEN financial_fact_count > 0 THEN 1 ELSE 0 END) AS withFinancials,
+        coalesce(sum(financial_fact_count), 0) AS totalFacts
+      FROM universe_members WHERE ${scope}`),
+    db.all<{ n: number }>(sql`
+      SELECT count(*) AS n FROM universe_members WHERE ${scope} ${filter}`),
+    db.all<CoverageRow>(sql`
+      SELECT m.symbol, m.name, m.sector, m.nasdaq_sector AS nasdaqSector,
+        m.market_cap AS marketCap, m.financial_fact_count AS factCount,
+        m.financial_latest_filed AS latestFiled,
+        m.financial_fetched_at AS financialFetchedAt,
+        m.financial_error AS financialError,
+        CASE WHEN w.ticker IS NOT NULL THEN 1 ELSE 0 END AS watchlisted,
+        m.grade, m.provisional_grade AS provisionalGrade,
+        m.in_sp500 AS inSp500, m.cik
+      FROM universe_members m
+      LEFT JOIN watchlist w ON w.ticker = m.symbol
+      WHERE ${scope} ${filter}
+      ORDER BY m.market_cap IS NULL, m.market_cap DESC, m.symbol
+      LIMIT ${args.limit} OFFSET ${args.offset}`),
+    args.symbol
+      ? db.all<CoverageRow>(sql`
+          SELECT m.symbol, m.name, m.sector, m.nasdaq_sector AS nasdaqSector,
+            m.market_cap AS marketCap, m.financial_fact_count AS factCount,
+            m.financial_latest_filed AS latestFiled,
+            m.financial_fetched_at AS financialFetchedAt,
+            m.financial_error AS financialError,
+            CASE WHEN w.ticker IS NOT NULL THEN 1 ELSE 0 END AS watchlisted,
+            m.grade, m.provisional_grade AS provisionalGrade,
+            m.in_sp500 AS inSp500, m.cik
+          FROM universe_members m
+          LEFT JOIN watchlist w ON w.ticker = m.symbol
+          WHERE m.symbol = ${args.symbol.toUpperCase()}
+          LIMIT 1`)
+      : Promise.resolve([] as CoverageRow[]),
+  ]);
+  const toMember = (m: CoverageRow): FinancialCoverage["members"][number] => {
+    const grade = (m.grade ?? m.provisionalGrade ?? null) as Grade | null;
+    return {
+      symbol: m.symbol,
+      name: m.name,
+      sector: m.sector ?? m.nasdaqSector,
+      marketCap: m.marketCap,
+      factCount: m.factCount,
+      latestFiled: m.latestFiled,
+      financialFetchedAt: m.financialFetchedAt !== null
+        ? new Date(m.financialFetchedAt).toISOString() : null,
+      financialError: m.financialError,
+      watchlisted: m.watchlisted === 1,
+      core: coreSet.has(m.symbol),
+      grade,
+      gradeLabelKo: grade
+        ? `${GRADE_LABEL_KO[grade]}${m.grade === null ? " (임시)" : ""}`
+        : "미분류",
+      inSp500: m.inSp500 === 1,
+      cik: m.cik,
+    };
+  };
+  const summary = summaryRows[0];
+  return {
+    memberCount: summary?.memberCount ?? 0,
+    withFinancials: summary?.withFinancials ?? 0,
+    storedTickers: summary?.withFinancials ?? 0,
+    totalFacts: summary?.totalFacts ?? 0,
+    members: pageRows.map(toMember),
+    totalFiltered: countRows[0]?.n ?? 0,
+    limit: args.limit,
+    offset: args.offset,
+    member: memberRows[0] ? toMember(memberRows[0]) : null,
+  };
+}
+
 // Resumable batch over the whole listed-equity universe: missing
 // financials first in grade order (core, extended, watch, excluded),
 // largest cap first within grade, then retries/refresh stalest-first,
@@ -1354,6 +1462,15 @@ export async function collectFinancialsBatch(
   maxCompanies: number,
   opts: { onlyMissing?: boolean; concurrency?: number } = {},
 ): Promise<FinancialCollectResult & { attempted: number; memberCount: number; withFinancials: number }> {
+  if (await isNormalizationActive(ctx)) {
+    const coverage = await loadFinancialCoverage(ctx);
+    return {
+      total: 0, failures: [], perTicker: {}, paused: true,
+      attempted: 0,
+      memberCount: coverage.memberCount,
+      withFinancials: coverage.withFinancials,
+    };
+  }
   const db = ctx.db<typeof schema>();
   // Queue order reads per-member metadata only; the old per-batch
   // GROUP BY over all stored facts taxed every 25-company batch (and
@@ -1422,6 +1539,7 @@ export interface FinancialRepeatResult {
   withFinancials: number;
   remaining: number;
   complete: boolean;
+  paused?: boolean;
 }
 
 // Repeated bulk collection: runs missing-only batches back to back until
@@ -1448,6 +1566,7 @@ export async function collectFinancialsRepeatedly(
   const attemptedSymbols = new Set<string>();
   let memberCount = 0;
   let withFinancials = 0;
+  let paused = false;
   while (batches < Math.max(1, opts.maxBatches)) {
     if (batches > 0 && Date.now() - startedAt >= budgetMs) break;
     const before = withFinancials;
@@ -1461,6 +1580,7 @@ export async function collectFinancialsRepeatedly(
     failures.push(...result.failures);
     memberCount = result.memberCount;
     withFinancials = result.withFinancials;
+    if (result.paused) paused = true;
     if (result.attempted === 0) break;
     const symbols = [
       ...Object.keys(result.perTicker),
@@ -1494,6 +1614,7 @@ export async function collectFinancialsRepeatedly(
     withFinancials,
     remaining,
     complete: remaining === 0,
+    paused,
   };
 }
 
@@ -1521,7 +1642,8 @@ export interface NormalizedValue {
   originalFiled: string | null;
 }
 
-type FactRow = typeof schema.companyFinancials.$inferSelect;
+// FactRow is the old-shape fact row from financials-store; the storage
+// layer returns it from either the pre-swap table or the normalized joins.
 
 export function durationKindOf(row: { periodStart: string | null; periodEnd: string }): DurationKind {
   if (!row.periodStart) return "instant";
@@ -1772,11 +1894,7 @@ export async function loadNormalizedFinancials(
   ctx: Ctx,
   ticker: string,
 ): Promise<{ metrics: NormalizedMetric[]; factCount: number }> {
-  const db = ctx.db<typeof schema>();
-  const rows = await db
-    .select()
-    .from(schema.companyFinancials)
-    .where(eq(schema.companyFinancials.ticker, ticker));
+  const rows = await loadFacts(ctx, { tickers: [ticker] });
   return {
     metrics: FINANCIAL_METRICS.map((def) => normalizeMetric(def, rows)),
     factCount: rows.length,
@@ -1916,15 +2034,18 @@ export async function computeCoverageAudit(
       .onConflictDoUpdate({ target: schema.coverageAudit.seriesPk, set: row });
     written += 1;
   }
-  // Price history + filings + financials audit rows
+  // Price history + filings + financials audit rows. Distinct-date
+  // aggregates equal the canonical view's per-symbol count/range
+  // (one canonical bar per symbol-date) without an anti-join scan
+  // over millions of bars.
   const priceRows = await db
     .select({
       symbol: schema.priceHistory.symbol,
-      n: sql<number>`count(*)`,
+      n: sql<number>`count(distinct ${schema.priceHistory.date})`,
       first: sql<string>`min(${schema.priceHistory.date})`,
       last: sql<string>`max(${schema.priceHistory.date})`,
     })
-    .from(schema.priceHistory)
+    .from(schema.priceHistory) // raw-count: distinct-date aggregate
     .groupBy(schema.priceHistory.symbol);
   for (const r of priceRows) {
     const row = {
@@ -2011,16 +2132,17 @@ const backfillResultSchema = z.object({
   ok: z.boolean(),
   message: z.string(),
   detail: z.record(z.string(), z.unknown()),
+  duplicate: z.boolean().optional(),
 });
 
 async function loadPoints(ctx: Ctx, kind: string, id: string): Promise<{ points: Point[]; titleKo: string; unit: string; frequency: string }> {
   const db = ctx.db<typeof schema>();
   if (kind === "price") {
     const rows = await db
-      .select({ date: schema.priceHistory.date, close: schema.priceHistory.close })
-      .from(schema.priceHistory)
-      .where(eq(schema.priceHistory.symbol, id))
-      .orderBy(schema.priceHistory.date);
+      .select({ date: schema.priceHistoryCanonical.date, close: schema.priceHistoryCanonical.close })
+      .from(schema.priceHistoryCanonical)
+      .where(eq(schema.priceHistoryCanonical.symbol, id))
+      .orderBy(schema.priceHistoryCanonical.date);
     const inst = INSTRUMENTS.find((i) => i.key === id);
     return {
       points: rows.map((r) => ({ date: r.date, value: r.close })),
@@ -2390,9 +2512,15 @@ export function createHistoryActions(deps: HistoryDeps) {
           .enum(["all", "fred", "bea", "bls", "treasury", "prices", "sec", "vintages", "events", "audit", "v12", "resume"])
           .default("all"),
         force: z.boolean().default(false),
+        idempotencyKey: idempotencyKeySchema,
       }),
       response: backfillResultSchema,
       async handler(ctx, args): Promise<z.infer<typeof backfillResultSchema>> {
+      return withIdempotency(ctx, {
+        action: "runBackfill", key: args.idempotencyKey,
+        payload: { ...args, idempotencyKey: undefined },
+        isSuccess: (r) => (r as { ok?: boolean }).ok !== false,
+      }, async () => {
         // Close jobs stuck in "running" from a dead agent task first,
         // so their checkpoints resume instead of appearing in progress.
         await reapStaleBackfillJobs(ctx);
@@ -2410,7 +2538,7 @@ export function createHistoryActions(deps: HistoryDeps) {
                   : [args.scope],
                 args.force,
               );
-        ctx.invalidateQueries();
+        invalidate(ctx, "indicators", "operations");
         return {
           scope: args.scope,
           ok: true,
@@ -2418,16 +2546,18 @@ export function createHistoryActions(deps: HistoryDeps) {
             "소급 수집을 실행했습니다. 서버 직접 수집(BLS·Treasury·Nasdaq·SEC)은 완료됐고, 커넥터 수집(FRED·BEA·빈티지·사건·감사)은 에이전트 작업으로 진행 중입니다. 진행 상태는 Data Coverage에서 확인하세요.",
           detail,
         };
-      },
+      });
+    },
     }),
 
 
     ingestCoverageAudit: defineAction({
       description:
         "Receives FRED source-range audit metadata collected through the custom.fred connector and recomputes the full coverage audit (source vs stored range, coverage, missing segments, shortfall cause). Contains no credentials.",
-      request: z.object({ payloadBase64: z.string().min(2).max(4_000_000) }),
-      response: z.object({ ok: z.boolean(), written: z.number(), failures: z.array(z.string()) }),
+      request: z.object({ payloadBase64: z.string().min(2).max(4_000_000), payloadSha256: payloadSha256Schema, idempotencyKey: idempotencyKeySchema }),
+      response: z.object({ ok: z.boolean(), written: z.number(), failures: z.array(z.string()), duplicate: z.boolean().optional() }),
       async handler(ctx, args) {
+      return withIngestGuard(ctx, "ingestCoverageAudit", args, async () => {
         let payload: unknown;
         try {
           payload = JSON.parse(Buffer.from(args.payloadBase64, "base64").toString("utf8"));
@@ -2467,9 +2597,10 @@ export function createHistoryActions(deps: HistoryDeps) {
           counts: { auditRows: written },
           error: parsed.data.failures.join("; ") || null,
         });
-        ctx.invalidateQueries();
+        invalidate(ctx, "coverage", "operations");
         return { ok: true, written, failures: parsed.data.failures };
-      },
+      });
+    },
     }),
 
     getCoverage: defineAction({
@@ -2606,7 +2737,7 @@ export function createHistoryActions(deps: HistoryDeps) {
           counts: { saved: args.events.length },
           error: null,
         });
-        ctx.invalidateQueries();
+        invalidate(ctx, "history", "operations");
         return { ok: true, saved: args.events.length };
       },
     }),
@@ -3081,7 +3212,7 @@ export function createHistoryActions(deps: HistoryDeps) {
 
     getPricePanel: defineAction({
       description:
-        "Batch daily-price panel for the Markets workstation: for each requested symbol, stored Nasdaq daily closes (about 10 years, dividend-excluded price return only) filtered to the requested lookback, with period return, annualized log-return volatility, max drawdown, sample range/count and downsampled chart points computed from the full stored bars in that window.",
+        "Batch daily-price panel for the Markets workstation: for each requested symbol, stored canonical daily closes (Nasdaq official first, Yahoo/finance gap-fill only where no official bar exists; about 10 years, dividend-excluded price return only) filtered to the requested lookback, with period return, annualized log-return volatility, max drawdown, sample range/count, per-source bar counts and downsampled chart points computed from the full stored bars in that window.",
       request: z.object({
         symbols: z.array(z.string().min(1).max(12)).min(1).max(30),
         days: z.number().int().min(7).max(36500).nullable().default(null),
@@ -3102,6 +3233,10 @@ export function createHistoryActions(deps: HistoryDeps) {
             drawdownPeakDate: z.string().nullable(),
             drawdownTroughDate: z.string().nullable(),
             points: z.array(z.object({ date: z.string(), value: z.number() })),
+            // Canonical-bar provenance (P0-4): trading days per source
+            // over the full stored range, and the latest bar's source.
+            sources: z.array(z.object({ source: z.string(), rows: z.number() })),
+            latestSource: z.string().nullable(),
             limitation: z.string().nullable(),
           }),
         ),
@@ -3117,13 +3252,28 @@ export function createHistoryActions(deps: HistoryDeps) {
         const loadSymbol = async (symbol: string) => {
           const agg = await db
             .select({
-              first: sql<string | null>`min(${schema.priceHistory.date})`,
-              last: sql<string | null>`max(${schema.priceHistory.date})`,
+              first: sql<string | null>`min(${schema.priceHistoryCanonical.date})`,
+              last: sql<string | null>`max(${schema.priceHistoryCanonical.date})`,
             })
-            .from(schema.priceHistory)
-            .where(eq(schema.priceHistory.symbol, symbol));
+            .from(schema.priceHistoryCanonical)
+            .where(eq(schema.priceHistoryCanonical.symbol, symbol));
           const storedFrom = agg[0]?.first ?? null;
           const latestDate = agg[0]?.last ?? null;
+          const sourceRows = await db
+            .select({
+              source: schema.priceHistoryCanonical.source,
+              rows: sql<number>`count(*)`,
+            })
+            .from(schema.priceHistoryCanonical)
+            .where(eq(schema.priceHistoryCanonical.symbol, symbol))
+            .groupBy(schema.priceHistoryCanonical.source);
+          const latestSourceRows = latestDate
+            ? await db
+                .select({ source: schema.priceHistoryCanonical.source })
+                .from(schema.priceHistoryCanonical)
+                .where(sql`${schema.priceHistoryCanonical.symbol} = ${symbol} AND ${schema.priceHistoryCanonical.date} = ${latestDate}`)
+                .limit(1)
+            : [];
           const inst = INSTRUMENTS.find((i) => i.key === symbol);
           const titleKo = inst?.labelKo ?? `${symbol} 일봉 종가`;
           let points: Point[] = [];
@@ -3131,10 +3281,10 @@ export function createHistoryActions(deps: HistoryDeps) {
           if (latestDate) {
             if (args.days === null) {
               const rows = await db
-                .select({ date: schema.priceHistory.date, close: schema.priceHistory.close })
-                .from(schema.priceHistory)
-                .where(eq(schema.priceHistory.symbol, symbol))
-                .orderBy(schema.priceHistory.date);
+                .select({ date: schema.priceHistoryCanonical.date, close: schema.priceHistoryCanonical.close })
+                .from(schema.priceHistoryCanonical)
+                .where(eq(schema.priceHistoryCanonical.symbol, symbol))
+                .orderBy(schema.priceHistoryCanonical.date);
               points = rows.map((r) => ({ date: r.date, value: r.close }));
             } else {
               const cutoff = new Date(`${latestDate}T00:00:00Z`);
@@ -3142,16 +3292,16 @@ export function createHistoryActions(deps: HistoryDeps) {
               cutoffKey = cutoff.toISOString().slice(0, 10);
               const [rows, baseRows] = await Promise.all([
                 db
-                  .select({ date: schema.priceHistory.date, close: schema.priceHistory.close })
-                  .from(schema.priceHistory)
-                  .where(sql`${schema.priceHistory.symbol} = ${symbol} AND ${schema.priceHistory.date} > ${cutoffKey}`)
-                  .orderBy(schema.priceHistory.date),
+                  .select({ date: schema.priceHistoryCanonical.date, close: schema.priceHistoryCanonical.close })
+                  .from(schema.priceHistoryCanonical)
+                  .where(sql`${schema.priceHistoryCanonical.symbol} = ${symbol} AND ${schema.priceHistoryCanonical.date} > ${cutoffKey}`)
+                  .orderBy(schema.priceHistoryCanonical.date),
                 // Keep the last bar on/before the cutoff as return base.
                 db
-                  .select({ date: schema.priceHistory.date, close: schema.priceHistory.close })
-                  .from(schema.priceHistory)
-                  .where(sql`${schema.priceHistory.symbol} = ${symbol} AND ${schema.priceHistory.date} <= ${cutoffKey}`)
-                  .orderBy(desc(schema.priceHistory.date))
+                  .select({ date: schema.priceHistoryCanonical.date, close: schema.priceHistoryCanonical.close })
+                  .from(schema.priceHistoryCanonical)
+                  .where(sql`${schema.priceHistoryCanonical.symbol} = ${symbol} AND ${schema.priceHistoryCanonical.date} <= ${cutoffKey}`)
+                  .orderBy(desc(schema.priceHistoryCanonical.date))
                   .limit(1),
               ]);
               points = rows.map((r) => ({ date: r.date, value: r.close }));
@@ -3187,6 +3337,8 @@ export function createHistoryActions(deps: HistoryDeps) {
               const head = points[0];
               return head && sampled[0]?.date !== head.date ? [head, ...sampled] : sampled;
             })(),
+            sources: sourceRows.map((r) => ({ source: r.source, rows: Number(r.rows) })),
+            latestSource: latestSourceRows[0]?.source ?? null,
             limitation:
               storedFrom === null || latestDate === null
                 ? "저장된 일봉이 없습니다. Nasdaq 소급 수집 후 표시됩니다."
@@ -3198,7 +3350,7 @@ export function createHistoryActions(deps: HistoryDeps) {
         const items = await Promise.all(args.symbols.map(loadSymbol));
         return {
           items,
-          note: "종가는 Nasdaq 공식 API 공표값입니다. 수익률은 배당 제외 가격수익률이며 배당 조정가·총수익률은 제공되지 않아 계산하지 않습니다. 변동성은 일별 로그수익률 표준편차×√252, 최대 낙폭은 선택 기간 내 고점 대비 최대 하락입니다.",
+          note: "종가는 Nasdaq 공식 API 공표값이 우선이며, 공식 일봉이 없는 날짜만 Yahoo·finance 채널 보완값으로 채워 출처별 거래일 수를 함께 표시합니다. 수익률은 배당 제외 가격수익률이며 배당 조정가·총수익률은 제공되지 않아 계산하지 않습니다. 변동성은 일별 로그수익률 표준편차×√252, 최대 낙폭은 선택 기간 내 고점 대비 최대 하락입니다.",
         };
       },
     }),
@@ -3653,24 +3805,50 @@ export function createHistoryActions(deps: HistoryDeps) {
           };
         }
         const result = await collectCompanyFinancials(ctx, email, args.ticker);
-        ctx.invalidateQueries();
+        invalidate(ctx, "financials", "sec");
         return {
           ok: result.failures.length === 0,
           total: result.total,
           failures: result.failures,
-          message: `SEC Company Facts ${result.total.toLocaleString("ko-KR")}건을 재수집했습니다.`,
+          message: result.paused
+            ? NORMALIZATION_PAUSE_MESSAGE
+            : `SEC Company Facts ${result.total.toLocaleString("ko-KR")}건을 재수집했습니다.`,
         };
       },
     }),
     getFinancialCoverage: defineAction({
       description:
-        "Financial-statement coverage across the full listed-equity universe (common stock + ADR, ~5,600; S&P 500 subset before the first full refresh): how many CIK-known companies have stored SEC XBRL facts, total fact count, and per-company symbol/name/sector/market cap/grade/fact count/latest filed date/last attempt/error, so any listed company can be searched and opened. Reads stored rows only.",
-      request: z.object({}),
+        "Financial-statement coverage across the full listed-equity universe (common stock + ADR, ~5,600; S&P 500 subset before the first full refresh): how many CIK-known companies have stored SEC XBRL facts, total fact count, and per-company symbol/name/sector/market cap/grade/fact count/latest filed date/last attempt/error, so any listed company can be searched and opened. P1-3: query search and limit/offset pagination run server-side (members is one page, totalFiltered the full match count; symbol returns one exact member); summary counts always cover the whole scope. Reads stored rows only.",
+      request: z.object({
+        query: z.string().trim().max(80).default(""),
+        limit: z.number().int().min(1).max(200).default(50),
+        offset: z.number().int().min(0).max(10000).default(0),
+        symbol: z.string().trim().max(12).default(""),
+      }),
       response: z.object({
         memberCount: z.number(),
         withFinancials: z.number(),
         storedTickers: z.number(),
         totalFacts: z.number(),
+        totalFiltered: z.number(),
+        limit: z.number(),
+        offset: z.number(),
+        member: z.object({
+          symbol: z.string(),
+          name: z.string(),
+          sector: z.string().nullable(),
+          marketCap: z.number().nullable(),
+          factCount: z.number(),
+          latestFiled: z.string().nullable(),
+          financialFetchedAt: z.string().nullable(),
+          financialError: z.string().nullable(),
+          watchlisted: z.boolean(),
+          core: z.boolean(),
+          grade: z.string().nullable(),
+          gradeLabelKo: z.string(),
+          inSp500: z.boolean(),
+          cik: z.string().nullable(),
+        }).nullable(),
         members: z.array(
           z.object({
             symbol: z.string(),
@@ -3690,8 +3868,8 @@ export function createHistoryActions(deps: HistoryDeps) {
           }),
         ),
       }),
-      async handler(ctx) {
-        return loadFinancialCoverage(ctx);
+      async handler(ctx, args) {
+        return loadFinancialCoveragePage(ctx, args);
       },
     }),
     collectFinancialsBatch: defineAction({
@@ -3703,6 +3881,7 @@ export function createHistoryActions(deps: HistoryDeps) {
         maxSeconds: z.number().int().min(30).max(540).default(420),
         onlyMissing: z.boolean().default(false),
         refreshAll: z.boolean().default(false),
+        idempotencyKey: idempotencyKeySchema,
       }),
       response: z.object({
         ok: z.boolean(),
@@ -3715,8 +3894,14 @@ export function createHistoryActions(deps: HistoryDeps) {
         remaining: z.number(),
         complete: z.boolean(),
         message: z.string(),
+        duplicate: z.boolean().optional(),
       }),
       async handler(ctx, args) {
+      return withIdempotency(ctx, {
+        action: "collectFinancialsBatch", key: args.idempotencyKey,
+        payload: { ...args, idempotencyKey: undefined },
+        isSuccess: (r) => (r as { ok?: boolean }).ok !== false,
+      }, async () => {
         const email = await deps.readContactEmail(ctx);
         if (email === deps.defaultContactEmail) {
           const coverage = await loadFinancialCoverage(ctx);
@@ -3741,7 +3926,7 @@ export function createHistoryActions(deps: HistoryDeps) {
             maxSeconds: args.maxSeconds,
             refreshAll: args.refreshAll,
           });
-          ctx.invalidateQueries();
+          invalidate(ctx, "financials", "operations");
           return {
             ok: result.failures.length === 0,
             attempted: result.attempted,
@@ -3752,13 +3937,15 @@ export function createHistoryActions(deps: HistoryDeps) {
             withFinancials: result.withFinancials,
             remaining: result.remaining,
             complete: result.complete,
-            message: result.complete
+            message: result.paused
+              ? NORMALIZATION_PAUSE_MESSAGE
+              : result.complete
               ? `일괄 수집을 ${result.batches}회 반복해 ${result.attempted}개 기업 재무 ${result.total.toLocaleString("ko-KR")}건을 수집했습니다. 재무 보유 ${result.withFinancials}/${result.memberCount}개 기업으로 전 기업 완료입니다.`
               : `일괄 수집을 ${result.batches}회 반복해 ${result.attempted}개 기업 재무 ${result.total.toLocaleString("ko-KR")}건을 수집했습니다. 재무 보유 ${result.withFinancials}/${result.memberCount}개 기업, ${args.refreshAll ? "재수집" : "미수집"} ${result.remaining}개 기업이 남았습니다. 다시 실행하면 남은 기업부터 이어서 수집합니다.`,
           };
         }
         const result = await collectFinancialsBatch(ctx, email, args.maxCompanies);
-        ctx.invalidateQueries();
+        invalidate(ctx, "financials", "operations");
         const remaining = Math.max(0, result.memberCount - result.withFinancials);
         return {
           ok: result.failures.length === 0,
@@ -3770,9 +3957,12 @@ export function createHistoryActions(deps: HistoryDeps) {
           withFinancials: result.withFinancials,
           remaining,
           complete: remaining === 0,
-          message: `${result.attempted}개 기업 재무 ${result.total.toLocaleString("ko-KR")}건을 수집했습니다. 재무 보유 ${result.withFinancials}/${result.memberCount}개 기업.`,
+          message: result.paused
+            ? NORMALIZATION_PAUSE_MESSAGE
+            : `${result.attempted}개 기업 재무 ${result.total.toLocaleString("ko-KR")}건을 수집했습니다. 재무 보유 ${result.withFinancials}/${result.memberCount}개 기업.`,
         };
-      },
+      });
+    },
     }),
 
   };

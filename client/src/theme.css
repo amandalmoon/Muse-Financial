@@ -31,10 +31,13 @@
   color-scheme: light dark;
   --paper: #f5f3ee;
   --ink: #192b32;
-  --bronze: #856844;
+  /* Bronze darkened from #856844: as text on surface-alt it measured
+     4.19:1 (audit contrast residual, light 2). #7a5c38 is >=4.98:1 on
+     bg/surface/surface-alt and >=5.8:1 under --on-accent. */
+  --bronze: #7a5c38;
   --terminal: #111820;
-  --positive: #398573;
-  --negative: #b75955;
+  --positive: #2c6e5e;
+  --negative: #a44a46;
 
   --bg: var(--paper);
   --surface: #fbfaf6;
@@ -57,16 +60,23 @@
   --terminal-text: #e9e4d8;
   --terminal-dim: #b7c4ce;
   --terminal-border: #2b3947;
+  /* Accent that stays legible on the always-dark terminal strip in
+     both modes (paper bronze on terminal-bg measured ~3:1). */
+  --terminal-accent: #c4a26b;
+  --on-terminal-accent: #141a21;
   /* Chart system: one categorical palette + grid/zero tokens shared by
      every bar, waterfall, heatmap and line chart in both design modes. */
-  --series-1: #856844;
-  --series-2: #2f7d6b;
+  --series-1: #7a5c38;
+  --series-2: #276857;
   --series-3: #4a6b8a;
-  --series-4: #8a5a7d;
-  --series-5: #6b7d3a;
+  /* series-4 darkened from #8a5a7d (4.43:1 on surface-alt) to >=5.15:1. */
+  --series-4: #7d526e;
+  --series-5: #5c6c30;
   --series-6: #a44a46;
   --chart-grid: #e6e0d0;
   --chart-zero: #a89c80;
+  /* NBER recession shading on macro time series (FRED convention). */
+  --chart-band: rgb(66 84 92 / 0.14);
   --radius: 3px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface-alt);
@@ -77,6 +87,12 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
+    /* Bronze as text on dark surfaces measured 2.82-3.46:1 (audit
+       contrast residual, dark 3). #b08d57 is >=4.71:1 on
+       bg/surface/surface-alt. Buttons that put light text on bronze
+       use the accent/on-accent pair instead, since no single bronze
+       satisfies both directions at 4.5:1. */
+    --bronze: #b08d57;
     --bg: var(--terminal);
     --surface: #17212c;
     --surface-alt: #1e2a37;
@@ -106,6 +122,7 @@
     --series-6: #d98a84;
     --chart-grid: #26333f;
     --chart-zero: #55687c;
+    --chart-band: rgb(184 197 207 / 0.14);
   }
 }
 
@@ -167,4 +184,12 @@
     animation: menu-drop 200ms cubic-bezier(0.22, 1, 0.36, 1);
     transform-origin: top;
   }
+}
+
+/* Mobile minimum text size (2026-12-24 audit: small-text findings).
+   Dense 10-11px labels are a desktop-terminal choice; on phones
+   they render at 12px. Unlayered so it wins over Tailwind's
+   utilities layer for these two arbitrary-size classes only. */
+@media (max-width: 639px) {
+  .text-\[10px\], .text-\[11px\] { font-size: 12px; line-height: 1.45; }
 }

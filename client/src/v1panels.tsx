@@ -10,6 +10,7 @@ import { api, type ApiResponse } from "./api";
 import { Chip, EmptyState, SectionTitle } from "./components";
 import { MarketImpact, has, sPct } from "./impact";
 import { fmtNumber, fmtSigned, type Quote } from "./lib";
+import { invalidateKeys } from "./query-scope";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -246,7 +247,7 @@ export function VintagePanel({ setNotice }: { setNotice: (message: string) => vo
     mutationFn: () => api.refreshProvider({ provider: "fred-vintages", force: true }),
     onSuccess: (result) =>
       setNotice(result.result.message ?? result.result.error ?? "빈티지 수집을 시작했습니다."),
-    onSettled: () => queryClient.invalidateQueries(),
+    onSettled: () => invalidateKeys(queryClient, ["vintages", "indicator", "indicatorSeries", "dashboard", "sources", "operations"]),
   });
   return (
     <>
@@ -356,36 +357,15 @@ export function VintagePanel({ setNotice }: { setNotice: (message: string) => vo
   );
 }
 
-function pctChange(history: { date: string; close: number }[], daysAgo: number): number | null {
-  if (history.length === 0) return null;
-  const latest = history[history.length - 1];
-  if (!latest) return null;
-  const target = new Date(`${latest.date}T00:00:00Z`).getTime() - daysAgo * 24 * 3600 * 1000;
-  let base: { date: string; close: number } | null = null;
-  for (const point of history) {
-    if (new Date(`${point.date}T00:00:00Z`).getTime() <= target) base = point;
-    else break;
-  }
-  if (!base || base.close === 0) return null;
-  return ((latest.close - base.close) / base.close) * 100;
-}
-
 export function SectorReturnsTable({ sectors }: { sectors: Quote[] }) {
   const rows = sectors
     .map((q) => ({
       symbol: q.symbol,
       label: q.labelKo,
       d1: q.changePercent,
-      w1: pctChange(q.history, 7),
-      m1: pctChange(q.history, 30),
-      ytd: (() => {
-        if (q.history.length === 0) return null;
-        const latest = q.history[q.history.length - 1];
-        if (!latest) return null;
-        const yearStart = q.history.find((p) => p.date.startsWith(latest.date.slice(0, 4)));
-        if (!yearStart || yearStart.close === 0) return null;
-        return ((latest.close - yearStart.close) / yearStart.close) * 100;
-      })(),
+      w1: q.return7dPct,
+      m1: q.return30dPct,
+      ytd: q.returnYtdPct,
     }))
     .sort((a, b) => (b.m1 ?? -999) - (a.m1 ?? -999));
   if (rows.length === 0) return null;

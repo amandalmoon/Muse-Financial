@@ -5,23 +5,26 @@
 // themselves are unchanged — shortening them would multiply
 // agent-task credit use, and no paid feed is introduced.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, type ApiResponse } from "./api";
-import { fmtKst, fmtNumber, fmtSigned, relativeTime } from "./lib";
+import { api } from "./api";
+import { fmtKst, fmtNumber, fmtSigned, relativeTime, type AlertsData } from "./lib";
+import { fetchAlerts } from "./query-scope";
 import { MarketImpact, has, sPct } from "./impact";
 
-export type AlertsData = ApiResponse<typeof api, "getAlerts">;
+export type { AlertsData };
 export type AlertItem = AlertsData["alerts"][number];
 
 export function useAlerts() {
   return useQuery({
     queryKey: ["alerts"],
-    queryFn: () => api.getAlerts({}),
+    queryFn: fetchAlerts,
     refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
   });
 }
 
 const KIND_LABEL: Record<AlertItem["kind"], string> = {
   stale: "수집 지연",
+  sla: "작업 SLA",
   price: "가격 급변",
   release: "지표·실적 발표",
   news: "중요 뉴스",
@@ -49,7 +52,7 @@ export function AlertButton({
       />
       알림
       {unseenCount > 0 && (
-        <span className="bg-[var(--bad)] px-1.5 py-0.5 text-[11px] font-black leading-none text-white">
+        <span className="bg-[var(--bad)] px-1.5 py-0.5 text-[11px] font-black leading-none text-[var(--bg)]">
           {unseenCount}
         </span>
       )}
@@ -254,10 +257,10 @@ export function AlertsPanel({
                 className="block w-full py-3 text-left"
               >
                 <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-bold text-[var(--dim)]">
-                  <span className={alert.kind === "stale" ? "text-[var(--bad)]" : "text-[var(--accent)]"}>
+                  <span className={alert.kind === "stale" || alert.kind === "sla" ? "text-[var(--bad)]" : "text-[var(--accent)]"}>
                     {KIND_LABEL[alert.kind]}
                   </span>
-                  {!alert.seen && <span className="bg-[var(--bad)] px-1 py-px text-white">새 알림</span>}
+                  {!alert.seen && <span className="bg-[var(--bad)] px-1 py-px text-[var(--bg)]">새 알림</span>}
                   {alert.gradeLabelKo && (
                     <span className="border border-[var(--border-strong)] px-1 py-px">{alert.gradeLabelKo}</span>
                   )}

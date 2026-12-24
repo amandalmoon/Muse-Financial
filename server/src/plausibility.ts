@@ -572,3 +572,63 @@ export function dayChangeGate(
   }
   return gateFrom([]);
 }
+
+export interface ScreenerGateInput {
+  opMargin: number | null;
+  netMargin: number | null;
+  roe: number | null;
+  debtRatio: number | null;
+  revenue: { value: number; periodEnd: string } | null;
+  revenueHistory: { value: number; periodEnd: string }[];
+  net: { value: number; periodEnd: string } | null;
+  assets: { value: number; periodEnd: string } | null;
+  liabilities: { value: number; periodEnd: string } | null;
+  equity: { value: number; periodEnd: string } | null;
+  marketCap: number | null;
+  asOf: string;
+}
+
+export interface ScreenerGates {
+  opMargin: GateResult;
+  netMargin: GateResult;
+  roe: GateResult;
+  debtRatio: GateResult;
+}
+
+/** The screener's four ratio gates, shared by the screener screen and
+ * the quarantine review queue so both judge identically. */
+export function screenerGates(input: ScreenerGateInput): ScreenerGates {
+  const revChecks = revenueContinuityChecks(
+    input.revenue?.value ?? null, input.revenueHistory, "최신 연간 매출",
+  );
+  const marginGate = (value: number | null, key: string, labelKo: string): GateResult =>
+    value === null ? gateFrom([]) : gateFrom([
+      bandCheck(value, labelKo, SCREENER_BANDS[key] as Band),
+      stalenessCheck(input.revenue?.periodEnd ?? null, input.asOf),
+      ...revChecks,
+    ]);
+  return {
+    opMargin: marginGate(input.opMargin, "opMargin", "영업이익률"),
+    netMargin: marginGate(input.netMargin, "netMargin", "순이익률"),
+    roe: input.roe === null ? gateFrom([]) : gateFrom([
+      bandCheck(input.roe, "ROE", SCREENER_BANDS.roe as Band),
+      ...denominatorChecks(input.equity?.value ?? null, "자본", input.assets?.value ?? null, "총자산"),
+      stalenessCheck(input.net?.periodEnd ?? null, input.asOf, "순이익 기간말"),
+      periodSpreadCheck(
+        [input.net?.periodEnd ?? null, input.equity?.periodEnd ?? null],
+        "순이익·자본 기간말",
+      ),
+    ] as (GateCheck | null)[]),
+    debtRatio: input.debtRatio === null ? gateFrom([]) : gateFrom([
+      bandCheck(input.debtRatio, "부채비율", SCREENER_BANDS.debtRatio as Band),
+      ...denominatorChecks(input.assets?.value ?? null, "총자산", input.marketCap, "시가총액"),
+      stalenessCheck(input.assets?.periodEnd ?? null, input.asOf, "자산 기간말"),
+      input.liabilities !== null && input.liabilities.value === 0
+        ? {
+            level: "quarantined" as const,
+            reason: "총부채가 정확히 0으로 잡혀 부채비율 0%는 부채 개념 결측이 0으로 표시된 것으로 보입니다",
+          }
+        : null,
+    ] as (GateCheck | null)[]),
+  };
+}

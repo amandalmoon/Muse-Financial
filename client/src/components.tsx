@@ -1,16 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
-CartesianGrid,
-Line,
-LineChart,
-ReferenceDot,
-ReferenceLine,
-ResponsiveContainer,
-Tooltip,
-XAxis,
-YAxis,
-} from "recharts";
-import {
 CATEGORY_LABELS,
 VERIFICATION_LABELS,
 fmtEventTime,
@@ -95,7 +84,7 @@ export function DeltaText({
 /* Measured-width hook for hand-drawn SVG charts (sparkline, waterfall):
    rendering at real pixel width keeps type at a constant readable size
    and markers undistorted at every viewport. */
-function useElementWidth<T extends HTMLElement>(fallback = 320) {
+export function useElementWidth<T extends HTMLElement>(fallback = 320) {
   const ref = useRef<T | null>(null);
   const [width, setWidth] = useState(fallback);
   useEffect(() => {
@@ -208,6 +197,44 @@ const cellClass = (selected?: boolean) =>
     selected ? "border-[var(--accent)] shadow-[inset_0_0_0_1px_var(--accent)]" : "border-[var(--border)]"
   }`;
 
+
+/** Numeric freshness badge: shows the actual age and the budget it is
+ * measured against, instead of a bare "오래됨". Age is computed from
+ * the stored as-of instant; budgetMinutes is the SLA/cadence budget
+ * for that surface. Renders nothing when asOf is missing (callers
+ * show their own 미수집 state). */
+export function fmtAgeKo(minutes: number): string {
+  if (!Number.isFinite(minutes) || minutes < 0) return "—";
+  if (minutes < 90) return `${Math.round(minutes)}분`;
+  if (minutes < 48 * 60) return `${(minutes / 60).toFixed(1)}시간`;
+  return `${(minutes / (24 * 60)).toFixed(1)}일`;
+}
+
+export function StaleBadge({ asOf, budgetMinutes, labelKo = "기준" }: {
+  asOf: string | null;
+  budgetMinutes: number;
+  labelKo?: string;
+}) {
+  if (!asOf) return null;
+  const ageMin = (Date.now() - new Date(asOf).getTime()) / 60_000;
+  if (!Number.isFinite(ageMin) || ageMin < 0) return null;
+  const ratio = ageMin / budgetMinutes;
+  const tone = ratio > 2
+    ? "bg-[var(--bad-bg)] text-[var(--bad)]"
+    : ratio > 1
+      ? "bg-[var(--warn-bg)] text-[var(--warn)]"
+      : "bg-[var(--ok-bg)] text-[var(--ok)]";
+  return (
+    <span
+      className={`inline-block px-1.5 py-px text-[11px] font-bold ${tone}`}
+      title={`${labelKo} ${asOf} · 경과 ${fmtAgeKo(ageMin)} · 예산 ${fmtAgeKo(budgetMinutes)}`}
+    >
+      {labelKo} {fmtAgeKo(ageMin)} 전 · 예산 {fmtAgeKo(budgetMinutes)}
+      {ratio > 1 ? ` (${ratio.toFixed(1)}배 초과)` : ""}
+    </span>
+  );
+}
+
 export function IndicatorCard({
   ind,
   onSelect,
@@ -238,7 +265,9 @@ export function IndicatorCard({
       <p className="mt-1 border-t border-[var(--border)] pt-1 text-[11px] leading-snug text-[var(--dim)]">
         기준 <span className="nowrap font-mono">{ind.latestPeriod ?? "—"}</span> · {ind.frequency === "daily" ? "일별" : ind.frequency === "weekly" ? "주간" : ind.frequency === "quarterly" ? "분기" : "월간"}
         {ind.seasonal === "SA" ? " · 계절조정" : ind.seasonal === "NSA" ? " · 계절조정 안 함" : ""}
-        {stale && ind.latestValue !== null ? " · 오래된 데이터" : ""}
+        {stale && ind.latestValue !== null && ind.latestPeriod
+          ? ` · 오래된 데이터 (기준일 ${Math.round((Date.now() - new Date(`${ind.latestPeriod}T00:00:00Z`).getTime()) / 86400000)}일 경과)`
+          : ""}
         {ind.latestValue === null ? " · 미수집" : ""}
       </p>
     </>
@@ -255,9 +284,13 @@ export function IndicatorCard({
 /* Dark terminal band: the four index-tracking ETFs as one dense strip.
    Prices are ETF prices, never index levels — the label says so. */
 
-/* Sector heatmap: equal-area tiles, colour intensity = |daily change|
-   against the day's largest move. The legend gradient uses the exact
-   same colour mixes as the tiles, and sign is always shown as text. */
+/* Sector heatmap: equal-area tiles on a FIXED colour scale
+   (±3% saturates), so the same shade means the same daily move on
+   every day — scaling to the day's largest move made a quiet day
+   look as violent as a crash day. The legend gradient uses the
+   exact same colour mixes as the tiles, sign is always shown as
+   text, and moves beyond the scale are named, not hidden. */
+const HEATMAP_SCALE_PCT = 3;
 export function SectorHeatmap({
   sectors,
   onSelect,
@@ -267,11 +300,13 @@ export function SectorHeatmap({
   onSelect?: (q: Quote) => void;
   selectedSymbol?: string;
 }) {
-  const maxAbs = Math.max(...sectors.map((s) => Math.abs(s.changePercent ?? 0)), 0.5);
+  const maxAbs = Math.max(...sectors.map((s) => Math.abs(s.changePercent ?? 0)), 0);
   const tileBg = (pct: number | null) => {
     if (pct === null) return "var(--surface-alt)";
-    const intensity = Math.min(Math.abs(pct) / maxAbs, 1);
-    const mix = Math.round(10 + intensity * 64);
+    const intensity = Math.min(Math.abs(pct) / HEATMAP_SCALE_PCT, 1);
+    // Mix capped so tile text (--text) keeps >=4.5:1 on the strongest
+    // shade in both modes; direction never relies on colour alone.
+    const mix = Math.round(8 + intensity * 46);
     return pct >= 0
       ? `color-mix(in srgb, var(--positive) ${mix}%, var(--surface))`
       : `color-mix(in srgb, var(--negative) ${mix}%, var(--surface))`;
@@ -285,19 +320,25 @@ export function SectorHeatmap({
         <span
           className="inline-flex items-center gap-1.5"
           role="img"
-          aria-label={`색상 범례: 하락 ${fmtNumber(maxAbs, 2)}퍼센트에서 상승 ${fmtNumber(maxAbs, 2)}퍼센트까지, 색이 진할수록 등락 폭이 큼`}
+          aria-label={`색상 범례: 고정 척도, 하락 ${HEATMAP_SCALE_PCT}퍼센트에서 상승 ${HEATMAP_SCALE_PCT}퍼센트까지, 색이 진할수록 등락 폭이 크고 그 이상은 같은 농도로 포화`}
         >
-          <span className="tnum font-mono">▼ {fmtSigned(-maxAbs, 2, "%")}</span>
+          <span className="tnum font-mono">▼ −{HEATMAP_SCALE_PCT}%</span>
           <span
             aria-hidden
             className="inline-block h-2.5 w-28 border border-[var(--border)]"
             style={{
-              background: `linear-gradient(90deg, ${tileBg(-maxAbs)}, ${tileBg(0)}, ${tileBg(maxAbs)})`,
+              background: `linear-gradient(90deg, ${tileBg(-HEATMAP_SCALE_PCT)}, ${tileBg(-HEATMAP_SCALE_PCT / 2)}, ${tileBg(0)}, ${tileBg(HEATMAP_SCALE_PCT / 2)}, ${tileBg(HEATMAP_SCALE_PCT)})`,
             }}
           />
-          <span className="tnum font-mono">▲ {fmtSigned(maxAbs, 2, "%")}</span>
+          <span className="tnum font-mono">▲ +{HEATMAP_SCALE_PCT}%</span>
         </span>
-        <span>색 농도 = 당일 등락률 절대값 (가장 큰 변동 기준)</span>
+        <span>
+          색 농도 = 고정 척도 (날짜가 달라도 같은 농도 = 같은 등락률, ±{HEATMAP_SCALE_PCT}%에서 포화
+          {maxAbs > HEATMAP_SCALE_PCT
+            ? ` · 오늘 최대 변동 ${fmtNumber(maxAbs, 2)}%는 포화 구간`
+            : ""}
+          )
+        </span>
       </figcaption>
       <div
         className="grid grid-cols-3 gap-px border border-[var(--border)] bg-[var(--border)] sm:grid-cols-4 lg:grid-cols-6"
@@ -306,14 +347,12 @@ export function SectorHeatmap({
       >
         {sectors.map((q) => {
           const pct = q.changePercent;
-          const intensity = pct === null ? 0 : Math.min(Math.abs(pct) / maxAbs, 1);
-          const strong = intensity > 0.52;
           const name = q.labelKo.replace(/\s*\([A-Z]+\)\s*$/, "");
           const inner = (
             <>
               <span className="flex items-baseline justify-between gap-1.5">
                 <span className="min-w-0 text-[12px] font-bold leading-tight">{name}</span>
-                <span className="shrink-0 font-mono text-[10px] opacity-75">
+                <span className="shrink-0 font-mono text-[11px] font-semibold">
                   {selectedSymbol === q.symbol ? "선택됨 · " : ""}
                   {q.symbol}
                 </span>
@@ -328,7 +367,7 @@ export function SectorHeatmap({
                   "—"
                 )}
               </span>
-              <span className="tnum mt-1.5 block font-mono text-[10px] leading-none opacity-75">
+              <span className="tnum mt-1.5 block font-mono text-[11px] font-medium leading-none">
                 {q.price !== null ? fmtNumber(q.price, 2) : "시세 없음"}
               </span>
             </>
@@ -336,7 +375,7 @@ export function SectorHeatmap({
           const cls = `block min-h-[74px] px-2.5 py-2.5 text-left ${
             selectedSymbol === q.symbol ? "shadow-[inset_0_0_0_2px_var(--text)]" : ""
           }`;
-          const style = { background: tileBg(pct), color: strong ? "#fdf8ec" : "var(--text)" };
+          const style = { background: tileBg(pct), color: "var(--text)" };
           return onSelect ? (
             <button
               key={q.symbol}
@@ -440,7 +479,24 @@ function NewsMeta({ item, onToggleBookmark }: { item: NewsItem; onToggleBookmark
       <ImportanceDots value={item.importance} />
       <span>
         <span className="nowrap">{item.eventTime ? `사건 ${fmtEventTime(item.eventTime)}` : `갱신 ${relativeTime(item.updatedAt)}`}</span>
-        {" · "}<span className="nowrap">출처 {item.sourceCount}곳</span>
+        {" · "}
+        <span>
+          출처{" "}
+          {item.sourceNames.length > 0
+            ? item.sourceNames.slice(0, 3).join(" · ")
+              + (item.sourceNames.length > 3 ? ` 외 ${item.sourceNames.length - 3}곳` : "")
+            : `${item.sourceCount}곳`}
+        </span>
+        {item.tickerTags.length > 0 && (
+          <span>
+            {" · 관련 종목 "}
+            {item.tickerTags.map((t) => (
+              <span key={t} className="mr-1 border border-[var(--border-strong)] px-1 font-mono font-bold text-[var(--text)]">
+                {t}
+              </span>
+            ))}
+          </span>
+        )}
         {item.read ? " · 읽음" : ""}
       </span>
       <button
@@ -480,7 +536,7 @@ export function NewsCard({
 }) {
   if (variant === "compact" || variant === "list") {
     return (
-      <article className={`border-b border-[var(--border)] py-2.5 ${item.read ? "opacity-70" : ""}`}>
+      <article className="border-b border-[var(--border)] py-2.5">
         <NewsMeta item={item} onToggleBookmark={onToggleBookmark} />
         <button type="button" onClick={() => onOpen(item)} className="mt-1 block w-full text-left" aria-label={`${item.titleKo} 상세 보기`}>
           <h3 className="headline text-[15px] font-bold leading-snug">{item.titleKo}</h3>
@@ -498,7 +554,7 @@ export function NewsCard({
   }
   if (variant === "lead") {
     return (
-      <article className={item.read ? "opacity-85" : ""}>
+      <article>
         <NewsMeta item={item} onToggleBookmark={onToggleBookmark} />
         <button type="button" onClick={() => onOpen(item)} className="mt-2 block w-full text-left" aria-label={`${item.titleKo} 상세 보기`}>
           <h3 className="headline text-[28px] font-black leading-[1.22] sm:text-[38px]">{item.titleKo}</h3>
@@ -517,7 +573,7 @@ export function NewsCard({
     );
   }
   return (
-    <article className={`border-t border-[var(--border)] py-3 ${item.read ? "opacity-75" : ""}`}>
+    <article className="border-t border-[var(--border)] py-3">
       <NewsMeta item={item} onToggleBookmark={onToggleBookmark} />
       <button type="button" onClick={() => onOpen(item)} className="mt-1.5 block w-full text-left" aria-label={`${item.titleKo} 상세 보기`}>
         <h3 className="headline text-[18px] font-bold leading-snug">{item.titleKo}</h3>
@@ -546,28 +602,11 @@ const SERIES_TOKENS = [
   "var(--series-6)",
 ];
 
-function seriesColor(index: number): string {
+export function seriesColor(index: number): string {
   return SERIES_TOKENS[index % SERIES_TOKENS.length] ?? "var(--accent)";
 }
 
-const tooltipStyle = {
-  background: "var(--surface)",
-  border: "1px solid var(--border-strong)",
-  borderRadius: 2,
-  boxShadow: "0 4px 14px rgb(0 0 0 / 0.14)",
-  fontSize: 12,
-  color: "var(--text)",
-  fontFamily: "var(--font-mono)",
-  padding: "7px 10px",
-} as const;
-
-const axisTick = {
-  fontSize: 11,
-  fill: "var(--dim)",
-  fontFamily: "var(--font-mono)",
-} as const;
-
-interface ChartScale {
+export interface ChartScale {
   domain: [number, number];
   ticks: number[];
   step: number;
@@ -600,7 +639,7 @@ export function niceScale(min: number, max: number, tickCount = 5, includeZero =
   return { domain: [domainLo, domainHi === domainLo ? domainLo + step : domainHi], ticks, step };
 }
 
-function scaleOf(values: number[], tickCount = 5, includeZero = false): ChartScale {
+export function scaleOf(values: number[], tickCount = 5, includeZero = false): ChartScale {
   if (values.length === 0) return niceScale(0, 1, tickCount, includeZero);
   return niceScale(Math.min(...values), Math.max(...values), tickCount, includeZero);
 }
@@ -618,13 +657,13 @@ export function fmtAxisValue(value: number, scale: ChartScale): string {
   return `${fmtNumber(value / divisor, decimals)}${suffix}`;
 }
 
-function axisWidth(scale: ChartScale): number {
+export function axisWidth(scale: ChartScale): number {
   const longest = Math.max(...scale.ticks.map((t) => fmtAxisValue(t, scale).length), 3);
   return Math.min(80, Math.max(40, Math.ceil(longest * 6.6) + 12));
 }
 
 /* Tooltip / end labels keep the stored precision (trailing zeros cut). */
-function fmtValue(value: number): string {
+export function fmtValue(value: number): string {
   return value.toLocaleString("ko-KR", { maximumFractionDigits: 3 });
 }
 
@@ -653,7 +692,7 @@ function parsePeriod(label: string): { year: number; month: number; day: number;
   return { year, month, day, quarter: null };
 }
 
-function periodTime(label: string): number | null {
+export function periodTime(label: string): number | null {
   const parsed = parsePeriod(label);
   if (!parsed) return null;
   return Date.UTC(parsed.year, parsed.month - 1, parsed.day);
@@ -665,7 +704,7 @@ const DAY_MS = 86_400_000;
    Jan 1 / month start / day boundary inside the data domain, so the
    printed year is the year of the position it marks. Steps are chosen
    so at most about six labels appear. */
-function calendarTicks(minMs: number, maxMs: number): { ticks: number[]; format: (ms: number) => string } {
+export function calendarTicks(minMs: number, maxMs: number): { ticks: number[]; format: (ms: number) => string } {
   const spanDays = Math.max(0, (maxMs - minMs) / DAY_MS);
   const min = new Date(minMs);
   const max = new Date(maxMs);
@@ -737,7 +776,7 @@ function calendarTicks(minMs: number, maxMs: number): { ticks: number[]; format:
 
 /* At most six evenly spaced ticks for non-date categories (e.g. yield
    curve maturities), first and last always included. */
-function pickTickLabels(labels: string[], maxTicks = 6): string[] {
+export function pickTickLabels(labels: string[], maxTicks = 6): string[] {
   if (labels.length <= maxTicks) return labels;
   const picked = new Set<string>();
   for (let i = 0; i < maxTicks; i += 1) {
@@ -747,164 +786,13 @@ function pickTickLabels(labels: string[], maxTicks = 6): string[] {
   return [...picked];
 }
 
-function LegendSwatch({ color, dashed }: { color: string; dashed?: boolean }) {
+export function LegendSwatch({ color, dashed }: { color: string; dashed?: boolean }) {
   return (
     <span
       aria-hidden
       className="inline-block w-4 shrink-0 align-middle"
       style={{ borderTop: `2px ${dashed ? "dashed" : "solid"} ${color}` }}
     />
-  );
-}
-
-export function SeriesChart({
-  title,
-  unit,
-  points,
-  sourceUrl,
-  sourceLabel,
-}: {
-  title: string;
-  unit: string;
-  points: { date: string; value: number | null }[];
-  sourceUrl?: string;
-  sourceLabel?: string;
-}) {
-  if (points.length < 2) {
-    return (
-      <div className="border border-[var(--border)] bg-[var(--surface)] px-4 py-6 text-sm text-[var(--dim)]">
-        {title}: 차트를 그릴 관측값이 아직 없습니다.
-      </div>
-    );
-  }
-  /* Sort by the actual observation date; never trust caller order for
-     a time axis. Positions are numeric timestamps so spacing between
-     observations is proportional to elapsed calendar time. */
-  const sorted = [...points]
-    .map((p) => ({ ...p, __time: periodTime(p.date) }))
-    .sort((a, b) => (a.__time ?? 0) - (b.__time ?? 0) || a.date.localeCompare(b.date));
-  const values = sorted.map((p) => p.value).filter((v): v is number => v !== null);
-  const scale = scaleOf(values);
-  const times = sorted.map((p) => p.__time).filter((t): t is number => t !== null);
-  const isDateAxis = times.length === sorted.length && times.length >= 2;
-  const minTime = isDateAxis ? Math.min(...times) : 0;
-  const maxTime = isDateAxis ? Math.max(...times) : 0;
-  const axis = isDateAxis ? calendarTicks(minTime, maxTime) : null;
-  const observed = sorted.filter((p) => p.value !== null);
-  const latest = observed[observed.length - 1];
-  const crossesZero = scale.domain[0] < 0 && scale.domain[1] > 0;
-  return (
-    <figure className="border border-[var(--border)] bg-[var(--surface)] px-3 py-3">
-      <figcaption className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 px-1">
-        <span className="text-sm font-bold">
-          {title} <span className="font-normal text-[var(--dim)]">({unit})</span>
-        </span>
-        <span className="tnum text-[11px] text-[var(--dim)]">
-          {latest && (
-            <>
-              최신 <strong className="font-mono text-[12px] text-[var(--text)]">{fmtValue(latest.value ?? 0)}</strong>
-              <span className="nowrap font-mono"> ({latest.date})</span>
-              {" · "}
-            </>
-          )}
-          <span className="nowrap font-mono">
-            {sorted[0]?.date} ~ {sorted[sorted.length - 1]?.date}
-          </span>{" "}
-          · 관측 {observed.length}개
-        </span>
-      </figcaption>
-      <div className="mt-2 h-56 w-full sm:h-60">
-        <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={sorted} margin={{ top: 10, right: 14, bottom: 2, left: 0 }}>
-            <CartesianGrid stroke="var(--chart-grid)" strokeWidth={1} vertical={false} />
-            {isDateAxis && axis ? (
-              <XAxis
-                dataKey="__time"
-                type="number"
-                scale="time"
-                domain={[minTime, maxTime]}
-                ticks={axis.ticks}
-                tickFormatter={(value: number) => axis.format(value)}
-                tick={axisTick}
-                tickMargin={7}
-                padding={{ left: 6, right: 6 }}
-                axisLine={{ stroke: "var(--border-strong)" }}
-                tickLine={false}
-              />
-            ) : (
-              <XAxis
-                dataKey="date"
-                type="category"
-                ticks={pickTickLabels(sorted.map((p) => p.date))}
-                tick={axisTick}
-                tickMargin={7}
-                padding={{ left: 6, right: 6 }}
-                axisLine={{ stroke: "var(--border-strong)" }}
-                tickLine={false}
-              />
-            )}
-            <YAxis
-              domain={scale.domain}
-              ticks={scale.ticks}
-              tick={axisTick}
-              tickFormatter={(v: number) => fmtAxisValue(v, scale)}
-              width={axisWidth(scale)}
-              axisLine={false}
-              tickLine={false}
-            />
-            <Tooltip
-              formatter={(value) => [
-                typeof value === "number" ? fmtValue(value) : "—",
-                unit,
-              ]}
-              labelFormatter={(label, payload) => {
-                const date = payload?.[0]?.payload?.date;
-                return `기준일 ${typeof date === "string" ? date : label}`;
-              }}
-              contentStyle={tooltipStyle}
-              cursor={{ stroke: "var(--chart-zero)", strokeDasharray: "3 3" }}
-            />
-            {crossesZero && <ReferenceLine y={0} stroke="var(--chart-zero)" strokeWidth={1.2} />}
-            <Line
-              type="linear"
-              dataKey="value"
-              stroke="var(--series-1)"
-              strokeWidth={2}
-              dot={
-                sorted.length <= 60
-                  ? { r: 2.2, strokeWidth: 1, stroke: "var(--surface)", fill: "var(--series-1)" }
-                  : false
-              }
-              activeDot={{ r: 3.5, stroke: "var(--surface)", strokeWidth: 1.2 }}
-              connectNulls={false}
-              isAnimationActive={false}
-            />
-            {latest && (
-              <ReferenceDot
-                x={isDateAxis ? (latest.__time ?? latest.date) : latest.date}
-                y={latest.value ?? 0}
-                r={3.4}
-                fill="var(--series-1)"
-                stroke="var(--surface)"
-                strokeWidth={1.4}
-              />
-            )}
-          </LineChart>
-        </ResponsiveContainer>
-      </div>
-      <p className="mt-1 px-1 text-[11px] leading-relaxed text-[var(--dim)]">
-        점은 실제 관측값입니다. 선은 관측점 사이를 직선으로 연결한 표시일 뿐 보간값이 아니며, 결측 구간에서는 끊깁니다.
-        세로축은 관측 범위를 읽기 쉬운 눈금으로 넓힌 것입니다.
-      </p>
-      {sourceUrl && (
-        <p className="mt-1 px-1 text-[11px] text-[var(--dim)]">
-          원본:{" "}
-          <a href={sourceUrl} target="_blank" rel="noreferrer" className="font-bold text-[var(--accent)] underline underline-offset-2">
-            {sourceLabel ?? "출처 열기"}
-          </a>
-        </p>
-      )}
-    </figure>
   );
 }
 
@@ -916,216 +804,6 @@ export function EmptyState({ children }: { children: ReactNode }) {
   );
 }
 
-export interface ChartSeries {
-  key: string;
-  label: string;
-  color: string;
-  axis: "left" | "right";
-  dashed?: boolean;
-}
-
-export function MultiSeriesChart({
-  title,
-  unitLabel,
-  rows,
-  series,
-  height = 240,
-  note,
-}: {
-  title: string;
-  unitLabel: string;
-  rows: Record<string, string | number | null>[];
-  series: ChartSeries[];
-  height?: number;
-  note?: string;
-}) {
-  const hasRight = series.some((s) => s.axis === "right");
-  if (rows.length < 2) {
-    return (
-      <div className="border border-[var(--border)] bg-[var(--surface)] px-4 py-6 text-sm text-[var(--dim)]">
-        {title}: 차트를 그릴 관측값이 아직 없습니다.
-      </div>
-    );
-  }
-  /* Colour comes from the shared palette by position, so series are
-     always mutually distinct in light and dark mode regardless of the
-     colour a caller or a stored report payload suggested. */
-  const colored = series.map((s, i) => ({ ...s, color: seriesColor(i) }));
-  /* The full observation period wins over any shortened x label: a
-     truncated "47-01-01" must never be re-interpreted as 2047. Rows
-     are sorted by that period and placed on a numeric time axis when
-     every row carries a real date; non-date categories (maturities)
-     keep the category axis in caller order. */
-  const periodOf = (row: Record<string, string | number | null>): string => {
-    const period = typeof row.period === "string" ? row.period : "";
-    if (periodTime(period) !== null) return period;
-    return String(row.x ?? period);
-  };
-  const timed: (Record<string, string | number | null> & { __period: string; __time: number | null })[] =
-    rows.map((row) => ({ ...row, __period: periodOf(row), __time: periodTime(periodOf(row)) }));
-  const isDateAxis = timed.every((row) => row.__time !== null);
-  const sorted = isDateAxis
-    ? [...timed].sort((a, b) => (a.__time ?? 0) - (b.__time ?? 0) || a.__period.localeCompare(b.__period))
-    : timed;
-  const times = sorted.map((row) => row.__time).filter((t): t is number => t !== null);
-  const minTime = isDateAxis && times.length ? Math.min(...times) : 0;
-  const maxTime = isDateAxis && times.length ? Math.max(...times) : 0;
-  const axis = isDateAxis ? calendarTicks(minTime, maxTime) : null;
-  const valuesOn = (axisSide: "left" | "right") =>
-    colored
-      .filter((s) => s.axis === axisSide)
-      .flatMap((s) =>
-        sorted.map((row) => row[s.key]).filter((v): v is number => typeof v === "number"),
-      );
-  const leftScale = scaleOf(valuesOn("left"));
-  const rightScale = hasRight ? scaleOf(valuesOn("right")) : null;
-  const crossesZero = leftScale.domain[0] < 0 && leftScale.domain[1] > 0;
-  const latestOf = (key: string): number | null => {
-    for (let i = sorted.length - 1; i >= 0; i -= 1) {
-      const value = sorted[i]?.[key];
-      if (typeof value === "number") return value;
-    }
-    return null;
-  };
-  return (
-    <figure className="border border-[var(--border)] bg-[var(--surface)] px-3 py-3">
-      <figcaption className="px-1">
-        <span className="text-sm font-bold">
-          {title} <span className="font-normal text-[var(--dim)]">({unitLabel})</span>
-        </span>
-        <span className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] leading-snug text-[var(--dim)]">
-          {colored.map((s) => {
-            const latest = latestOf(s.key);
-            return (
-              <span key={s.key} className="inline-flex items-center gap-1.5">
-                <LegendSwatch color={s.color} dashed={s.dashed} />
-                <span className="font-semibold text-[var(--text)]">{s.label}</span>
-                {s.axis === "right" && <span>(오른쪽 축)</span>}
-                {latest !== null && (
-                  <span className="tnum font-mono">
-                    {unitLabel === "%" ? fmtSigned(latest, 2, "%") : fmtValue(latest)}
-                  </span>
-                )}
-              </span>
-            );
-          })}
-        </span>
-      </figcaption>
-      <div className="mt-2 w-full" style={{ height }}>
-        <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={sorted} margin={{ top: 10, right: hasRight ? 2 : 14, bottom: 2, left: 0 }}>
-            <CartesianGrid stroke="var(--chart-grid)" strokeWidth={1} vertical={false} />
-            {isDateAxis && axis ? (
-              <XAxis
-                dataKey="__time"
-                type="number"
-                scale="time"
-                domain={[minTime, maxTime]}
-                ticks={axis.ticks}
-                tickFormatter={(value: number) => axis.format(value)}
-                tick={axisTick}
-                tickMargin={7}
-                padding={{ left: 6, right: 6 }}
-                axisLine={{ stroke: "var(--border-strong)" }}
-                tickLine={false}
-              />
-            ) : (
-              <XAxis
-                dataKey="x"
-                type="category"
-                ticks={pickTickLabels(sorted.map((row) => String(row.x ?? row.__period)))}
-                tick={axisTick}
-                tickMargin={7}
-                padding={{ left: 6, right: 6 }}
-                axisLine={{ stroke: "var(--border-strong)" }}
-                tickLine={false}
-              />
-            )}
-            <YAxis
-              yAxisId="left"
-              domain={leftScale.domain}
-              ticks={leftScale.ticks}
-              tick={axisTick}
-              tickFormatter={(v: number) => fmtAxisValue(v, leftScale)}
-              width={axisWidth(leftScale)}
-              axisLine={false}
-              tickLine={false}
-            />
-            {hasRight && rightScale && (
-              <YAxis
-                yAxisId="right"
-                orientation="right"
-                domain={rightScale.domain}
-                ticks={rightScale.ticks}
-                tick={axisTick}
-                tickFormatter={(v: number) => fmtAxisValue(v, rightScale)}
-                width={axisWidth(rightScale)}
-                axisLine={false}
-                tickLine={false}
-              />
-            )}
-            <Tooltip
-              formatter={(value, name) => [
-                typeof value === "number"
-                  ? unitLabel === "%"
-                    ? fmtSigned(value, 2, "%")
-                    : fmtValue(value)
-                  : "—",
-                colored.find((s) => s.key === name)?.label ?? name,
-              ]}
-              labelFormatter={(label, payload) => {
-                const row = payload?.[0]?.payload;
-                const shown = isDateAxis ? row?.__period : (row?.x ?? row?.__period);
-                return `기준 ${typeof shown === "string" ? shown : label}`;
-              }}
-              contentStyle={tooltipStyle}
-              cursor={{ stroke: "var(--chart-zero)", strokeDasharray: "3 3" }}
-            />
-            {crossesZero && (
-              <ReferenceLine yAxisId="left" y={0} stroke="var(--chart-zero)" strokeWidth={1.2} />
-            )}
-            {colored.map((s) => (
-              <Line
-                key={s.key}
-                type="linear"
-                dataKey={s.key}
-                yAxisId={s.axis}
-                stroke={s.color}
-                strokeWidth={2}
-                strokeDasharray={s.dashed ? "5 4" : undefined}
-                dot={
-                  sorted.length <= 60
-                    ? { r: 2.2, strokeWidth: 1, stroke: "var(--surface)", fill: s.color }
-                    : false
-                }
-                activeDot={{ r: 3.5, stroke: "var(--surface)", strokeWidth: 1.2 }}
-                connectNulls={false}
-                isAnimationActive={false}
-              />
-            ))}
-          </LineChart>
-        </ResponsiveContainer>
-      </div>
-      <p className="mt-1 px-1 text-[11px] leading-relaxed text-[var(--dim)]">
-        {note ?? "점은 실제 관측값이며, 선은 관측점을 직선으로 연결한 표시입니다. 보간값은 만들지 않고 결측 구간에서는 선을 끊습니다."}
-        {isDateAxis && sorted[0] && sorted[sorted.length - 1] ? (
-          <>
-            {" "}
-            표시 범위{" "}
-            <span className="nowrap font-mono">
-              {sorted[0].__period} ~ {sorted[sorted.length - 1]?.__period}
-            </span>
-            .
-          </>
-        ) : null}
-      </p>
-    </figure>
-  );
-}
-
-/* Diverging horizontal bars around a shared zero line, with the scale
-   printed under the track. Positive/negative use two neutral hues —
-   sign only, never a good/bad judgement. */
 export function ContributionBars({
   items,
 }: {
@@ -1425,109 +1103,9 @@ export function ContributionWaterfall({
   );
 }
 
-export interface YieldCurvePoint {
-  maturity: string;
-  years: number;
-  value: number | null;
-}
-
-export function YieldCurveChart({
-  title,
-  current,
-  ago1m,
-  ago1y,
-  currentDate,
-  ago1mDate,
-  ago1yDate,
-}: {
-  title: string;
-  current: YieldCurvePoint[];
-  ago1m: YieldCurvePoint[];
-  ago1y: YieldCurvePoint[];
-  currentDate: string | null;
-  ago1mDate: string | null;
-  ago1yDate: string | null;
-}) {
-  const rows = current.map((point, i) => ({
-    years: point.years,
-    maturity: point.maturity,
-    now: point.value,
-    ago1m: ago1m[i]?.value ?? null,
-    ago1y: ago1y[i]?.value ?? null,
-  }));
-  const maturityByYears = new Map(rows.map((row) => [row.years, row.maturity]));
-  const scale = scaleOf(
-    rows.flatMap((row) => [row.now, row.ago1m, row.ago1y]).filter((v): v is number => v !== null),
-  );
-  const legend: { label: string; color: string; dashed?: boolean }[] = [
-    { label: `최신 ${currentDate ?? "공통일 없음"}`, color: "var(--series-1)" },
-    { label: `약 1개월 전 ${ago1mDate ?? "—"}`, color: "var(--series-2)", dashed: true },
-    { label: `약 1년 전 ${ago1yDate ?? "—"}`, color: "var(--dim)", dashed: true },
-  ];
-  return (
-    <figure className="border border-[var(--border)] bg-[var(--surface)] px-3 py-3">
-      <figcaption className="px-1">
-        <span className="text-sm font-bold">
-          {title} <span className="font-normal text-[var(--dim)]">(수익률 % · 만기 로그 간격)</span>
-        </span>
-        <span className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[var(--dim)]">
-          {legend.map((item) => (
-            <span key={item.label} className="inline-flex items-center gap-1.5">
-              <LegendSwatch color={item.color} dashed={item.dashed} />
-              {item.label}
-            </span>
-          ))}
-        </span>
-      </figcaption>
-      <div className="mt-2 h-60 w-full">
-        <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={rows} margin={{ top: 10, right: 16, bottom: 2, left: 0 }}>
-            <CartesianGrid stroke="var(--chart-grid)" strokeWidth={1} vertical={false} />
-            <XAxis
-              dataKey="years"
-              type="number"
-              scale="log"
-              domain={[0.25, 30]}
-              ticks={[0.25, 1, 2, 5, 10, 30]}
-              tickFormatter={(value: number) => maturityByYears.get(value) ?? `${value}년`}
-              tick={{ fontSize: 11, fill: "var(--dim)" }}
-              tickMargin={7}
-              padding={{ left: 10, right: 10 }}
-              axisLine={{ stroke: "var(--border-strong)" }}
-              tickLine={false}
-            />
-            <YAxis
-              domain={scale.domain}
-              ticks={scale.ticks}
-              tick={axisTick}
-              tickFormatter={(value: number) => fmtAxisValue(value, scale)}
-              width={axisWidth(scale)}
-              axisLine={false}
-              tickLine={false}
-            />
-            <Tooltip
-              formatter={(value, name) => [
-                typeof value === "number" ? `${fmtValue(value)}%` : "—",
-                name === "now"
-                  ? `최신 (${currentDate ?? "—"})`
-                  : name === "ago1m"
-                    ? `약 1개월 전 (${ago1mDate ?? "—"})`
-                    : `약 1년 전 (${ago1yDate ?? "—"})`,
-              ]}
-              labelFormatter={(label) => `만기 ${maturityByYears.get(Number(label)) ?? label}`}
-              contentStyle={tooltipStyle}
-              cursor={{ stroke: "var(--chart-zero)", strokeDasharray: "3 3" }}
-            />
-            <Line type="linear" dataKey="now" stroke="var(--series-1)" strokeWidth={2.4} dot={{ r: 3, strokeWidth: 1, stroke: "var(--surface)", fill: "var(--series-1)" }} activeDot={{ r: 4 }} connectNulls={false} isAnimationActive={false} />
-            <Line type="linear" dataKey="ago1m" stroke="var(--series-2)" strokeWidth={1.7} strokeDasharray="5 4" dot={{ r: 2.4, strokeWidth: 1, stroke: "var(--surface)", fill: "var(--series-2)" }} activeDot={{ r: 3.5 }} connectNulls={false} isAnimationActive={false} />
-            <Line type="linear" dataKey="ago1y" stroke="var(--dim)" strokeWidth={1.7} strokeDasharray="2 4" dot={{ r: 2.4, strokeWidth: 1, stroke: "var(--surface)", fill: "var(--dim)" }} activeDot={{ r: 3.5 }} connectNulls={false} isAnimationActive={false} />
-          </LineChart>
-        </ResponsiveContainer>
-      </div>
-      <p className="mt-1 px-1 text-[11px] leading-relaxed text-[var(--dim)]">
-        가로축은 만기를 로그 간격으로 배치해 단기 만기가 겹치지 않게 했습니다. 점은 각 만기의 실제 관측 수익률이며,
-        세 곡선 모두 전 만기가 관측된 공통일만 사용합니다. 점 사이 선은 보간된 수익률이 아닙니다.
-      </p>
-    </figure>
-  );
-}
+/* Line charts live in charts.tsx (hand-built SVG, no recharts);
+   re-exported here so existing imports keep working. */
+export { SeriesChart, MultiSeriesChart, YieldCurveChart } from "./charts";
+export type { ChartBand, ChartSeries, ReferenceLine, YieldCurvePoint } from "./charts";
+export { PriceChart } from "./price-chart";
+export type { PriceBar, PriceEvent } from "./price-chart";

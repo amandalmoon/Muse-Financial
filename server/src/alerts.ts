@@ -17,9 +17,12 @@
 // and per-grade breadth from the latest daily bars is returned with
 // grade-appropriate weighting (cap weight for core only).
 import { defineAction, z, type Ctx } from "@hatch/space-sdk";
-import { desc, eq } from "drizzle-orm";
+import { desc, eq, sql } from "drizzle-orm";
 import * as schema from "./schema";
+import { invalidate } from "./invalidate";
+import { alertsDataVersion } from "./data-version";
 import { gradePolicy, loadGradeSnapshot, type Grade } from "./universe";
+import { canonicalLastSuccess, evaluateSla, JOB_SLA } from "./job-sla";
 
 export interface MarketStateLike {
   open: boolean;
@@ -44,7 +47,7 @@ const DEFAULT_SETTINGS: AlertSettings = {
 
 const alertSchema = z.object({
   id: z.string(),
-  kind: z.enum(["price", "news", "release", "stale"]),
+  kind: z.enum(["price", "news", "release", "stale", "sla"]),
   titleKo: z.string(),
   detailKo: z.string(),
   atIso: z.string().nullable(),
@@ -58,7 +61,7 @@ const alertSchema = z.object({
   thresholdPct: z.number().nullable(),
 });
 
-const alertsResponse = z.object({
+const alertsData = z.object({
   generatedAt: z.string(),
   marketOpen: z.boolean(),
   marketLabelKo: z.string(),
@@ -83,6 +86,15 @@ const alertsResponse = z.object({
     })),
   }),
 });
+type AlertsDataFull = z.infer<typeof alertsData>;
+// Poll response (P0-2): pass the previous version as ifVersion to get
+// { unchanged: true, version } instead of the full alerts payload
+// when nothing alerts derive from has changed (2-minute time bucket
+// included for wall-clock-derived text; see data-version.ts).
+const alertsResponse = z.union([
+  z.object({ unchanged: z.literal(true), version: z.string() }),
+  alertsData.extend({ unchanged: z.literal(false), version: z.string() }),
+]);
 type AlertsResponse = z.infer<typeof alertsResponse>;
 
 async function readSetting(ctx: Ctx, key: string): Promise<string | null> {
@@ -141,7 +153,7 @@ const fmtLead = (ms: number) => {
 };
 
 export function createAlertActions(deps: { marketState: () => MarketStateLike }) {
-  async function buildAlerts(ctx: Ctx): Promise<AlertsResponse> {
+  async function buildAlerts(ctx: Ctx): Promise<AlertsDataFull> {
     const db = ctx.db<typeof schema>();
     const now = new Date();
     const market = deps.marketState();
@@ -332,6 +344,63 @@ export function createAlertActions(deps: { marketState: () => MarketStateLike })
 
     // Per-grade breadth from the latest stored daily bars. Cap weight
     // is core-only; median needs a sample of at least 5.
+    // Job SLA breaches: last successful run older than the per-job
+    // freshness budget (job-sla.ts). Reporting only — collection
+    // cadence and gates are unchanged; auto-paused jobs recover via
+    // the half-open probe in gateJob.
+    {
+      const [jobStates, successRows, weeklyRows] = await Promise.all([
+        db.select().from(schema.operationJobState),
+        // Per-job latest success, not a recent-500 window: weekly
+        // falls out of any fixed window and then looks like it
+        // never succeeded (canonical definition in job-sla.ts).
+        db.all<{ job_key: string; finished_at: number | null }>(sql`
+          SELECT job_key, max(finished_at) AS finished_at
+          FROM operation_runs WHERE status = 'succeeded'
+          GROUP BY job_key`),
+        db.select({ generatedAt: schema.weeklyReports.generatedAt })
+          .from(schema.weeklyReports)
+          .orderBy(desc(schema.weeklyReports.generatedAt)).limit(1),
+      ]);
+      const lastSuccess = new Map<string, Date>();
+      for (const row of successRows) {
+        if (row.finished_at) {
+          lastSuccess.set(row.job_key, new Date(Number(row.finished_at)));
+        }
+      }
+      for (const jobKey of Object.keys(JOB_SLA)) {
+        const state = jobStates.find((j) => j.jobKey === jobKey);
+        const evaluation = evaluateSla({
+          jobKey,
+          lastSuccessAt: canonicalLastSuccess(
+            lastSuccess.get(jobKey), state?.lastSuccessAt,
+            jobKey === "weekly" ? weeklyRows[0]?.generatedAt : null,
+          ),
+          enabled: state?.enabled ?? true,
+          autoPaused: state?.autoPaused ?? false,
+          consecutiveFailures: state?.consecutiveFailures ?? 0,
+          pausedUntil: state?.pausedUntil ?? null,
+          now,
+          marketOpen: market.open,
+        });
+        if (!evaluation || !evaluation.breached) continue;
+        // The dedicated stale-quote alert already covers quotes.
+        if (jobKey === "quotes" && market.open) continue;
+        alerts.push({
+          id: `sla:${jobKey}:${evaluation.lastSuccessAt ?? "none"}`,
+          kind: "sla",
+          titleKo: `${evaluation.labelKo} SLA 초과`,
+          detailKo: `${evaluation.detailKo}. 출처·설정에서 작업 상태를 확인하세요.`,
+          atIso: evaluation.lastSuccessAt,
+          seen: false,
+          symbol: null,
+          newsId: null,
+          gradeLabelKo: null,
+          thresholdPct: null,
+        });
+      }
+    }
+
     const medianOf = (xs: number[]): number | null => {
       if (xs.length < 5) return null;
       const sorted = [...xs].sort((a, b) => a - b);
@@ -362,7 +431,7 @@ export function createAlertActions(deps: { marketState: () => MarketStateLike })
       .filter((r) => r.count > 0);
 
     for (const a of alerts) a.seen = seen.has(a.id);
-    const kindRank = { stale: 0, price: 1, release: 2, news: 3 } as const;
+    const kindRank = { sla: 0, stale: 1, price: 2, release: 3, news: 4 } as const;
     alerts.sort(
       (a, b) =>
         Number(a.seen) - Number(b.seen) ||
@@ -384,11 +453,15 @@ export function createAlertActions(deps: { marketState: () => MarketStateLike })
   return {
     getAlerts: defineAction({
       description:
-        "Derives current alerts from stored data only, applying the market-cap + liquidity classification: price-move thresholds are grade-scaled (core ×1, extended ×1.5, watch ×2 of the user's base; excluded/unclassified only when watchlisted), earnings alerts cover core-grade companies plus the watchlist (collapsed into a summary when more than 6 are imminent), plus important unread news (48h), imminent or just-passed indicator/FOMC releases, stale quote collection during market hours, and per-grade breadth from the latest daily bars (cap weight core-only, median only with sample ≥5). No external calls.",
-      request: z.object({}),
+        "Derives current alerts from stored data only, applying the market-cap + liquidity classification: price-move thresholds are grade-scaled (core ×1, extended ×1.5, watch ×2 of the user's base; excluded/unclassified only when watchlisted), earnings alerts cover core-grade companies plus the watchlist (collapsed into a summary when more than 6 are imminent), plus important unread news (48h), imminent or just-passed indicator/FOMC releases, stale quote collection during market hours, and per-grade breadth from the latest daily bars (cap weight core-only, median only with sample ≥5). No external calls. Pass the previous response's version as ifVersion to get { unchanged: true, version } instead of the full payload when nothing has changed.",
+      request: z.object({ ifVersion: z.string().max(200).optional() }),
       response: alertsResponse,
-      async handler(ctx): Promise<AlertsResponse> {
-        return buildAlerts(ctx);
+      async handler(ctx, args): Promise<AlertsResponse> {
+        const version = await alertsDataVersion(ctx, `${deps.marketState().open}:${deps.marketState().etDate}`);
+        if (args.ifVersion !== undefined && args.ifVersion === version) {
+          return { unchanged: true, version };
+        }
+        return { unchanged: false, version, ...(await buildAlerts(ctx)) };
       },
     }),
 
@@ -399,8 +472,9 @@ export function createAlertActions(deps: { marketState: () => MarketStateLike })
       response: alertsResponse,
       async handler(ctx, args): Promise<AlertsResponse> {
         await writeSetting(ctx, SETTINGS_KEY, JSON.stringify(args));
-        ctx.invalidateQueries();
-        return buildAlerts(ctx);
+        invalidate(ctx, "alerts");
+        const version = await alertsDataVersion(ctx, `${deps.marketState().open}:${deps.marketState().etDate}`);
+        return { unchanged: false, version, ...(await buildAlerts(ctx)) };
       },
     }),
 
@@ -415,8 +489,9 @@ export function createAlertActions(deps: { marketState: () => MarketStateLike })
         // Bounded: keep the most recent 500 ids.
         const kept = [...seen].slice(-500);
         await writeSetting(ctx, SEEN_KEY, JSON.stringify(kept));
-        ctx.invalidateQueries();
-        return buildAlerts(ctx);
+        invalidate(ctx, "alerts");
+        const version = await alertsDataVersion(ctx, `${deps.marketState().open}:${deps.marketState().etDate}`);
+        return { unchanged: false, version, ...(await buildAlerts(ctx)) };
       },
     }),
   };

@@ -7,7 +7,8 @@
 // the verified news store (events/sources/claims/updates), per-provider
 // connection status + call logs, and per-article user state.
 
-import { integer, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { check, index, integer, primaryKey, real, sqliteTable, sqliteView, text, uniqueIndex, type AnySQLiteColumn } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
 
 // --- SEC EDGAR (existing) ---
 
@@ -78,13 +79,17 @@ export const indicatorSeries = sqliteTable("indicator_series", {
   category: text("category").notNull(), // rates | credit | fx | commodity | prices | labor | growth | liquidity | sentiment
   sourceUrl: text("source_url").notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }),
-});
+}, (table) => [
+    check("indicator_series_frequency_check", sql`${table.frequency} IN ('daily', 'weekly', 'monthly', 'quarterly', 'annual')`),
+    check("indicator_series_seasonal_check", sql`${table.seasonal} IN ('SA', 'NSA', 'NA')`),
+    check("indicator_series_category_check", sql`${table.category} IN ('banking', 'business', 'commodity', 'credit', 'cycle', 'fiscal', 'fx', 'growth', 'household-credit', 'housing', 'income', 'index', 'investment', 'labor', 'liquidity', 'prices', 'productivity', 'rates', 'risk', 'sentiment', 'trade')`),
+  ]);
 
 export const indicatorObservations = sqliteTable(
   "indicator_observations",
   {
     id: integer("id").primaryKey({ autoIncrement: true }),
-    seriesPk: text("series_pk").notNull(),
+    seriesPk: text("series_pk").notNull().references(() => indicatorSeries.id, { onDelete: "restrict" }),
     periodDate: text("period_date").notNull(), // YYYY-MM-DD, observation period start
     periodLabel: text("period_label").notNull(), // e.g. 2026-11, 2026-12-10
     value: real("value").notNull(),
@@ -138,7 +143,9 @@ export const policyEvents = sqliteTable(
     url: text("url").notNull(),
     fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
   },
-  (table) => [uniqueIndex("policy_provider_external_idx").on(table.provider, table.externalId)],
+  (table) => [uniqueIndex("policy_provider_external_idx").on(table.provider, table.externalId),
+    check("policy_events_kind_check", sql`${table.kind} IN ('executive_order', 'rule', 'proposed_rule', 'notice', 'presidential', 'fed_release', 'fed_monetary', 'fomc', 'fomc_minutes', 'bill')`),
+  ],
 );
 
 // --- Market quote snapshots ---
@@ -166,7 +173,10 @@ export const quotes = sqliteTable("quotes", {
   dayHigh: real("day_high"),
   dayLow: real("day_low"),
   prevClose: real("prev_close"),
-});
+}, (table) => [
+    check("quotes_group_name_check", sql`${table.groupName} IN ('index', 'sector', 'stock', 'macro', 'watchlist')`),
+    check("quotes_source_check", sql`${table.source} IS NULL OR ${table.source} IN ('finnhub', 'finance')`),
+  ]);
 
 // --- Verified news store ---
 
@@ -190,14 +200,18 @@ export const newsEvents = sqliteTable(
     firstSeenAt: integer("first_seen_at", { mode: "timestamp_ms" }).notNull(),
     updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
   },
-  (table) => [uniqueIndex("news_event_key_idx").on(table.eventKey)],
+  (table) => [uniqueIndex("news_event_key_idx").on(table.eventKey),
+    check("news_events_category_check", sql`${table.category} IN ('markets', 'macro', 'monetary', 'politics', 'world', 'companies', 'risk')`),
+    check("news_events_verification_level_check", sql`${table.verificationLevel} IN ('PRIMARY_VERIFIED', 'INDEPENDENTLY_CORROBORATED', 'SINGLE_SOURCE', 'CONFLICT', 'UNVERIFIED')`),
+    check("news_events_importance_range_check", sql`${table.importance} BETWEEN 1 AND 5`),
+  ],
 );
 
 export const newsSources = sqliteTable(
   "news_sources",
   {
     id: integer("id").primaryKey({ autoIncrement: true }),
-    eventId: integer("event_id").notNull(),
+    eventId: integer("event_id").notNull().references(() => newsEvents.id, { onDelete: "cascade" }),
     sourceName: text("source_name").notNull(),
     title: text("title"),
     url: text("url").notNull(),
@@ -205,29 +219,34 @@ export const newsSources = sqliteTable(
     sourceType: text("source_type").notNull(), // official | media | specialist
     verificationLevel: text("verification_level").notNull(),
   },
-  (table) => [uniqueIndex("news_source_event_url_idx").on(table.eventId, table.url)],
+  (table) => [uniqueIndex("news_source_event_url_idx").on(table.eventId, table.url),
+    check("news_sources_source_type_check", sql`${table.sourceType} IN ('official', 'media', 'specialist')`),
+    check("news_sources_verification_level_check", sql`${table.verificationLevel} IN ('PRIMARY_VERIFIED', 'INDEPENDENTLY_CORROBORATED', 'SINGLE_SOURCE', 'CONFLICT', 'UNVERIFIED')`),
+  ],
 );
 
 export const newsClaims = sqliteTable("news_claims", {
   id: integer("id").primaryKey({ autoIncrement: true }),
-  eventId: integer("event_id").notNull(),
+  eventId: integer("event_id").notNull().references(() => newsEvents.id, { onDelete: "cascade" }),
   claim: text("claim").notNull(),
   verificationLevel: text("verification_level").notNull(),
   sourceName: text("source_name"),
   sourceUrl: text("source_url"),
-});
+}, (table) => [
+    check("news_claims_verification_level_check", sql`${table.verificationLevel} IN ('PRIMARY_VERIFIED', 'INDEPENDENTLY_CORROBORATED', 'SINGLE_SOURCE', 'CONFLICT', 'UNVERIFIED')`),
+  ]);
 
 // Change history: every time an existing event gains a new fact or a
 // correction, a row lands here instead of silently overwriting the past.
 export const newsUpdates = sqliteTable("news_updates", {
   id: integer("id").primaryKey({ autoIncrement: true }),
-  eventId: integer("event_id").notNull(),
+  eventId: integer("event_id").notNull().references(() => newsEvents.id, { onDelete: "cascade" }),
   note: text("note").notNull(),
   changedAt: integer("changed_at", { mode: "timestamp_ms" }).notNull(),
 });
 
 export const userState = sqliteTable("user_state", {
-  eventId: integer("event_id").primaryKey(),
+  eventId: integer("event_id").primaryKey().references(() => newsEvents.id, { onDelete: "cascade" }),
   read: integer("read", { mode: "boolean" }).notNull().default(false),
   bookmarked: integer("bookmarked", { mode: "boolean" }).notNull().default(false),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
@@ -237,6 +256,253 @@ export const watchlist = sqliteTable("watchlist", {
   ticker: text("ticker").primaryKey(),
   addedAt: integer("added_at", { mode: "timestamp_ms" }).notNull(),
 });
+
+// --- Security master (P2-2b, migration 0031) ---
+// Internal security identity above the ticker string: one immutable
+// security_id per security (share classes are separate securities
+// sharing a CIK), ticker assignments as valid-time intervals, and
+// link evidence with method/confidence so a name-match candidate is
+// never presented as a confirmed link. cusip/figi stay null until an
+// official source confirms them (P2-2e: SEC fails-to-deliver symbol/
+// CUSIP pairs); the 13F name match never fills cusip. status is
+// 'listed' while the screener shows the security and 'unknown' after
+// it disappears — 'delisted' is reserved for confirmed delistings,
+// never inferred from absence (design §9-3). Large tables
+// (price_history, company_financials) deliberately carry no
+// security_id column (P2-2a measurement, design §9-1): reads join
+// through security_tickers instead.
+export const securities = sqliteTable("securities", {
+  securityId: integer("security_id").primaryKey({ autoIncrement: true }),
+  cik: text("cik"),
+  cusip: text("cusip"),
+  cusipSource: text("cusip_source"),
+  figi: text("figi"),
+  figiSource: text("figi_source"),
+  issuerName: text("issuer_name").notNull(),
+  securityType: text("security_type"), // common|adr|preferred|warrant|unit|right|note|fund
+  status: text("status").notNull(), // listed|delisted|unknown
+  firstSeenAt: integer("first_seen_at", { mode: "timestamp_ms" }).notNull(),
+  lastSeenAt: integer("last_seen_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+}, (table) => [
+    index("securities_cik_idx").on(table.cik),
+    uniqueIndex("securities_cusip_idx").on(table.cusip).where(sql`${table.cusip} IS NOT NULL`),
+    uniqueIndex("securities_figi_idx").on(table.figi).where(sql`${table.figi} IS NOT NULL`),
+    check("securities_security_type_check", sql`${table.securityType} IS NULL OR ${table.securityType} IN ('common', 'adr', 'preferred', 'warrant', 'unit', 'right', 'note', 'fund')`),
+    check("securities_status_check", sql`${table.status} IN ('listed', 'delisted', 'unknown')`),
+  ]);
+
+export const securityTickers = sqliteTable("security_tickers", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  securityId: integer("security_id").notNull().references(() => securities.securityId, { onDelete: "restrict" }),
+  ticker: text("ticker").notNull(),
+  exchange: text("exchange"),
+  // Observation window, not listing history: validFrom is when this
+  // store first saw the ticker on this security. validTo null = current.
+  validFrom: integer("valid_from", { mode: "timestamp_ms" }).notNull(),
+  validTo: integer("valid_to", { mode: "timestamp_ms" }),
+}, (table) => [
+    uniqueIndex("security_tickers_current_ticker_idx").on(table.ticker).where(sql`${table.validTo} IS NULL`),
+    uniqueIndex("security_tickers_current_security_idx").on(table.securityId).where(sql`${table.validTo} IS NULL`),
+    index("security_tickers_security_idx").on(table.securityId),
+    index("security_tickers_ticker_idx").on(table.ticker),
+    check("security_tickers_valid_window_check", sql`${table.validTo} IS NULL OR ${table.validTo} >= ${table.validFrom}`),
+  ]);
+
+export const securityLinks = sqliteTable("security_links", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  securityId: integer("security_id").notNull().references(() => securities.securityId, { onDelete: "restrict" }),
+  linkKind: text("link_kind").notNull(), // universe_ticker|financials_cik|cusip_13f
+  linkKey: text("link_key").notNull(),
+  method: text("method").notNull(), // cik_exact|cusip_exact|name_match|ticker_exchange|manual
+  confidence: text("confidence").notNull(), // confirmed|candidate
+  linkedAt: integer("linked_at", { mode: "timestamp_ms" }).notNull(),
+  detail: text("detail"),
+}, (table) => [
+    uniqueIndex("security_links_identity_idx").on(table.securityId, table.linkKind, table.linkKey, table.method),
+    index("security_links_kind_key_idx").on(table.linkKind, table.linkKey),
+    check("security_links_link_kind_check", sql`${table.linkKind} IN ('universe_ticker', 'financials_cik', 'cusip_13f')`),
+    check("security_links_method_check", sql`${table.method} IN ('cik_exact', 'cusip_exact', 'name_match', 'ticker_exchange', 'manual')`),
+    check("security_links_confidence_check", sql`${table.confidence} IN ('confirmed', 'candidate')`),
+  ]);
+
+// --- CUSIP evidence (P2-2e, migration 0034) ---
+// Symbol/CUSIP pairs observed in SEC fails-to-deliver official files,
+// accumulated half-month by half-month. An observation is evidence,
+// not a confirmed link: confirmation (securities.cusip +
+// security_links cusip_exact/confirmed + holdings stamp) happens in
+// cusip-links.ts only when the mutual latest observations agree 1:1
+// and the symbol matches a current ticker interval. Placeholder
+// symbols (XXXX/ZZZZ suffix) are never stored. Ambiguous pairs stay
+// here as review evidence instead of being auto-merged.
+export const cusipSymbolObservations = sqliteTable("cusip_symbol_observations", {
+  cusip: text("cusip").notNull(),
+  symbol: text("symbol").notNull(), // FTD raw symbol form (HEIA, ABRPRD)
+  source: text("source").notNull(), // sec-ftd
+  firstPeriod: text("first_period").notNull(), // YYYYMMa|YYYYMMb
+  lastPeriod: text("last_period").notNull(),
+  fileCount: integer("file_count").notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+}, (table) => [
+    primaryKey({ columns: [table.cusip, table.symbol, table.source] }),
+    index("cusip_symbol_observations_symbol_idx").on(table.symbol),
+    check("cusip_symbol_observations_source_check", sql`${table.source} IN ('sec-ftd')`),
+    check("cusip_symbol_observations_cusip_check", sql`length(${table.cusip}) = 9`),
+    check("cusip_symbol_observations_window_check", sql`${table.lastPeriod} >= ${table.firstPeriod}`),
+    check("cusip_symbol_observations_file_count_check", sql`${table.fileCount} >= 1`),
+  ]);
+
+// --- Grade / universe history (P2-2c, migration 0032) ---
+// Point-in-time recording that starts now, never backfilled: the first
+// recording writes the then-current grades and composition as a
+// baseline, and every earlier interval is "시점 정보 없음" (no
+// point-in-time information), never filled with current values.
+// grade_history keeps confirmed (60d median dollar volume) and
+// provisional (single-day dollar volume) grades as separate valid-time
+// intervals per security; a new row is added only when the grade
+// actually changes, with the inputs (cap + source, dollar volume +
+// kind, criteria version) that produced it. universe_history records
+// composition events (baseline/added/removed/grade_change/
+// ticker_change) with prev/new values. Recording is diff-based
+// (grade-history.ts): current member state vs the open intervals /
+// latest composition event, so every recalculation path is caught and
+// re-running is idempotent.
+export const gradeHistory = sqliteTable("grade_history", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  securityId: integer("security_id").notNull().references(() => securities.securityId, { onDelete: "restrict" }),
+  ticker: text("ticker").notNull(),
+  grade: text("grade").notNull(), // core|extended|watch|excluded|unclassified
+  gradeKind: text("grade_kind").notNull(), // confirmed|provisional
+  criteriaVersion: text("criteria_version").notNull(),
+  marketCap: real("market_cap"),
+  marketCapSource: text("market_cap_source"), // nasdaq|shares_x_price|null
+  dollarVolume: real("dollar_volume"),
+  dollarVolumeKind: text("dollar_volume_kind"), // median60|day|null
+  gradeAsOf: text("grade_as_of"), // last bar date behind a confirmed grade
+  computedAt: integer("computed_at", { mode: "timestamp_ms" }).notNull(), // knowledge time
+  validFrom: integer("valid_from", { mode: "timestamp_ms" }).notNull(),
+  validTo: integer("valid_to", { mode: "timestamp_ms" }), // null = current interval
+  source: text("source").notNull(), // baseline|list_refresh|recompute|manual
+}, (table) => [
+    uniqueIndex("grade_history_current_idx").on(table.securityId, table.gradeKind)
+      .where(sql`${table.validTo} IS NULL`),
+    index("grade_history_security_idx").on(table.securityId, table.validFrom),
+    index("grade_history_ticker_idx").on(table.ticker, table.validFrom),
+    check("grade_history_grade_check", sql`${table.grade} IN ('core', 'extended', 'watch', 'excluded', 'unclassified')`),
+    check("grade_history_kind_check", sql`${table.gradeKind} IN ('confirmed', 'provisional')`),
+    check("grade_history_market_cap_source_check", sql`${table.marketCapSource} IS NULL OR ${table.marketCapSource} IN ('nasdaq', 'shares_x_price')`),
+    check("grade_history_dollar_volume_kind_check", sql`${table.dollarVolumeKind} IS NULL OR ${table.dollarVolumeKind} IN ('median60', 'day')`),
+    check("grade_history_source_check", sql`${table.source} IN ('baseline', 'list_refresh', 'recompute', 'manual')`),
+    check("grade_history_valid_window_check", sql`${table.validTo} IS NULL OR ${table.validTo} >= ${table.validFrom}`),
+  ]);
+
+export const universeHistory = sqliteTable("universe_history", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  securityId: integer("security_id").notNull().references(() => securities.securityId, { onDelete: "restrict" }),
+  ticker: text("ticker").notNull(),
+  event: text("event").notNull(), // baseline|added|removed|grade_change|ticker_change
+  eventAt: integer("event_at", { mode: "timestamp_ms" }).notNull(),
+  prevValue: text("prev_value"),
+  newValue: text("new_value"),
+  detail: text("detail"),
+}, (table) => [
+    index("universe_history_security_idx").on(table.securityId, table.eventAt),
+    index("universe_history_event_idx").on(table.event, table.eventAt),
+    check("universe_history_event_check", sql`${table.event} IN ('baseline', 'added', 'removed', 'grade_change', 'ticker_change')`),
+  ]);
+
+// --- Attribute history accumulation (stage 4, migration 0039) ---
+// Same diff-based interval accumulation as grade/universe history,
+// widened to shares outstanding, market cap, index membership and
+// sector/industry classification. Recording starts now, never
+// backfilled: the first recording writes current values as a
+// baseline and every earlier interval is "시점 정보 없음".
+// shares_history is an interval (new row only when the reported
+// count/concept/period changes); market_cap_history is a dated
+// observation because cap moves with price daily, and it keeps the
+// derivation method (nasdaq vendor vs shares_x_price) per row;
+// index_membership_history intervals make additions/removals
+// derivable (baseline valid_from is recording start, not the entry
+// date); classification_history separates GICS (S&P list, members
+// only) from the Nasdaq screener taxonomy. Recording logic lives in
+// attribute-history.ts.
+export const sharesHistory = sqliteTable("shares_history", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  securityId: integer("security_id").notNull().references(() => securities.securityId, { onDelete: "restrict" }),
+  ticker: text("ticker").notNull(),
+  sharesOutstanding: real("shares_outstanding").notNull(),
+  sharesClass: text("shares_class"),
+  sharesConcept: text("shares_concept"),
+  periodEnd: text("period_end"), // instant date the count is as of
+  filed: text("filed"), // filing date that reported it
+  sourceUrl: text("source_url"),
+  validFrom: integer("valid_from", { mode: "timestamp_ms" }).notNull(), // knowledge time
+  validTo: integer("valid_to", { mode: "timestamp_ms" }), // null = current interval
+  source: text("source").notNull(), // baseline|list_refresh|shares_collect|manual
+}, (table) => [
+    uniqueIndex("shares_history_current_idx").on(table.securityId)
+      .where(sql`${table.validTo} IS NULL`),
+    index("shares_history_security_idx").on(table.securityId, table.validFrom),
+    index("shares_history_ticker_idx").on(table.ticker, table.validFrom),
+    check("shares_history_value_check", sql`${table.sharesOutstanding} > 0`),
+    check("shares_history_source_check", sql`${table.source} IN ('baseline', 'list_refresh', 'shares_collect', 'manual')`),
+    check("shares_history_valid_window_check", sql`${table.validTo} IS NULL OR ${table.validTo} >= ${table.validFrom}`),
+  ]);
+
+export const marketCapHistory = sqliteTable("market_cap_history", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  securityId: integer("security_id").notNull().references(() => securities.securityId, { onDelete: "restrict" }),
+  ticker: text("ticker").notNull(),
+  asOfDate: text("as_of_date").notNull(), // observation date (screener/shares fetch)
+  marketCap: real("market_cap").notNull(),
+  marketCapSource: text("market_cap_source").notNull(), // nasdaq|shares_x_price
+  sharesOutstanding: real("shares_outstanding"), // snapshot behind the observation
+  recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull(),
+}, (table) => [
+    uniqueIndex("market_cap_history_security_date_idx").on(table.securityId, table.asOfDate),
+    index("market_cap_history_date_idx").on(table.asOfDate),
+    index("market_cap_history_ticker_idx").on(table.ticker, table.asOfDate),
+    check("market_cap_history_value_check", sql`${table.marketCap} > 0`),
+    check("market_cap_history_source_check", sql`${table.marketCapSource} IN ('nasdaq', 'shares_x_price')`),
+  ]);
+
+export const indexMembershipHistory = sqliteTable("index_membership_history", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  securityId: integer("security_id").notNull().references(() => securities.securityId, { onDelete: "restrict" }),
+  ticker: text("ticker").notNull(),
+  indexName: text("index_name").notNull(), // sp500 (only membership held)
+  validFrom: integer("valid_from", { mode: "timestamp_ms" }).notNull(),
+  validTo: integer("valid_to", { mode: "timestamp_ms" }), // null = current member
+  source: text("source").notNull(), // baseline|list_refresh|manual
+  detail: text("detail"),
+}, (table) => [
+    uniqueIndex("index_membership_history_current_idx").on(table.securityId, table.indexName)
+      .where(sql`${table.validTo} IS NULL`),
+    index("index_membership_history_security_idx").on(table.securityId, table.validFrom),
+    check("index_membership_history_index_check", sql`${table.indexName} IN ('sp500')`),
+    check("index_membership_history_source_check", sql`${table.source} IN ('baseline', 'list_refresh', 'manual')`),
+    check("index_membership_history_valid_window_check", sql`${table.validTo} IS NULL OR ${table.validTo} >= ${table.validFrom}`),
+  ]);
+
+export const classificationHistory = sqliteTable("classification_history", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  securityId: integer("security_id").notNull().references(() => securities.securityId, { onDelete: "restrict" }),
+  ticker: text("ticker").notNull(),
+  taxonomy: text("taxonomy").notNull(), // gics|nasdaq
+  sector: text("sector"),
+  industry: text("industry"), // GICS sub-industry or Nasdaq industry
+  validFrom: integer("valid_from", { mode: "timestamp_ms" }).notNull(),
+  validTo: integer("valid_to", { mode: "timestamp_ms" }), // null = current interval
+  source: text("source").notNull(), // baseline|list_refresh|manual
+}, (table) => [
+    uniqueIndex("classification_history_current_idx").on(table.securityId, table.taxonomy)
+      .where(sql`${table.validTo} IS NULL`),
+    index("classification_history_security_idx").on(table.securityId, table.taxonomy, table.validFrom),
+    check("classification_history_taxonomy_check", sql`${table.taxonomy} IN ('gics', 'nasdaq')`),
+    check("classification_history_source_check", sql`${table.source} IN ('baseline', 'list_refresh', 'manual')`),
+    check("classification_history_valid_window_check", sql`${table.validTo} IS NULL OR ${table.validTo} >= ${table.validFrom}`),
+    check("classification_history_value_check", sql`${table.sector} IS NOT NULL OR ${table.industry} IS NOT NULL`),
+  ]);
 
 // --- Listed universe: every Nasdaq-screener security + S&P 500 subset ---
 // One row per ticker ever seen. `listed` = present in the latest Nasdaq
@@ -317,7 +583,17 @@ export const universeMembers = sqliteTable("universe_members", {
   sharesSourceUrl: text("shares_source_url"), // SEC filing index / companyconcept URL
   sharesFetchedAt: integer("shares_fetched_at", { mode: "timestamp_ms" }),
   sharesError: text("shares_error"), // why no share count could be confirmed
-});
+  // P2-2b security master identity, stamped by syncSecurityMaster.
+  // Null only between a list refresh inserting a new symbol and the
+  // sync that immediately follows it.
+  securityId: integer("security_id").references(() => securities.securityId, { onDelete: "set null" }),
+}, (table) => [
+    index("universe_members_security_id_idx").on(table.securityId),
+    check("universe_members_security_type_check", sql`${table.securityType} IS NULL OR ${table.securityType} IN ('common', 'adr', 'preferred', 'warrant', 'unit', 'right', 'note', 'fund')`),
+    check("universe_members_provisional_grade_check", sql`${table.provisionalGrade} IS NULL OR ${table.provisionalGrade} IN ('core', 'extended', 'watch', 'excluded', 'unclassified')`),
+    check("universe_members_grade_check", sql`${table.grade} IS NULL OR ${table.grade} IN ('core', 'extended', 'watch', 'excluded', 'unclassified')`),
+    check("universe_members_market_cap_source_check", sql`${table.marketCapSource} IS NULL OR ${table.marketCapSource} IN ('nasdaq', 'shares_x_price')`),
+  ]);
 
 // One row per completed news collection run: how many events were new,
 // updated in place (deduplicated), or excluded (no valid source), plus
@@ -363,7 +639,9 @@ export const bills = sqliteTable("bills", {
   url: text("url").notNull(),
   updateDate: text("update_date"),
   fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
-});
+}, (table) => [
+    check("bills_stage_check", sql`${table.stage} IN ('introduced', 'committee', 'passed_house', 'passed_senate', 'passed_both', 'presented', 'signed', 'law', 'vetoed', 'other')`),
+  ]);
 
 // Scheduled events from official sources. Times are stored as the
 // source's Eastern date + HH:MM (America/New_York, DST handled at render
@@ -389,7 +667,10 @@ export const calendarEvents = sqliteTable("calendar_events", {
   changeNote: text("change_note"),
   firstSeenAt: integer("first_seen_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
-});
+}, (table) => [
+    check("calendar_events_kind_check", sql`${table.kind} IN ('indicator', 'fomc', 'fomc_minutes', 'auction', 'hearing', 'earnings', 'deadline')`),
+    check("calendar_events_source_check", sql`${table.source} IN ('bls', 'bea', 'fed', 'fedreg', 'census', 'eia', 'treasury', 'congress', 'earnings', 'finnhub', 'fred')`),
+  ]);
 
 // ALFRED vintage history: every value a period has ever carried, with
 // the realtime window in which it was the known value. realtimeEnd
@@ -398,7 +679,7 @@ export const indicatorVintages = sqliteTable(
   "indicator_vintages",
   {
     id: integer("id").primaryKey({ autoIncrement: true }),
-    seriesPk: text("series_pk").notNull(),
+    seriesPk: text("series_pk").notNull().references(() => indicatorSeries.id, { onDelete: "restrict" }),
     periodDate: text("period_date").notNull(),
     value: real("value").notNull(),
     realtimeStart: text("realtime_start").notNull(),
@@ -427,7 +708,47 @@ export const operationJobState = sqliteTable("operation_job_state", {
   consecutiveFailures: integer("consecutive_failures").notNull().default(0),
   pausedUntil: integer("paused_until", { mode: "timestamp_ms" }),
   lastCheckedAt: integer("last_checked_at", { mode: "timestamp_ms" }),
+  // Lease/heartbeat (P0-3): the gate atomically claims a short
+  // starting lease, startOperationRun extends it to the job timeout
+  // as leaseOwner="run:<id>", progress steps move heartbeatAt, and
+  // finishOperationRun releases it. An expired lease on a still-
+  // "running" run means the execution died and may be resumed.
+  // Rows also exist for "free-data" and per-source "freedata:<source>"
+  // gate state, whose lastSuccessAt replaces the old settings
+  // timestamps (settings mirror kept for one transition step).
+  leaseOwner: text("lease_owner"),
+  leaseExpiresAt: integer("lease_expires_at", { mode: "timestamp_ms" }),
+  heartbeatAt: integer("heartbeat_at", { mode: "timestamp_ms" }),
+  lastSuccessAt: integer("last_success_at", { mode: "timestamp_ms" }),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// P1-1 idempotency records: one row per idempotency key used by a
+// destructive delete, an expensive collection, or a base64 ingest.
+// payloadHash detects key reuse with different content; resultJson is
+// replayed (flagged duplicate) instead of re-executing. Pruned after
+// 30 days by server/src/idempotency.ts.
+export const idempotencyRecords = sqliteTable("idempotency_records", {
+  key: text("key").primaryKey(),
+  action: text("action").notNull(),
+  payloadHash: text("payload_hash").notNull(),
+  resultJson: text("result_json").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+}, (table) => [
+  index("idempotency_records_created_idx").on(table.createdAt),
+]);
+
+// P1-3 recalculation snapshot cache: heavy analyses whose inputs only
+// change at collection time (screener metrics, practitioner-market
+// breadth/factors) store their computed payload with an input
+// fingerprint. A matching fingerprint serves the snapshot instead of
+// rescanning millions of bars/facts; computedAt is shown on screen as
+// the calculation basis time. Derived data only — safe to drop.
+export const analysisSnapshots = sqliteTable("analysis_snapshots", {
+  cacheKey: text("cache_key").primaryKey(),
+  fingerprint: text("fingerprint").notNull(),
+  payloadJson: text("payload_json").notNull(),
+  computedAt: integer("computed_at", { mode: "timestamp_ms" }).notNull(),
 });
 
 export const operationRuns = sqliteTable("operation_runs", {
@@ -445,7 +766,10 @@ export const operationRuns = sqliteTable("operation_runs", {
   agentTasks: integer("agent_tasks").notNull().default(0),
   error: text("error"),
   detailJson: text("detail_json"),
-});
+}, (table) => [
+    check("operation_runs_status_check", sql`${table.status} IN ('running', 'succeeded', 'failed', 'blocked')`),
+    check("operation_runs_trigger_check", sql`${table.trigger} IN ('auto', 'manual', 'release', 'close', 'weekly', 'bootstrap', 'ingest', 'scheduled')`),
+  ]);
 
 export const weeklyReports = sqliteTable("weekly_reports", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -459,8 +783,10 @@ export const weeklyReports = sqliteTable("weekly_reports", {
 
 // --- V1.1 historical expansion ---
 
-// Daily OHLCV from the Nasdaq official API (full listed history where the
-// vendor provides it). Close is the vendor's published close; dividend
+// Daily OHLCV, primarily from the Nasdaq official API (full listed
+// history where the vendor provides it); Yahoo/finance rows are
+// gap-fill only for dates no official bar covers. Close is the
+// vendor's published close; dividend
 // adjustment / total return are NOT provided by this source and are never
 // synthesized. Index levels live separately as FRED series (SP500/DJIA/
 // NASDAQCOM); ETF proxies stay in quotes/price_history under their ticker.
@@ -474,11 +800,53 @@ export const priceHistory = sqliteTable(
     low: real("low"),
     close: real("close").notNull(),
     volume: real("volume"),
-    source: text("source").notNull(), // nasdaq
+    source: text("source").notNull(), // nasdaq | yahoo | finance (gap-fill)
     fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
   },
-  (table) => [uniqueIndex("price_history_symbol_date_idx").on(table.symbol, table.date)],
+  // P0-4: source is part of the key, so an official Nasdaq bar and a
+  // gap-fill bar for the same day coexist instead of overwriting.
+  (table) => [uniqueIndex("price_history_symbol_date_source_idx").on(table.symbol, table.date, table.source)],
 );
+
+// Canonical daily bars (P0-4): one row per (symbol, date) chosen by
+// source priority nasdaq > yahoo > finance > other, then latest
+// fetched_at. Every price read goes through this view; writes go to
+// price_history. Definition must match migration 0027.
+export const priceHistoryCanonical = sqliteView("price_history_canonical", {
+  symbol: text("symbol").notNull(),
+  date: text("date").notNull(),
+  open: real("open"),
+  high: real("high"),
+  low: real("low"),
+  close: real("close").notNull(),
+  volume: real("volume"),
+  source: text("source").notNull(),
+  fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+}).as(sql`
+  SELECT p.symbol, p.date, p.open, p.high, p.low, p.close, p.volume,
+         p.source, p.fetched_at
+  FROM price_history p
+  WHERE NOT EXISTS (
+    SELECT 1 FROM price_history q
+    WHERE q.symbol = p.symbol AND q.date = p.date
+      AND (
+        (CASE q.source WHEN 'nasdaq' THEN 0 WHEN 'yahoo' THEN 1
+                       WHEN 'finance' THEN 2 ELSE 3 END)
+        <
+        (CASE p.source WHEN 'nasdaq' THEN 0 WHEN 'yahoo' THEN 1
+                       WHEN 'finance' THEN 2 ELSE 3 END)
+        OR (
+          (CASE q.source WHEN 'nasdaq' THEN 0 WHEN 'yahoo' THEN 1
+                         WHEN 'finance' THEN 2 ELSE 3 END)
+          =
+          (CASE p.source WHEN 'nasdaq' THEN 0 WHEN 'yahoo' THEN 1
+                         WHEN 'finance' THEN 2 ELSE 3 END)
+          AND (q.fetched_at > p.fetched_at
+               OR (q.fetched_at = p.fetched_at AND q.source < p.source))
+        )
+      )
+  )
+`);
 
 // SEC XBRL Company Facts: one row per reported fact. The same period can
 // appear multiple times (original filing + amendments/restatements);
@@ -486,43 +854,114 @@ export const priceHistory = sqliteTable(
 // periodStart is part of the fact identity: one filing reports the annual,
 // year-to-date and individual-quarter facts for the same period end, and
 // omitting the start date from the unique key made them overwrite each
-// other (the V1.2 root cause). periodStartKey is the non-null form used
-// by the unique index (SQLite treats NULLs as distinct).
+// other (the V1.2 root cause). periodStartKey is the non-null form
+// (COALESCE(period_start, '')) used by the unique index because SQLite
+// treats NULLs as distinct; it is kept in the normalized schema for the
+// same reason.
+//
+// Normalization (2026-12-21 design v2, migration 0023): repeated text
+// (concept/taxonomy/labels, accession/form/filed/source_url, unit) moves
+// to concept_dict / filing_dict / unit_dict and the fact table keeps
+// dictionary ids. This definition is the POST-swap shape of
+// company_financials (the runtime chunk migration copies into
+// company_financials_v2, verifies, then renames v2 to company_financials
+// and the old table to company_financials_old). Before the swap the live
+// table still has the old columns; the only drizzle column read from it
+// anywhere is ticker (frozen research/institute counts), which exists in
+// both shapes. All other reads/writes go through financials-store.ts,
+// which switches on the normalization state. The company_financials_compat
+// view reproduces the old 19 columns in both phases.
 export const companyFinancials = sqliteTable(
   "company_financials",
   {
-    id: integer("id").primaryKey({ autoIncrement: true }),
+    id: integer("id").primaryKey(),
     ticker: text("ticker").notNull(),
-    concept: text("concept").notNull(), // XBRL concept name
-    taxonomy: text("taxonomy"), // us-gaap | dei
-    conceptLabel: text("concept_label"), // taxonomy label from Company Facts
-    labelKo: text("label_ko").notNull(),
-    unit: text("unit").notNull(), // USD | shares | USD/shares
+    conceptId: integer("concept_id").notNull(),
+    unitId: integer("unit_id").notNull(),
     periodEnd: text("period_end").notNull(),
     periodStart: text("period_start"),
     periodStartKey: text("period_start_key").notNull().default(""),
     fiscalYear: integer("fiscal_year"),
     fiscalPeriod: text("fiscal_period"), // FY | Q1..Q4
-    form: text("form"),
-    filed: text("filed").notNull(),
+    filingId: integer("filing_id").notNull(),
     value: real("value").notNull(),
-    accession: text("accession").notNull(),
     frame: text("frame"),
-    sourceUrl: text("source_url"), // EDGAR filing index for the accession
     fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
   },
   (table) => [
-    uniqueIndex("company_financials_dedupe_idx").on(
+    uniqueIndex("company_financials_v2_dedupe_idx").on(
       table.ticker,
-      table.concept,
-      table.unit,
+      table.conceptId,
+      table.unitId,
       table.periodStartKey,
       table.periodEnd,
-      table.filed,
-      table.accession,
+      table.filingId,
     ),
   ],
 );
+
+// Concept dictionary. Identity is (taxonomy, concept, concept_label):
+// company-extension concepts can carry different labels per company, so
+// the label is part of the key. label_ko joins the unique index only so
+// a conflicting Korean label for the same identity splits into its own
+// row instead of being silently overwritten (design v2).
+export const conceptDict = sqliteTable("concept_dict", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  taxonomy: text("taxonomy"), // us-gaap | dei | ...
+  concept: text("concept").notNull(),
+  conceptLabel: text("concept_label"),
+  labelKo: text("label_ko").notNull(),
+}, (table) => [
+    uniqueIndex("concept_dict_identity_idx").on(sql`COALESCE(${table.taxonomy}, '')`, table.concept, sql`COALESCE(${table.conceptLabel}, '')`, table.labelKo),
+  ]);
+
+// Filing dictionary. ticker deliberately stays on the fact table: the
+// same accession can be attached to several tickers (ticker changes,
+// dual listings) and its source_url embeds the CIK, so accession alone
+// is not a safe identity; the unique key is the full
+// (accession, form, filed, source_url) tuple.
+export const filingDict = sqliteTable("filing_dict", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  accession: text("accession").notNull(),
+  form: text("form"),
+  filed: text("filed").notNull(),
+  sourceUrl: text("source_url"), // EDGAR filing index for the accession
+}, (table) => [
+    uniqueIndex("filing_dict_identity_idx").on(table.accession, sql`COALESCE(${table.form}, '')`, table.filed, sql`COALESCE(${table.sourceUrl}, '')`),
+  ]);
+
+export const unitDict = sqliteTable("unit_dict", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  unit: text("unit").notNull(), // USD | shares | USD/shares
+}, (table) => [
+    uniqueIndex("unit_dict_unit_idx").on(table.unit),
+  ]);
+
+// Single-row state machine for the runtime normalization migration
+// (status: not_started|running|complete|failed; phase: copy|verify|
+// delta|finalize). Chunk progress, lease and verification evidence live
+// here so an interrupted chunk resumes instead of restarting.
+export const financialsNormalizationState = sqliteTable(
+  "financials_normalization_state",
+  {
+    id: integer("id").primaryKey(),
+    status: text("status").notNull().default("not_started"),
+    phase: text("phase").notNull().default("copy"),
+    cursorTicker: text("cursor_ticker"),
+    tickersTotal: integer("tickers_total").notNull().default(0),
+    tickersDone: integer("tickers_done").notNull().default(0),
+    rowsCopied: integer("rows_copied").notNull().default(0),
+    chunkFailures: integer("chunk_failures").notNull().default(0),
+    leaseUntil: integer("lease_until", { mode: "timestamp_ms" }),
+    detailJson: text("detail_json"),
+    error: text("error"),
+    startedAt: integer("started_at", { mode: "timestamp_ms" }),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+    finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
+  }, (table) => [
+    check("financials_normalization_state_status_check", sql`${table.status} IN ('not_started', 'running', 'complete', 'failed')`),
+    check("financials_normalization_state_phase_check", sql`${table.phase} IN ('copy', 'verify', 'delta', 'finalize', 'done')`),
+  ]);
 
 // Curated post-2000 historical events with primary-source links.
 export const historicalEvents = sqliteTable("historical_events", {
@@ -537,7 +976,9 @@ export const historicalEvents = sqliteTable("historical_events", {
   sourceName: text("source_name"),
   verification: text("verification").notNull(),
   fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
-});
+}, (table) => [
+    check("historical_events_category_check", sql`${table.category} IN ('recession', 'crisis', 'monetary', 'inflation', 'legislation', 'trade', 'geopolitics')`),
+  ]);
 
 // Backfill checkpoint/control plane, separate from routine refresh jobs.
 // checkpoint records completed chunks so an interrupted backfill resumes
@@ -553,7 +994,9 @@ export const backfillJobs = sqliteTable("backfill_jobs", {
   finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
   error: text("error"),
-});
+}, (table) => [
+    check("backfill_jobs_status_check", sql`${table.status} IN ('running', 'succeeded', 'partial', 'failed')`),
+  ]);
 
 // Research reports generated deterministically from stored observations.
 // payload_json is the complete auditable report bundle (findings carry
@@ -569,7 +1012,9 @@ export const researchReports = sqliteTable("research_reports", {
   payloadJson: text("payload_json").notNull(),
   auditJson: text("audit_json").notNull(),
   dataFingerprint: text("data_fingerprint").notNull(),
-});
+}, (table) => [
+    check("research_reports_report_type_check", sql`${table.reportType} IN ('daily', 'macro', 'risk', 'bundle')`),
+  ]);
 
 // Full data-coverage audit: source range vs stored range per series,
 // missing segments, duplicates, revision preservation, limitation and
@@ -628,11 +1073,13 @@ export const researchHypotheses = sqliteTable("research_hypotheses", {
   status: text("status").notNull().default("testing"), // testing|supported|rejected|inconclusive
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
-});
+}, (table) => [
+    check("research_hypotheses_status_check", sql`${table.status} IN ('testing', 'supported', 'rejected', 'inconclusive')`),
+  ]);
 
 export const researchForecasts = sqliteTable("research_forecasts", {
   id: integer("id").primaryKey({ autoIncrement: true }),
-  hypothesisId: text("hypothesis_id"),
+  hypothesisId: text("hypothesis_id").references(() => researchHypotheses.id, { onDelete: "set null" }),
   targetLabel: text("target_label").notNull(),
   targetSeries: text("target_series"),
   horizonDate: text("horizon_date").notNull(),
@@ -664,7 +1111,10 @@ export const researchExperience = sqliteTable("research_experience", {
   confidence: text("confidence").notNull().default("single_case"), // single_case|repeated|counterexample_checked
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
-});
+}, (table) => [
+    check("research_experience_kind_check", sql`${table.kind} IN ('success_method', 'failed_model', 'refuted_hypothesis', 'data_limit', 'calc_error', 'correction')`),
+    check("research_experience_confidence_check", sql`${table.confidence} IN ('single_case', 'repeated', 'counterexample_checked')`),
+  ]);
 
 export const researchQuestions = sqliteTable("research_questions", {
   id: text("id").primaryKey(),
@@ -680,7 +1130,9 @@ export const researchQuestions = sqliteTable("research_questions", {
   evidenceJson: text("evidence_json"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
-});
+}, (table) => [
+    check("research_questions_status_check", sql`${table.status} IN ('discovered', 'testing', 'supported', 'rejected', 'inconclusive')`),
+  ]);
 
 // Benchmark problems are split into eval (never used for improvement)
 // and dev (improvement) sets. Expected answers for numeric problems are
@@ -698,7 +1150,10 @@ export const benchmarkProblems = sqliteTable("benchmark_problems", {
   // client, so the eval answer cannot leak into the UI or prompts.
   generatorJson: text("generator_json"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
-});
+}, (table) => [
+    check("benchmark_problems_set_type_check", sql`${table.setType} IN ('eval', 'dev')`),
+    check("benchmark_problems_difficulty_check", sql`${table.difficulty} IN ('easy', 'medium', 'hard')`),
+  ]);
 
 // One frozen experiment round. The manifest pins the problem text and
 // expected values/rubrics, the as-of date, the sufficient data packet,
@@ -720,14 +1175,16 @@ export const benchmarkExperiments = sqliteTable("benchmark_experiments", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
   completedAt: integer("completed_at", { mode: "timestamp_ms" }),
-});
+}, (table) => [
+    check("benchmark_experiments_status_check", sql`${table.status} IN ('prepared', 'running', 'complete', 'partial', 'invalid')`),
+  ]);
 
 export const benchmarkRuns = sqliteTable(
   "benchmark_runs",
   {
     id: integer("id").primaryKey({ autoIncrement: true }),
     runLabel: text("run_label").notNull(),
-    problemId: text("problem_id").notNull(),
+    problemId: text("problem_id").notNull().references(() => benchmarkProblems.id, { onDelete: "restrict" }),
     system: text("system").notNull(), // A|B|C|D|E
     answer: text("answer").notNull(),
     numericAnswer: real("numeric_answer"),
@@ -749,8 +1206,8 @@ export const benchmarkRuns = sqliteTable(
     // V3 experiment validity fields. The unique index on
     // (experiment_id, problem_id, system) makes duplicate execution a
     // database-level impossibility rather than a check-then-insert race.
-    experimentId: text("experiment_id"),
-    agentRunId: text("agent_run_id"),
+    experimentId: text("experiment_id").references(() => benchmarkExperiments.id, { onDelete: "restrict" }),
+    agentRunId: text("agent_run_id").references(() => researchAgentRuns.id, { onDelete: "set null" }),
     answerUnit: text("answer_unit"),
     draftAnswer: text("draft_answer"),
     draftUnit: text("draft_unit"),
@@ -766,6 +1223,8 @@ export const benchmarkRuns = sqliteTable(
     uniqueIndex("benchmark_runs_experiment_cell_idx").on(
       table.experimentId, table.problemId, table.system,
     ),
+    check("benchmark_runs_system_check", sql`${table.system} IN ('A', 'B', 'C', 'D', 'E')`),
+    check("benchmark_runs_protocol_check", sql`${table.protocol} IN ('legacy', 'v2', 'v3', 'v3.0')`),
   ],
 );
 
@@ -775,7 +1234,7 @@ export const benchmarkRuns = sqliteTable(
 // changes stay recorded with their failure analysis.
 export const researchImprovementCandidates = sqliteTable("research_improvement_candidates", {
   id: text("id").primaryKey(),
-  experimentId: text("experiment_id"),
+  experimentId: text("experiment_id").references(() => benchmarkExperiments.id, { onDelete: "set null" }),
   failureClass: text("failure_class").notNull(),
   title: text("title").notNull(),
   hypothesis: text("hypothesis").notNull(),
@@ -786,7 +1245,9 @@ export const researchImprovementCandidates = sqliteTable("research_improvement_c
   result: text("result"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
-});
+}, (table) => [
+    check("research_improvement_candidates_status_check", sql`${table.status} IN ('proposed', 'dev_testing', 'dev_no_improvement', 'eval_testing', 'supported', 'rejected', 'inconclusive')`),
+  ]);
 
 // --- Autonomous research agent runs (append-only, versioned) ---
 // One row per agent execution: the question, every tool call the model
@@ -799,7 +1260,7 @@ export const researchAgentRuns = sqliteTable("research_agent_runs", {
   mode: text("mode").notNull(), // research|discovery|benchmark|reproduction
   question: text("question").notNull(),
   status: text("status").notNull(), // succeeded|failed
-  parentRunId: text("parent_run_id"),
+  parentRunId: text("parent_run_id").references((): AnySQLiteColumn => researchAgentRuns.id, { onDelete: "set null" }),
   version: integer("version").notNull().default(1),
   asOf: text("as_of"), // point-in-time cutoff YYYY-MM-DD, null = latest
   traceJson: text("trace_json").notNull(),
@@ -815,7 +1276,10 @@ export const researchAgentRuns = sqliteTable("research_agent_runs", {
   durationMs: integer("duration_ms"),
   dataFingerprint: text("data_fingerprint").notNull(),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
-});
+}, (table) => [
+    check("research_agent_runs_mode_check", sql`${table.mode} IN ('research', 'discovery', 'benchmark', 'reproduction')`),
+    check("research_agent_runs_status_check", sql`${table.status} IN ('succeeded', 'failed')`),
+  ]);
 
 // Version history for research entities (hypotheses, questions): a
 // snapshot is stored before every update so past evidence and research
@@ -828,7 +1292,9 @@ export const researchVersions = sqliteTable("research_versions", {
   snapshotJson: text("snapshot_json").notNull(),
   changeNote: text("change_note"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
-});
+}, (table) => [
+    check("research_versions_entity_type_check", sql`${table.entityType} IN ('hypothesis', 'question', 'experience')`),
+  ]);
 
 export const intelligenceAudits = sqliteTable("intelligence_audits", {
   id: text("id").primaryKey(),
@@ -859,13 +1325,16 @@ export const empiricalExperiments = sqliteTable("empirical_experiments", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
   completedAt: integer("completed_at", { mode: "timestamp_ms" }),
-});
+}, (table) => [
+    check("empirical_experiments_kind_check", sql`${table.kind} IN ('policy', 'transfer', 'independent_eval')`),
+    check("empirical_experiments_status_check", sql`${table.status} IN ('prepared', 'partial', 'complete')`),
+  ]);
 
 export const empiricalCells = sqliteTable(
   "empirical_cells",
   {
     id: integer("id").primaryKey({ autoIncrement: true }),
-    experimentId: text("experiment_id").notNull(),
+    experimentId: text("experiment_id").notNull().references(() => empiricalExperiments.id, { onDelete: "restrict" }),
     problemId: text("problem_id").notNull(),
     condition: text("condition").notNull(), // policy or memory condition
     answer: text("answer").notNull(),
@@ -889,6 +1358,7 @@ export const empiricalCells = sqliteTable(
     uniqueIndex("empirical_cells_unique_idx").on(
       table.experimentId, table.problemId, table.condition,
     ),
+    check("empirical_cells_score_range_check", sql`${table.score} BETWEEN 0 AND 1`),
   ],
 );
 
@@ -905,6 +1375,7 @@ export const empiricalReviews = sqliteTable(
   },
   (table) => [
     uniqueIndex("empirical_reviews_unique_idx").on(table.cellRef, table.reviewKind),
+    check("empirical_reviews_review_kind_check", sql`${table.reviewKind} IN ('semantic', 'failure_reclassification')`),
   ],
 );
 
@@ -915,3 +1386,588 @@ export const empiricalReports = sqliteTable("empirical_reports", {
   dataFingerprint: text("data_fingerprint").notNull(),
   generatedAt: integer("generated_at", { mode: "timestamp_ms" }).notNull(),
 });
+
+// --- P0/P1 detail roadmap (0024) ---
+// Adjusted prices and corporate actions are stored separately from the
+// vendor close in price_history: total return is computed only where a
+// source actually published an adjusted close, never synthesized from
+// the unadjusted close. The SEC stream is the all-filer current-filings
+// feed (distinct from per-company submissions in filings). Quarantine
+// reviews record a human disposition beside the gate verdict; a review
+// never releases or alters the gate. Portfolio transactions are the
+// user's own ledger (buys/sells/cash/dividends/fees); holdings and cash
+// are derived, not stored as a second source of truth.
+export const adjustedPrices = sqliteTable(
+  "adjusted_prices",
+  {
+    symbol: text("symbol").notNull(),
+    date: text("date").notNull(),
+    close: real("close"),
+    adjClose: real("adj_close").notNull(),
+    dividend: real("dividend"),
+    splitFactor: real("split_factor"),
+    source: text("source").notNull(), // yahoo-chart | nasdaq-dividend-calendar
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("adjusted_prices_symbol_date_source_idx").on(table.symbol, table.date, table.source),
+    check("adjusted_prices_source_check", sql`${table.source} IN ('yahoo-chart', 'nasdaq-dividend-calendar')`),
+  ],
+);
+
+export const corporateActions = sqliteTable(
+  "corporate_actions",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    symbol: text("symbol").notNull(),
+    eventDate: text("event_date").notNull(),
+    actionType: text("action_type").notNull(), // dividend | split
+    amount: real("amount"),
+    ratio: real("ratio"),
+    source: text("source").notNull(),
+    sourceUrl: text("source_url"),
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("corporate_actions_unique_idx").on(table.symbol, table.eventDate, table.actionType, table.source),
+    check("corporate_actions_action_type_check", sql`${table.actionType} IN ('dividend', 'split')`),
+  ],
+);
+
+export const secFilingStream = sqliteTable(
+  "sec_filing_stream",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    accessionNumber: text("accession_number").notNull(),
+    cik: text("cik").notNull(),
+    ticker: text("ticker"),
+    companyName: text("company_name"),
+    form: text("form").notNull(),
+    filedAt: text("filed_at"),
+    acceptanceDatetime: text("acceptance_datetime"),
+    title: text("title"),
+    items: text("items"),
+    indexUrl: text("index_url").notNull(),
+    documentUrl: text("document_url"),
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("sec_filing_stream_unique_idx").on(table.accessionNumber, table.cik, table.form)],
+);
+
+export const quarantineReviews = sqliteTable("quarantine_reviews", {
+  itemKey: text("item_key").primaryKey(),
+  symbol: text("symbol").notNull(),
+  metric: text("metric").notNull(),
+  metricLabelKo: text("metric_label_ko").notNull(),
+  value: real("value"),
+  gateStatus: text("gate_status").notNull(), // caution | quarantined (gate verdict, immutable here)
+  reasonsJson: text("reasons_json").notNull(),
+  sourceSurface: text("source_surface").notNull(), // screener | practitioner
+  asOf: text("as_of"),
+  reviewState: text("review_state").notNull().default("pending"),
+  note: text("note"),
+  reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }),
+  firstSeenAt: integer("first_seen_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+}, (table) => [
+    check("quarantine_reviews_gate_status_check", sql`${table.gateStatus} IN ('caution', 'quarantined')`),
+    check("quarantine_reviews_source_surface_check", sql`${table.sourceSurface} IN ('screener', 'practitioner')`),
+  ]);
+
+export const portfolioTransactions = sqliteTable("portfolio_transactions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  tradeDate: text("trade_date").notNull(),
+  symbol: text("symbol"),
+  kind: text("kind").notNull(), // buy|sell|dividend|fee|deposit|withdrawal|interest|tax
+  quantity: real("quantity"),
+  price: real("price"),
+  amountUsd: real("amount_usd").notNull(), // signed cash impact in USD
+  feeUsd: real("fee_usd").notNull().default(0),
+  fxRate: real("fx_rate"), // KRW per USD at trade time when entered/known
+  note: text("note"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+}, (table) => [
+    check("portfolio_transactions_kind_check", sql`${table.kind} IN ('buy', 'sell', 'dividend', 'fee', 'deposit', 'withdrawal', 'interest', 'tax')`),
+  ]);
+
+// Deliberately NOT source-keyed (P0-4 decision): a manual tag promotes
+// the auto tag for the same (event, ticker), auto recompute replaces
+// only auto rows, and removing a tag must remove it outright —
+// coexisting auto+manual rows would double-count and resurrect
+// removed tags.
+export const newsTickerTags = sqliteTable(
+  "news_ticker_tags",
+  {
+    eventId: integer("event_id").notNull().references(() => newsEvents.id, { onDelete: "cascade" }),
+    ticker: text("ticker").notNull(),
+    source: text("source").notNull(), // auto | manual
+    confidence: real("confidence"),
+    evidence: text("evidence"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("news_ticker_tags_unique_idx").on(table.eventId, table.ticker),
+    check("news_ticker_tags_source_check", sql`${table.source} IN ('auto', 'manual')`),
+    check("news_ticker_tags_confidence_range_check", sql`${table.confidence} IS NULL OR ${table.confidence} BETWEEN 0 AND 1`),
+  ],
+);
+
+export const chartAnnotations = sqliteTable("chart_annotations", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  symbol: text("symbol").notNull(),
+  date: text("date").notNull(),
+  price: real("price"),
+  label: text("label").notNull(),
+  note: text("note"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+// Deliberately NOT source-keyed (P0-4 decision): FiscalData history
+// and TreasuryDirect recent results are field-merged into one record
+// per auction (nulls never overwrite), because neither source alone
+// carries every field for recent auctions. Splitting by source would
+// fragment the record; both are official Treasury surfaces.
+export const treasuryAuctions = sqliteTable(
+  "treasury_auctions",
+  {
+    cusip: text("cusip").notNull(),
+    auctionDate: text("auction_date").notNull(),
+    securityType: text("security_type"),
+    securityTerm: text("security_term"),
+    issueDate: text("issue_date"),
+    maturityDate: text("maturity_date"),
+    offeringAmount: real("offering_amount"),
+    highYield: real("high_yield"),
+    highDiscountRate: real("high_discount_rate"),
+    bidToCover: real("bid_to_cover"),
+    totalAccepted: real("total_accepted"),
+    indirectAccepted: real("indirect_accepted"),
+    directAccepted: real("direct_accepted"),
+    dealerAccepted: real("dealer_accepted"),
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("treasury_auctions_unique_idx").on(table.cusip, table.auctionDate)],
+);
+
+// P0-4: asOf is part of the unique key, so each consensus revision is
+// a preserved snapshot; screens read the latest asOf per
+// (symbol, period, source) and can show the revision history.
+// P2-2d (migration 0033): security_id links each snapshot to the
+// security master through the current ticker interval; symbols with
+// no confirmed ticker interval stay null rather than being guessed.
+// Point-in-time reads pick the latest revision with as_of <= cutoff.
+export const consensusSnapshots = sqliteTable(
+  "consensus_snapshots",
+  {
+    symbol: text("symbol").notNull(),
+    period: text("period").notNull(),
+    reportDate: text("report_date"),
+    epsEstimate: real("eps_estimate"),
+    revenueEstimate: real("revenue_estimate"),
+    epsActual: real("eps_actual"),
+    revenueActual: real("revenue_actual"),
+    source: text("source").notNull(),
+    asOf: integer("as_of", { mode: "timestamp_ms" }).notNull(),
+    securityId: integer("security_id").references(() => securities.securityId, { onDelete: "set null" }),
+  },
+  (table) => [
+    uniqueIndex("consensus_snapshots_unique_idx").on(table.symbol, table.period, table.source, table.asOf),
+    index("consensus_snapshots_security_id_idx").on(table.securityId),
+    index("consensus_snapshots_symbol_as_of_idx").on(table.symbol, table.asOf),
+  ],
+);
+
+// P0-4: fetchedAt is part of the unique key, so chain snapshots
+// accumulate instead of keeping only the latest per expiry.
+export const optionChainSnapshots = sqliteTable(
+  "option_chain_snapshots",
+  {
+    symbol: text("symbol").notNull(),
+    expiry: text("expiry").notNull(),
+    underlyingPrice: real("underlying_price"),
+    payloadJson: text("payload_json").notNull(),
+    source: text("source").notNull(),
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("option_chain_snapshots_unique_idx").on(table.symbol, table.expiry, table.source, table.fetchedAt)],
+);
+
+// --- Free official data expansion (2026-12-21) ---
+// FINRA short interest / daily short volume, SEC Form 4 insider trades
+// and 13F institutional holdings, CFTC COT, CBOE VIX term structure,
+// EIA natural-gas storage, NY Fed reference rates + SOMA holdings, and
+// House PTR filing index. Every row carries its source and fetch time;
+// a failed collection never deletes stored rows. Limits verified
+// 2026-12-21: CBOE delayed option chains are Cloudflare-blocked from
+// this environment, EIA petroleum weekly files are Akamai-blocked and
+// the EIA API needs a key (crude/gasoline/distillate stocks ride the
+// existing FRED channel as EIA series), and House PTR transaction
+// detail lives inside PDFs so only the official filing index + 원문
+// link is stored.
+
+export const shortInterest = sqliteTable(
+  "short_interest",
+  {
+    symbol: text("symbol").notNull(),
+    settlementDate: text("settlement_date").notNull(),
+    issueName: text("issue_name"),
+    exchangeCode: text("exchange_code"),
+    marketClass: text("market_class"),
+    currentShort: real("current_short").notNull(),
+    previousShort: real("previous_short"),
+    avgDailyVolume: real("avg_daily_volume"),
+    daysToCover: real("days_to_cover"),
+    changePct: real("change_pct"),
+    source: text("source").notNull(), // finra-short-interest
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("short_interest_symbol_date_source_idx").on(table.symbol, table.settlementDate, table.source)],
+);
+
+export const shortVolumeDaily = sqliteTable(
+  "short_volume_daily",
+  {
+    symbol: text("symbol").notNull(),
+    date: text("date").notNull(),
+    shortVolume: real("short_volume").notNull(),
+    shortExemptVolume: real("short_exempt_volume"),
+    totalVolume: real("total_volume").notNull(),
+    shortRatioPct: real("short_ratio_pct"), // short/total*100, computed at ingest
+    source: text("source").notNull(), // finra-regsho-daily
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("short_volume_daily_symbol_date_source_idx").on(table.symbol, table.date, table.source)],
+);
+
+export const insiderTransactions = sqliteTable(
+  "insider_transactions",
+  {
+    dedupeKey: text("dedupe_key").primaryKey(),
+    accessionNumber: text("accession_number").notNull(),
+    symbol: text("symbol").notNull(),
+    issuerCik: text("issuer_cik").notNull(),
+    issuerName: text("issuer_name"),
+    ownerName: text("owner_name").notNull(),
+    ownerTitle: text("owner_title"),
+    relationship: text("relationship"), // director|officer|tenPercent|other combos
+    transactionDate: text("transaction_date").notNull(),
+    filedDate: text("filed_date"),
+    code: text("code").notNull(), // P purchase, S sale, A grant, M exercise, F tax, G gift...
+    acquiredDisposed: text("acquired_disposed"), // A | D
+    shares: real("shares"),
+    price: real("price"),
+    valueUsd: real("value_usd"), // shares*price when both present
+    sharesOwnedAfter: real("shares_owned_after"),
+    directIndirect: text("direct_indirect"),
+    securityTitle: text("security_title"),
+    sourceUrl: text("source_url").notNull(),
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  }, (table) => [
+    check("insider_transactions_acquired_disposed_check", sql`${table.acquiredDisposed} IS NULL OR ${table.acquiredDisposed} IN ('A', 'D')`),
+    check("insider_transactions_direct_indirect_check", sql`${table.directIndirect} IS NULL OR ${table.directIndirect} IN ('D', 'I')`),
+  ]);
+
+export const institutionalHoldings = sqliteTable(
+  "institutional_holdings",
+  {
+    dedupeKey: text("dedupe_key").primaryKey(),
+    managerCik: text("manager_cik").notNull(),
+    managerName: text("manager_name").notNull(),
+    reportPeriod: text("report_period").notNull(),
+    filedDate: text("filed_date"),
+    accessionNumber: text("accession_number").notNull(),
+    cusip: text("cusip").notNull(),
+    issuerName: text("issuer_name").notNull(),
+    titleOfClass: text("title_of_class"),
+    symbol: text("symbol"), // name-normalized match to universe, nullable + labeled
+    shares: real("shares"),
+    valueUsd: real("value_usd"),
+    putCall: text("put_call"),
+    sourceUrl: text("source_url").notNull(),
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+    // P2-2b/P2-2e: confirmed CUSIP identity only. Stays null while
+    // the link is a name-match candidate (security_links,
+    // method=name_match); cusip-links.ts stamps it when SEC FTD
+    // evidence confirms the pair (cusip_exact). The name-matched
+    // symbol above is preserved even when it disagrees.
+    securityId: integer("security_id").references(() => securities.securityId, { onDelete: "set null" }),
+  },
+  (table) => [index("institutional_holdings_security_id_idx").on(table.securityId)],
+);
+
+export const cotPositions = sqliteTable(
+  "cot_positions",
+  {
+    reportDate: text("report_date").notNull(),
+    marketCode: text("market_code").notNull(),
+    marketName: text("market_name").notNull(),
+    labelKo: text("label_ko").notNull(),
+    openInterest: real("open_interest"),
+    noncommLong: real("noncomm_long"),
+    noncommShort: real("noncomm_short"),
+    commLong: real("comm_long"),
+    commShort: real("comm_short"),
+    managedMoneyLong: real("managed_money_long"), // disaggregated, commodities only
+    managedMoneyShort: real("managed_money_short"),
+    prodMercLong: real("prod_merc_long"),
+    prodMercShort: real("prod_merc_short"),
+    source: text("source").notNull(), // cftc-cot-legacy+disagg
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("cot_positions_date_market_source_idx").on(table.reportDate, table.marketCode, table.source)],
+);
+
+export const vixTermStructure = sqliteTable(
+  "vix_term_structure",
+  {
+    date: text("date").notNull(),
+    tenor: text("tenor").notNull(), // VIX9D|VIX|VIX3M|VIX6M|VIX1Y
+    close: real("close").notNull(),
+    source: text("source").notNull(), // cboe-index-history
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("vix_term_date_tenor_source_idx").on(table.date, table.tenor, table.source),
+    check("vix_term_structure_tenor_check", sql`${table.tenor} IN ('VIX9D', 'VIX', 'VIX3M', 'VIX6M', 'VIX1Y')`),
+  ],
+);
+
+export const energyInventories = sqliteTable(
+  "energy_inventories",
+  {
+    seriesId: text("series_id").notNull(), // eia-ng-storage-total | region ids
+    labelKo: text("label_ko").notNull(),
+    date: text("date").notNull(),
+    value: real("value").notNull(),
+    unit: text("unit").notNull(),
+    netChange: real("net_change"),
+    fiveYearAvg: real("five_year_avg"),
+    pctVsYearAgo: real("pct_vs_year_ago"),
+    pctVsFiveYearAvg: real("pct_vs_five_year_avg"),
+    source: text("source").notNull(), // eia-wngsr
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("energy_inventories_series_date_source_idx").on(table.seriesId, table.date, table.source)],
+);
+
+export const nyfedRates = sqliteTable(
+  "nyfed_rates",
+  {
+    rateType: text("rate_type").notNull(), // SOFR|TGCR|BGCR|EFFR|OBFR
+    date: text("date").notNull(),
+    percentRate: real("percent_rate").notNull(),
+    percentile1: real("percentile1"),
+    percentile25: real("percentile25"),
+    percentile75: real("percentile75"),
+    percentile99: real("percentile99"),
+    volumeBillions: real("volume_billions"),
+    targetFrom: real("target_from"),
+    targetTo: real("target_to"),
+    source: text("source").notNull(), // nyfed-markets-api
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("nyfed_rates_type_date_source_idx").on(table.rateType, table.date, table.source),
+    check("nyfed_rates_rate_type_check", sql`${table.rateType} IN ('SOFR', 'TGCR', 'BGCR', 'EFFR', 'OBFR')`),
+  ],
+);
+
+export const somaHoldings = sqliteTable(
+  "soma_holdings",
+  {
+    asOfDate: text("as_of_date").notNull(),
+    totalUsd: real("total_usd"),
+    billsUsd: real("bills_usd"),
+    notesBondsUsd: real("notes_bonds_usd"),
+    tipsUsd: real("tips_usd"),
+    mbsUsd: real("mbs_usd"),
+    agenciesUsd: real("agencies_usd"),
+    source: text("source").notNull(), // nyfed-soma-summary
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("soma_holdings_date_source_idx").on(table.asOfDate, table.source)],
+);
+
+export const congressPtrFilings = sqliteTable(
+  "congress_ptr_filings",
+  {
+    docId: text("doc_id").primaryKey(),
+    chamber: text("chamber").notNull(), // house (senate eFD not machine-readable here)
+    memberName: text("member_name").notNull(),
+    stateDistrict: text("state_district"),
+    filingDate: text("filing_date"),
+    filingYear: integer("filing_year"),
+    pdfUrl: text("pdf_url").notNull(),
+    source: text("source").notNull(), // house-clerk-disclosures
+    fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  }, (table) => [
+    check("congress_ptr_filings_chamber_check", sql`${table.chamber} IN ('house', 'senate')`),
+  ]);
+
+// --- P2-4 observability & recovery ---
+// Client-measured action latency samples (no arguments/payloads),
+// deduplicated client error reports, and restore drill records.
+// Operational logs only: retention caps in observability.ts prune
+// these plus fetch/provider/operation logs; data tables and frozen
+// research records are never pruned.
+export const actionTelemetry = sqliteTable("action_telemetry", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  action: text("action").notNull(),
+  durationMs: integer("duration_ms").notNull(),
+  ok: integer("ok", { mode: "boolean" }).notNull(),
+  recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull(),
+  // client = browser-measured felt latency; server = measured inside
+  // a server action (operations verification self-sample). The two
+  // are never averaged together without naming the source.
+  source: text("source").notNull().default("client"),
+}, (table) => [
+  index("action_telemetry_action_recorded_idx").on(table.action, table.recordedAt),
+  index("action_telemetry_recorded_idx").on(table.recordedAt),
+  check("action_telemetry_duration_check", sql`${table.durationMs} >= 0`),
+  check("action_telemetry_source_check", sql`${table.source} IN ('client', 'server')`),
+]);
+
+export const clientErrorReports = sqliteTable("client_error_reports", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  fingerprint: text("fingerprint").notNull().unique(),
+  kind: text("kind").notNull(), // render | window | unhandledrejection | mount
+  message: text("message").notNull(),
+  stack: text("stack"),
+  screen: text("screen"),
+  occurrences: integer("occurrences").notNull().default(1),
+  firstSeenAt: integer("first_seen_at", { mode: "timestamp_ms" }).notNull(),
+  lastSeenAt: integer("last_seen_at", { mode: "timestamp_ms" }).notNull(),
+}, (table) => [
+  index("client_error_reports_last_seen_idx").on(table.lastSeenAt),
+  check("client_error_reports_kind_check",
+    sql`${table.kind} IN ('render', 'window', 'unhandledrejection', 'mount')`),
+  check("client_error_reports_occurrences_check", sql`${table.occurrences} >= 1`),
+]);
+
+export const restoreDrills = sqliteTable("restore_drills", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  backupDate: text("backup_date").notNull(), // YYYY-MM-DD backup exercised
+  result: text("result").notNull(), // ok | partial | failed
+  note: text("note"),
+  recordedAt: integer("recorded_at", { mode: "timestamp_ms" }).notNull(),
+}, (table) => [
+  check("restore_drills_result_check",
+    sql`${table.result} IN ('ok', 'partial', 'failed')`),
+]);
+
+// --- Operations verification bundle (2026-12-24) ---
+// One row per verification run: the checks evaluated against the
+// real stored rows at that moment, with the pass/warn/fail criteria
+// stated per check. History is append-only so "verified in the
+// sandbox" can never again substitute for an actual-store record.
+export const opsVerificationRuns = sqliteTable("ops_verification_runs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  trigger: text("trigger").notNull(), // manual | post-submit | restore-drill
+  status: text("status").notNull(), // pass | warn | fail
+  summary: text("summary").notNull(),
+  checksJson: text("checks_json").notNull(),
+  widened: integer("widened", { mode: "boolean" }).notNull().default(false),
+  ranAt: integer("ran_at", { mode: "timestamp_ms" }).notNull(),
+}, (table) => [
+  index("ops_verification_runs_ran_idx").on(table.ranAt),
+  check("ops_verification_runs_trigger_check",
+    sql`${table.trigger} IN ('manual', 'post-submit', 'restore-drill')`),
+  check("ops_verification_runs_status_check",
+    sql`${table.status} IN ('pass', 'warn', 'fail')`),
+]);
+
+// --- Stage 3 forecast/linkage deepening (2026-12-24, migration 0038) ---
+// Rotation state distinguishes "checked, no event" from "never
+// checked" for insider/consensus coverage. PTR transaction detail is
+// parsed from the official House PDF text layer; paper scans with no
+// text layer are recorded as no_text, never reconstructed. News tag
+// reviews persist manual confirmation/rejection so a rejected auto
+// tag cannot resurrect on the next retag.
+export const insiderCollectionState = sqliteTable("insider_collection_state", {
+  symbol: text("symbol").primaryKey(),
+  grade: text("grade"),
+  lastCheckedAt: integer("last_checked_at", { mode: "timestamp_ms" }).notNull(),
+  lastFiledDate: text("last_filed_date"),
+  filingsSeen: integer("filings_seen").notNull().default(0),
+  rowsStored: integer("rows_stored").notNull().default(0),
+  status: text("status").notNull(), // ok | no_cik | failed
+  error: text("error"),
+}, (table) => [
+  index("insider_collection_state_checked_idx").on(table.lastCheckedAt),
+  check("insider_collection_state_grade_check",
+    sql`${table.grade} IS NULL OR ${table.grade} IN ('core', 'extended', 'watch', 'excluded', 'unclassified')`),
+  check("insider_collection_state_status_check",
+    sql`${table.status} IN ('ok', 'no_cik', 'failed')`),
+  check("insider_collection_state_counts_check",
+    sql`${table.filingsSeen} >= 0 AND ${table.rowsStored} >= 0`),
+]);
+
+export const consensusCollectionState = sqliteTable("consensus_collection_state", {
+  symbol: text("symbol").primaryKey(),
+  grade: text("grade"),
+  lastRequestedAt: integer("last_requested_at", { mode: "timestamp_ms" }).notNull(),
+  lastSeenAt: integer("last_seen_at", { mode: "timestamp_ms" }),
+  status: text("status").notNull(), // requested | seen
+}, (table) => [
+  index("consensus_collection_state_requested_idx").on(table.lastRequestedAt),
+  check("consensus_collection_state_grade_check",
+    sql`${table.grade} IS NULL OR ${table.grade} IN ('core', 'extended', 'watch', 'excluded', 'unclassified')`),
+  check("consensus_collection_state_status_check",
+    sql`${table.status} IN ('requested', 'seen')`),
+]);
+
+export const congressPtrTransactions = sqliteTable("congress_ptr_transactions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  docId: text("doc_id").notNull()
+    .references(() => congressPtrFilings.docId, { onDelete: "cascade" }),
+  rowIndex: integer("row_index").notNull(),
+  ownerCode: text("owner_code"), // SP | JT | DC | null (member)
+  assetName: text("asset_name").notNull(),
+  ticker: text("ticker"),
+  assetType: text("asset_type"),
+  transactionType: text("transaction_type").notNull(),
+  transactionDate: text("transaction_date"),
+  notificationDate: text("notification_date"),
+  amountMin: real("amount_min"),
+  amountMax: real("amount_max"),
+  amountLabel: text("amount_label"),
+  filingStatus: text("filing_status"),
+  subholdingOf: text("subholding_of"),
+  description: text("description"),
+  sourceUrl: text("source_url").notNull(),
+  parsedAt: integer("parsed_at", { mode: "timestamp_ms" }).notNull(),
+}, (table) => [
+  uniqueIndex("congress_ptr_transactions_doc_row_idx").on(table.docId, table.rowIndex),
+  index("congress_ptr_transactions_ticker_date_idx").on(table.ticker, table.transactionDate),
+  index("congress_ptr_transactions_date_idx").on(table.transactionDate),
+  check("congress_ptr_transactions_owner_check",
+    sql`${table.ownerCode} IS NULL OR ${table.ownerCode} IN ('SP', 'JT', 'DC')`),
+  check("congress_ptr_transactions_type_check",
+    sql`${table.transactionType} IN ('P', 'S', 'S (partial)', 'E', 'E (partial)')`),
+  check("congress_ptr_transactions_amount_check",
+    sql`(${table.amountMin} IS NULL OR ${table.amountMin} >= 0) AND (${table.amountMax} IS NULL OR ${table.amountMax} >= 0) AND (${table.amountMin} IS NULL OR ${table.amountMax} IS NULL OR ${table.amountMax} >= ${table.amountMin})`),
+]);
+
+export const congressPtrParseState = sqliteTable("congress_ptr_parse_state", {
+  docId: text("doc_id").primaryKey()
+    .references(() => congressPtrFilings.docId, { onDelete: "cascade" }),
+  status: text("status").notNull(), // parsed | no_text | failed
+  transactions: integer("transactions").notNull().default(0),
+  attemptedAt: integer("attempted_at", { mode: "timestamp_ms" }).notNull(),
+  parserVersion: integer("parser_version").notNull(),
+  error: text("error"),
+}, (table) => [
+  index("congress_ptr_parse_state_status_idx").on(table.status, table.attemptedAt),
+  check("congress_ptr_parse_state_status_check",
+    sql`${table.status} IN ('parsed', 'no_text', 'failed')`),
+  check("congress_ptr_parse_state_counts_check",
+    sql`${table.transactions} >= 0 AND ${table.parserVersion} >= 1`),
+]);
+
+export const newsTickerTagReviews = sqliteTable("news_ticker_tag_reviews", {
+  eventId: integer("event_id").notNull()
+    .references(() => newsEvents.id, { onDelete: "cascade" }),
+  ticker: text("ticker").notNull(),
+  decision: text("decision").notNull(), // confirmed | rejected
+  reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }).notNull(),
+}, (table) => [
+  uniqueIndex("news_ticker_tag_reviews_unique_idx").on(table.eventId, table.ticker),
+  check("news_ticker_tag_reviews_decision_check",
+    sql`${table.decision} IN ('confirmed', 'rejected')`),
+]);

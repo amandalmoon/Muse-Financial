@@ -20,27 +20,27 @@ import { defineAction, z, type Ctx } from "@hatch/space-sdk";
 import { eq, inArray, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import {
-  classifyGradeWithFallback,
-  gradePolicy,
-  loadGradeMap,
-  marketCapSourceLabelKo,
-  medianDollarVolume60,
-  type Grade,
+classifyGradeWithFallback,
+gradePolicy,
+loadGradeMap,
+marketCapSourceLabelKo,
+medianDollarVolume60,
+type Grade,
 } from "./universe";
+import { loadFacts } from "./financials-store";
+import { linkContributions } from "./contribution";
 import {
-  SCREENER_BANDS,
-  bandCheck,
-  denominatorChecks,
-  gateFrom,
-  gateSchema,
-  isQuarantined,
-  periodSpreadCheck,
-  revenueContinuityChecks,
-  stalenessCheck,
-  type Band,
-  type GateCheck,
-  type GateResult,
+covariance, maxSharpe, minimizeVariance, portfolioStats, riskParity,
+turnoverOf, validateConstraints, type Constraints,
+} from "./optimizer";
+import {
+gateSchema,
+screenerGates,
+isQuarantined,
+type GateResult,
 } from "./plausibility";
+import { screenerRatios } from "./finance-math";
+import { getOrComputeSnapshot, screenerFingerprint } from "./snapshot-cache";
 
 const num = () => z.number().nullable();
 const STATE_KEY = "terminal_state_v1";
@@ -63,23 +63,37 @@ const presetSchema = z.object({
 const holdingSchema = z.object({
   symbol: z.string().trim().min(1).max(12),
   weight: z.number().min(0).max(1000),
+  // Manual position entry (no brokerage link): shares + average cost.
+  // Null/absent keeps the old weight-only behavior; P&L stays null
+  // rather than being estimated.
+  shares: z.number().min(0).max(1e9).nullable().default(null),
+  avgCost: z.number().min(0).max(1e7).nullable().default(null),
 });
 const stateSchema = z.object({
   presets: z.array(presetSchema).max(30),
   holdings: z.array(holdingSchema).max(40),
 });
-type TerminalState = z.infer<typeof stateSchema>;
+// P1-4: the whole-replace save (screener presets saved from one tab,
+// holdings from another, each carrying the other half from its query
+// cache) can silently clobber a newer save. A version field makes
+// that detectable: get returns it, save must present the version it
+// based its edit on (baseVersion) and is rejected when stale.
+// States saved before P1-4 have no version and read as version 0.
+const storedStateSchema = stateSchema.extend({
+  version: z.number().int().min(0).default(0),
+});
+type TerminalState = z.infer<typeof storedStateSchema>;
 
 async function loadState(ctx: Ctx): Promise<TerminalState> {
   const rows = await ctx.db<typeof schema>().select().from(schema.settings)
     .where(eq(schema.settings.key, STATE_KEY)).limit(1);
   const raw = rows[0]?.value;
-  if (!raw) return { presets: [], holdings: [] };
+  if (!raw) return { presets: [], holdings: [], version: 0 };
   try {
-    const parsed = stateSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : { presets: [], holdings: [] };
+    const parsed = storedStateSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : { presets: [], holdings: [], version: 0 };
   } catch {
-    return { presets: [], holdings: [] };
+    return { presets: [], holdings: [], version: 0 };
   }
 }
 
@@ -90,15 +104,15 @@ async function loadBars(ctx: Ctx, symbols: string[], sinceDate: string | null): 
   if (symbols.length === 0) return map;
   const db = ctx.db<typeof schema>();
   const rows = await db.select({
-    symbol: schema.priceHistory.symbol,
-    date: schema.priceHistory.date,
-    close: schema.priceHistory.close,
-    volume: schema.priceHistory.volume,
-  }).from(schema.priceHistory)
+    symbol: schema.priceHistoryCanonical.symbol,
+    date: schema.priceHistoryCanonical.date,
+    close: schema.priceHistoryCanonical.close,
+    volume: schema.priceHistoryCanonical.volume,
+  }).from(schema.priceHistoryCanonical)
     .where(sinceDate
-      ? sql`${schema.priceHistory.symbol} IN (${sql.join(symbols.map((s) => sql`${s}`), sql`, `)}) AND ${schema.priceHistory.date} >= ${sinceDate}`
-      : inArray(schema.priceHistory.symbol, symbols))
-    .orderBy(schema.priceHistory.symbol, schema.priceHistory.date);
+      ? sql`${schema.priceHistoryCanonical.symbol} IN (${sql.join(symbols.map((s) => sql`${s}`), sql`, `)}) AND ${schema.priceHistoryCanonical.date} >= ${sinceDate}`
+      : inArray(schema.priceHistoryCanonical.symbol, symbols))
+    .orderBy(schema.priceHistoryCanonical.symbol, schema.priceHistoryCanonical.date);
   for (const r of rows) {
     const list = map.get(r.symbol) ?? [];
     list.push({ date: r.date, close: r.close, volume: r.volume });
@@ -166,7 +180,7 @@ function corr(a: number[], b: number[]): number | null {
 // 300–400 days; instant = no period start. Latest period wins; when
 // several filings report the same period the latest filed wins. Only
 // exact-meaning concepts are used (same rule as the financials screen).
-const RATIO_CONCEPTS: Record<string, string[]> = {
+export const RATIO_CONCEPTS: Record<string, string[]> = {
   revenue: ["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues"],
   operating: ["OperatingIncomeLoss"],
   net: ["NetIncomeLoss"],
@@ -174,11 +188,11 @@ const RATIO_CONCEPTS: Record<string, string[]> = {
   liabilities: ["Liabilities"],
   equity: ["StockholdersEquity"],
 };
-interface FactRow {
+export interface FactRow {
   ticker: string; concept: string; periodEnd: string;
   periodStart: string | null; filed: string; value: number;
 }
-function latestAnnual(rows: FactRow[], concepts: string[]): { value: number; periodEnd: string } | null {
+export function latestAnnual(rows: FactRow[], concepts: string[]): { value: number; periodEnd: string } | null {
   let best: FactRow | null = null;
   for (const r of rows) {
     if (!concepts.includes(r.concept) || !r.periodStart) continue;
@@ -188,7 +202,7 @@ function latestAnnual(rows: FactRow[], concepts: string[]): { value: number; per
   }
   return best ? { value: best.value, periodEnd: best.periodEnd } : null;
 }
-function latestInstant(rows: FactRow[], concepts: string[]): { value: number; periodEnd: string } | null {
+export function latestInstant(rows: FactRow[], concepts: string[]): { value: number; periodEnd: string } | null {
   let best: FactRow | null = null;
   for (const r of rows) {
     if (!concepts.includes(r.concept) || r.periodStart) continue;
@@ -199,7 +213,7 @@ function latestInstant(rows: FactRow[], concepts: string[]): { value: number; pe
 /** Annual history for one concept family, one value per period end
  * (latest filed wins), oldest first — feeds the revenue-continuity
  * plausibility check. */
-function annualHistory(rows: FactRow[], concepts: string[]): { value: number; periodEnd: string }[] {
+export function annualHistory(rows: FactRow[], concepts: string[]): { value: number; periodEnd: string }[] {
   const byEnd = new Map<string, FactRow>();
   for (const r of rows) {
     if (!concepts.includes(r.concept) || !r.periodStart) continue;
@@ -216,30 +230,66 @@ function annualHistory(rows: FactRow[], concepts: string[]): { value: number; pe
 export function createTerminalActions() {
   return {
     getTerminalState: defineAction({
-      description: "Saved stage-3 terminal state: screener condition presets and portfolio holdings (symbol + weight) stored server-side.",
+      description: "Saved stage-3 terminal state: screener condition presets and portfolio holdings (symbol + weight) stored server-side, with the version a save must present as baseVersion (P1-4).",
       request: z.object({}),
-      response: stateSchema,
+      response: storedStateSchema,
       async handler(ctx): Promise<TerminalState> {
         return loadState(ctx);
       },
     }),
 
     saveTerminalState: defineAction({
-      description: "Saves screener condition presets and portfolio holdings (symbol + weight) server-side, replacing the previous set.",
-      request: stateSchema,
-      response: z.object({ ok: z.boolean(), presets: z.number(), holdings: z.number() }),
+      description: "Saves screener condition presets and portfolio holdings (symbol + weight) server-side, replacing the previous set. Pass baseVersion from getTerminalState: a stale baseVersion is rejected instead of clobbering a newer save (P1-4); omitting it (null) keeps the legacy unconditional replace.",
+      request: stateSchema.extend({
+        baseVersion: z.number().int().min(0).nullable().default(null),
+      }),
+      response: z.object({
+        ok: z.boolean(), presets: z.number(), holdings: z.number(),
+        version: z.number(),
+      }),
       async handler(ctx, args) {
+        const current = await loadState(ctx);
+        if (args.baseVersion !== null && args.baseVersion !== current.version) {
+          throw new Error(
+            `다른 화면에서 먼저 저장됐습니다 (현재 버전 ${current.version}). 최신 상태를 다시 불러온 뒤 저장하세요.`,
+          );
+        }
+        const version = current.version + 1;
+        const value = JSON.stringify({
+          presets: args.presets, holdings: args.holdings, version,
+        });
         await ctx.db<typeof schema>().insert(schema.settings)
-          .values({ key: STATE_KEY, value: JSON.stringify(args) })
-          .onConflictDoUpdate({ target: schema.settings.key, set: { value: JSON.stringify(args) } });
-        return { ok: true, presets: args.presets.length, holdings: args.holdings.length };
+          .values({ key: STATE_KEY, value })
+          .onConflictDoUpdate({ target: schema.settings.key, set: { value } });
+        return {
+          ok: true, presets: args.presets.length,
+          holdings: args.holdings.length, version,
+        };
       },
     }),
 
     getScreener: defineAction({
       description:
-        "Screener rows for every active top-500 member: sector, market cap with source (Nasdaq vendor figure or SEC shares-outstanding x price derived cap labeled shares_x_price), market-cap + liquidity grade with 60-day median dollar volume and turnover, latest close/date, 1m/3m/1y dividend-excluded price returns, 1y annualized volatility and max drawdown, distance from 52-week high, above-200-day flag, and SEC-based ratios (operating/net margin from latest annual filing, ROE, liabilities/assets) with the filing period end; ratios are null until that company's financials are collected. Each ratio carries a plausibility gate (정상/주의/격리 with Korean reasons); quarantined values stay visible but are excluded from aggregates, coverage/sample counts (recomputed after exclusion), rankings and filters. Per-grade summary aggregates ratio medians only for core/extended grades with ≥80% post-exclusion financial coverage and ≥10 samples; other grades show counts/coverage only.",
-      request: z.object({}),
+        "Screener rows for every active top-500 member: sector, market cap with source (Nasdaq vendor figure or SEC shares-outstanding x price derived cap labeled shares_x_price), market-cap + liquidity grade with 60-day median dollar volume and turnover, latest close/date, 1m/3m/1y dividend-excluded price returns, 1y annualized volatility and max drawdown, distance from 52-week high, above-200-day flag, and SEC-based ratios (operating/net margin from latest annual filing, ROE, liabilities/assets) with the filing period end; ratios are null until that company's financials are collected. Each ratio carries a plausibility gate (정상/주의/격리 with Korean reasons); quarantined values stay visible but are excluded from aggregates, coverage/sample counts (recomputed after exclusion), rankings and filters. Per-grade summary aggregates ratio medians only for core/extended grades with ≥80% post-exclusion financial coverage and ≥10 samples; other grades show counts/coverage only. P1-3: sector/grade/ratio filters, sorting and limit/offset pagination run server-side over the computed rows (totalFiltered reports the full match count), and the full computation is snapshot-cached by input fingerprint — snapshot.computedAt is the calculation basis time, fromCache says whether this response reused it, and persisted=false means the cache write failed and the value was freshly computed.",
+      // P1-3 server filter/sort/pagination. Every field defaults so a
+      // bare {} call keeps working and returns the first page.
+      request: z.object({
+        sector: z.string().max(80).default(""),
+        grade: z.enum(["", "core", "extended", "watch", "excluded", "unclassified"]).default(""),
+        minCapB: num().default(null),
+        ret1yMin: num().default(null),
+        ret1yMax: num().default(null),
+        volMax: num().default(null),
+        opMarginMin: num().default(null),
+        roeMin: num().default(null),
+        debtRatioMax: num().default(null),
+        above200Only: z.boolean().default(false),
+        dtcMin: num().default(null),
+        sortKey: z.enum(["marketCap", "dollarVolume60", "ret1m", "ret3m", "ret1y", "vol1y", "mdd1y", "opMargin", "roe", "debtRatio", "daysToCover", "shortRatioPct", "insiderNet90dUsd"]).default("marketCap"),
+        sortAsc: z.boolean().default(false),
+        limit: z.number().int().min(1).max(200).default(100),
+        offset: z.number().int().min(0).max(10000).default(0),
+      }),
       response: z.object({
         rows: z.array(z.object({
           symbol: z.string(), name: z.string(), sector: z.string().nullable(),
@@ -258,6 +308,10 @@ export function createTerminalActions() {
           gradeLabelKo: z.string(),
           dollarVolume60: num(),
           turnover60Pct: num(),
+          daysToCover: num(),
+          shortChangePct: num(),
+          shortRatioPct: num(),
+          insiderNet90dUsd: num(),
         })),
         gradeSummary: z.array(z.object({
           grade: z.string(), labelKo: z.string(), count: z.number(),
@@ -276,8 +330,33 @@ export function createTerminalActions() {
           latestDate: z.string().nullable(),
         }),
         notes: z.array(z.string()),
+        totalFiltered: z.number(),
+        // Aggregates over the whole filtered set (not just the page),
+        // so the result-set impact panel keeps its former values.
+        filteredStats: z.object({
+          medianRet1y: num(), medianVol1y: num(), medianMdd1y: num(),
+          above200: z.number(), above200Known: z.number(),
+          topSector: z.string().nullable(), topSectorCount: z.number(),
+          coreSharePct: num(),
+          medianOpMargin: num(), medianRoe: num(),
+        }),
+        limit: z.number(),
+        offset: z.number(),
+        snapshot: z.object({
+          computedAt: z.string(),
+          fromCache: z.boolean(),
+          persisted: z.boolean(),
+        }),
       }),
-      async handler(ctx) {
+      async handler(ctx, args) {
+        // P1-3: the full per-stock computation is snapshot-cached by
+        // input fingerprint; filter/sort/page below run over the
+        // (possibly cached) rows, so paging never rescans bars/facts.
+        const snap = await getOrComputeSnapshot(
+          ctx,
+          "screener:v1",
+          await screenerFingerprint(ctx),
+          async () => {
         const db = ctx.db<typeof schema>();
         const members = await db.select({
           symbol: schema.universeMembers.symbol,
@@ -292,8 +371,8 @@ export function createTerminalActions() {
           .where(eq(schema.universeMembers.active, true));
         const symbols = members.map((m) => m.symbol);
         const maxRow = symbols.length > 0
-          ? await db.select({ last: sql<string | null>`max(${schema.priceHistory.date})` })
-              .from(schema.priceHistory).where(inArray(schema.priceHistory.symbol, symbols))
+          ? await db.select({ last: sql<string | null>`max(${schema.priceHistoryCanonical.date})` })
+              .from(schema.priceHistoryCanonical).where(inArray(schema.priceHistoryCanonical.symbol, symbols))
           : [];
         const latestDate = maxRow[0]?.last ?? null;
         let barsBy = new Map<string, Bar[]>();
@@ -304,15 +383,11 @@ export function createTerminalActions() {
         }
         const conceptList = [...new Set(Object.values(RATIO_CONCEPTS).flat())];
         const factRows: FactRow[] = symbols.length > 0
-          ? await db.select({
-              ticker: schema.companyFinancials.ticker,
-              concept: schema.companyFinancials.concept,
-              periodEnd: schema.companyFinancials.periodEnd,
-              periodStart: schema.companyFinancials.periodStart,
-              filed: schema.companyFinancials.filed,
-              value: schema.companyFinancials.value,
-            }).from(schema.companyFinancials)
-              .where(sql`${schema.companyFinancials.ticker} IN (${sql.join(symbols.map((s) => sql`${s}`), sql`, `)}) AND ${schema.companyFinancials.concept} IN (${sql.join(conceptList.map((c) => sql`${c}`), sql`, `)}) AND ${schema.companyFinancials.unit} = 'USD'`)
+          ? await loadFacts(ctx, {
+              tickers: symbols,
+              concepts: conceptList,
+              unit: "USD",
+            })
           : [];
         const factsBy = new Map<string, FactRow[]>();
         for (const f of factRows) {
@@ -320,6 +395,32 @@ export function createTerminalActions() {
           list.push(f);
           factsBy.set(f.ticker, list);
         }
+        // Free official data joined by symbol: FINRA short interest
+        // (latest settlement), latest daily short-volume ratio, and
+        // SEC Form 4 open-market net (P buys minus S sells, 90 days).
+        // Symbols without collected rows stay null.
+        const siRows = await db.all<{
+          symbol: string; daysToCover: number | null; changePct: number | null;
+        }>(sql`
+          SELECT symbol, days_to_cover AS daysToCover, change_pct AS changePct
+          FROM short_interest
+          WHERE settlement_date = (SELECT max(settlement_date) FROM short_interest)`);
+        const siBy = new Map(siRows.map((r) => [r.symbol, r]));
+        const svRows = await db.all<{ symbol: string; ratio: number | null }>(sql`
+          SELECT symbol, short_ratio_pct AS ratio FROM short_volume_daily
+          WHERE date = (SELECT max(date) FROM short_volume_daily)`);
+        const svBy = new Map(svRows.map((r) => [r.symbol, r.ratio]));
+        const insiderCutoff = new Date(Date.now() - 90 * 86400_000)
+          .toISOString().slice(0, 10);
+        const insiderRows = await db.all<{ symbol: string; net: number | null }>(sql`
+          SELECT symbol,
+            sum(CASE WHEN code = 'P' THEN coalesce(value_usd, 0)
+                     WHEN code = 'S' THEN -coalesce(value_usd, 0)
+                     ELSE 0 END) AS net
+          FROM insider_transactions
+          WHERE code IN ('P', 'S') AND transaction_date >= ${insiderCutoff}
+          GROUP BY symbol`);
+        const insiderBy = new Map(insiderRows.map((r) => [r.symbol, r.net]));
         let withPrices = 0; let withRatios = 0;
         const rows = members.map((m) => {
           const bars = barsBy.get(m.symbol) ?? [];
@@ -335,44 +436,20 @@ export function createTerminalActions() {
           const assets = latestInstant(facts, RATIO_CONCEPTS.assets ?? []);
           const liab = latestInstant(facts, RATIO_CONCEPTS.liabilities ?? []);
           const equity = latestInstant(facts, RATIO_CONCEPTS.equity ?? []);
-          const opMargin = rev && op && rev.value !== 0 && rev.periodEnd === op.periodEnd
-            ? (op.value / rev.value) * 100 : null;
-          const netMargin = rev && net && rev.value !== 0 && rev.periodEnd === net.periodEnd
-            ? (net.value / rev.value) * 100 : null;
-          const roe = net && equity && equity.value !== 0 ? (net.value / equity.value) * 100 : null;
-          const debtRatio = assets && liab && assets.value !== 0 ? (liab.value / assets.value) * 100 : null;
+          const { opMargin, netMargin, roe, debtRatio } = screenerRatios({
+            revenue: rev, operating: op, net, assets, liabilities: liab, equity,
+          });
           // Plausibility gate (P0-1): same bands as PRAC. Raw values
           // stay; quarantined ones leave aggregates/rankings/filters.
           const asOf = latestDate ?? new Date().toISOString().slice(0, 10);
-          const revHistory = annualHistory(facts, RATIO_CONCEPTS.revenue ?? []);
-          const revChecks = revenueContinuityChecks(rev?.value ?? null, revHistory, "최신 연간 매출");
-          const marginGate = (value: number | null, key: string, labelKo: string): GateResult =>
-            value === null ? gateFrom([]) : gateFrom([
-              bandCheck(value, labelKo, SCREENER_BANDS[key] as Band),
-              stalenessCheck(rev?.periodEnd ?? null, asOf),
-              ...revChecks,
-            ]);
-          const gates = {
-            opMargin: marginGate(opMargin, "opMargin", "영업이익률"),
-            netMargin: marginGate(netMargin, "netMargin", "순이익률"),
-            roe: roe === null ? gateFrom([]) : gateFrom([
-              bandCheck(roe, "ROE", SCREENER_BANDS.roe as Band),
-              ...denominatorChecks(equity?.value ?? null, "자본", assets?.value ?? null, "총자산"),
-              stalenessCheck(net?.periodEnd ?? null, asOf, "순이익 기간말"),
-              periodSpreadCheck([net?.periodEnd ?? null, equity?.periodEnd ?? null], "순이익·자본 기간말"),
-            ] as (GateCheck | null)[]),
-            debtRatio: debtRatio === null ? gateFrom([]) : gateFrom([
-              bandCheck(debtRatio, "부채비율", SCREENER_BANDS.debtRatio as Band),
-              ...denominatorChecks(assets?.value ?? null, "총자산", m.marketCap, "시가총액"),
-              stalenessCheck(assets?.periodEnd ?? null, asOf, "자산 기간말"),
-              liab !== null && liab.value === 0
-                ? {
-                    level: "quarantined" as const,
-                    reason: "총부채가 정확히 0으로 잡혀 부채비율 0%는 부채 개념 결측이 0으로 표시된 것으로 보입니다",
-                  }
-                : null,
-            ] as (GateCheck | null)[]),
-          };
+          const gates = screenerGates({
+            opMargin, netMargin, roe, debtRatio,
+            revenue: rev,
+            revenueHistory: annualHistory(facts, RATIO_CONCEPTS.revenue ?? []),
+            net, assets, liabilities: liab, equity,
+            marketCap: m.marketCap,
+            asOf,
+          });
           const gateList = [gates.opMargin, gates.netMargin, gates.roe, gates.debtRatio];
           const quarantinedCount = gateList.filter((g) => g.status === "quarantined").length;
           const cautionCount = gateList.filter((g) => g.status === "caution").length;
@@ -408,6 +485,10 @@ export function createTerminalActions() {
             turnover60Pct: dollarVolume60 !== null && m.marketCap !== null && m.marketCap > 0
               ? (dollarVolume60 / m.marketCap) * 100
               : null,
+            daysToCover: (siBy.get(m.symbol) ?? siBy.get(m.symbol.replace(".", "/")))?.daysToCover ?? null,
+            shortChangePct: (siBy.get(m.symbol) ?? siBy.get(m.symbol.replace(".", "/")))?.changePct ?? null,
+            shortRatioPct: svBy.get(m.symbol) ?? svBy.get(m.symbol.replace(".", "/")) ?? null,
+            insiderNet90dUsd: insiderBy.get(m.symbol) ?? null,
           };
         }).sort((a, b) => (b.marketCap ?? 0) - (a.marketCap ?? 0));
         // Per-grade summary with grade-appropriate aggregation: ratio
@@ -502,8 +583,82 @@ export function createTerminalActions() {
             "재무 비율은 수집된 SEC Company Facts의 최신 연간(300~400일 기간) 손익과 최신 잔액으로 계산합니다. 영업이익률·순이익률은 매출과 같은 기간말일 때만, ROE는 최신 연간 순이익÷최신 자본(기간이 다를 수 있음), 부채비율은 총부채÷총자산입니다. 미수집 기업은 빈 값이며 0으로 채우지 않습니다.",
             "비현실성 게이트: 각 비율에 정상·주의·격리 상태와 사유가 붙습니다. 영업·순이익률 100% 초과 주의·300% 초과 격리, ROE 절대값 100% 초과 주의·300% 초과 격리(자본 음수·극소 포함), 연간 매출이 전년의 20% 미만·5배 초과 주의·5% 미만·20배 초과 격리(매출 개념 연속성), 재무 기간말이 가격 기준일보다 450일 초과 오래되면 주의·730일 초과 격리, 총부채 0으로 인한 부채비율 0%는 개념 결측으로 격리합니다. 격리값은 원계산값과 사유를 표시하되 등급 중앙값·보유율·표본 계산과 순위·조건 필터에서 제외합니다. 보유율 80%·표본 10개 조건은 격리 제외 후 다시 계산합니다.",
             "시가총액은 Nasdaq 스크리너 제공값으로 복수 주식종류는 기업 시가총액이 중복될 수 있습니다. 현재 구성종목 기준이라 생존편향이 있습니다.",
+            "공매도 잔고(days to cover·변화율)는 FINRA 월 2회 결제일, 일별 공매도 비율은 Reg SHO 보고 거래량, 내부자 순매수는 SEC Form 4 시장 매수(P)-매도(S) 90일 합계입니다. 수집되지 않은 종목은 빈 값입니다.",
             "등급은 시가총액·60일 거래대금 중앙값으로 판정합니다(핵심급 $10B·$25M 이상, 확장급 $2B·$5M, 관찰급 $0.3B·$1M). 등급별 재무 중앙값은 핵심급·확장급에서 격리 제외 후 보유율 80% 이상·표본 10개 이상일 때만 집계하고, 관찰급 이하는 종목별 값만 표시합니다.",
           ],
+        };
+          },
+        );
+        const all = snap.payload;
+        // Server filter/sort identical to the former client logic:
+        // quarantined ratios never pass a ratio filter and sink to the
+        // bottom of a ratio ranking (the value stays visible).
+        const usable = (
+          r: (typeof all.rows)[number],
+          key: "opMargin" | "roe" | "debtRatio",
+        ): number | null =>
+          r[key] !== null && r.gates[key].status !== "quarantined" ? r[key] : null;
+        const filtered = all.rows.filter((r) => {
+          const om = usable(r, "opMargin");
+          const roe = usable(r, "roe");
+          const dr = usable(r, "debtRatio");
+          return (args.sector === "" || r.sector === args.sector)
+            && (args.grade === "" || r.grade === args.grade)
+            && (args.minCapB === null || (r.marketCap !== null && r.marketCap >= args.minCapB * 1e9))
+            && (args.ret1yMin === null || (r.ret1y !== null && r.ret1y >= args.ret1yMin))
+            && (args.ret1yMax === null || (r.ret1y !== null && r.ret1y <= args.ret1yMax))
+            && (args.volMax === null || (r.vol1y !== null && r.vol1y <= args.volMax))
+            && (args.opMarginMin === null || (om !== null && om >= args.opMarginMin))
+            && (args.roeMin === null || (roe !== null && roe >= args.roeMin))
+            && (args.debtRatioMax === null || (dr !== null && dr <= args.debtRatioMax))
+            && (!args.above200Only || r.above200 === true)
+            && (args.dtcMin === null || (r.daysToCover !== null && r.daysToCover >= args.dtcMin));
+        }).sort((a, b) => {
+          if (args.sortKey === "opMargin" || args.sortKey === "roe" || args.sortKey === "debtRatio") {
+            const qa = a.gates[args.sortKey].status === "quarantined";
+            const qb = b.gates[args.sortKey].status === "quarantined";
+            if (qa !== qb) return qa ? 1 : -1;
+          }
+          const av = a[args.sortKey];
+          const bv = b[args.sortKey];
+          if (av === null && bv === null) return 0;
+          if (av === null) return 1;
+          if (bv === null) return -1;
+          return args.sortAsc ? av - bv : bv - av;
+        });
+        // Upper-median, matching the former client computation exactly.
+        const upperMedian = (xs: (number | null)[]): number | null => {
+          const vs = xs.filter((v): v is number => v !== null).sort((a, b) => a - b);
+          return vs.length === 0 ? null : vs[Math.floor(vs.length / 2)] ?? null;
+        };
+        const sectorCounts = new Map<string, number>();
+        for (const r of filtered) {
+          if (r.sector) sectorCounts.set(r.sector, (sectorCounts.get(r.sector) ?? 0) + 1);
+        }
+        const topSector = [...sectorCounts.entries()].sort((a, b) => b[1] - a[1])[0];
+        return {
+          ...all,
+          rows: filtered.slice(args.offset, args.offset + args.limit),
+          totalFiltered: filtered.length,
+          filteredStats: {
+            medianRet1y: upperMedian(filtered.map((r) => r.ret1y)),
+            medianVol1y: upperMedian(filtered.map((r) => r.vol1y)),
+            medianMdd1y: upperMedian(filtered.map((r) => r.mdd1y)),
+            above200: filtered.filter((r) => r.above200 === true).length,
+            above200Known: filtered.filter((r) => r.above200 !== null).length,
+            topSector: topSector?.[0] ?? null,
+            topSectorCount: topSector?.[1] ?? 0,
+            coreSharePct: filtered.length > 0
+              ? filtered.filter((r) => r.grade === "core").length / filtered.length * 100
+              : null,
+            medianOpMargin: upperMedian(filtered.map((r) =>
+              r.gates.opMargin.status === "quarantined" ? null : r.opMargin)),
+            medianRoe: upperMedian(filtered.map((r) =>
+              r.gates.roe.status === "quarantined" ? null : r.roe)),
+          },
+          limit: args.limit,
+          offset: args.offset,
+          snapshot: { computedAt: snap.computedAt, fromCache: snap.fromCache, persisted: snap.persisted },
         };
       },
     }),
@@ -670,7 +825,7 @@ export function createTerminalActions() {
 
     getPortfolio: defineAction({
       description:
-        "Portfolio analysis for user-entered holdings (symbol + weight): fixed-weight daily-rebalanced cumulative price return vs SPY, annualized volatility, max drawdown, per-holding contribution (sum of weight × daily return), pairwise daily-return correlations on common dates, sector weights, and grade weights with per-holding grade and 60-day dollar volume so non-core (lower-liquidity) concentration is explicit. Dividend-excluded; symbols without stored bars are reported, not dropped silently.",
+        "Portfolio analysis for manually entered holdings (symbol + weight, optional shares + average cost; no brokerage link): fixed-weight daily-rebalanced cumulative price return vs SPY, volatility, max drawdown, Sharpe (risk-free = latest stored FRED DGS3MO), beta/alpha/tracking-error/information-ratio vs SPY, per-holding contribution and excess contribution vs benchmark, current position valuation (latest stored close × shares, unrealized P&L vs average cost, market-value weights; null when shares/cost not entered), pairwise correlations, sector and grade weights. Dividend-excluded; symbols without stored bars are reported, not dropped silently.",
       request: z.object({
         holdings: z.array(holdingSchema).min(1).max(40),
         years: z.number().int().min(1).max(10).default(3),
@@ -679,13 +834,24 @@ export function createTerminalActions() {
         from: z.string().nullable(), to: z.string().nullable(), tradingDays: z.number(),
         retPct: num(), volPct: num(), mddPct: num(),
         benchmarkRetPct: num(), benchmarkVolPct: num(), benchmarkMddPct: num(),
+        sharpe: num(), benchmarkSharpe: num(), riskFreePct: num(),
+        riskFreeDate: z.string().nullable(),
+        beta: num(), alphaAnnPct: num(), trackingErrorPct: num(),
+        informationRatio: num(), excessRetPct: num(),
+        totalMarketValue: num(), totalCostBasis: num(),
+        totalUnrealizedPnl: num(), totalUnrealizedPnlPct: num(),
         rows: z.array(z.object({
           date: z.string(), portfolio: z.number(), benchmark: num(),
         })),
         contributions: z.array(z.object({
           symbol: z.string(), weightPct: z.number(), retPct: num(),
-          contributionPct: num(), sector: z.string().nullable(), found: z.boolean(),
+          contributionPct: num(), excessContributionPct: num(),
+          sector: z.string().nullable(), found: z.boolean(),
           gradeLabelKo: z.string().nullable(), dollarVolume60: num(),
+          shares: num(), avgCost: num(), lastClose: num(),
+          lastDate: z.string().nullable(), marketValue: num(),
+          costBasis: num(), unrealizedPnl: num(), unrealizedPnlPct: num(),
+          marketWeightPct: num(),
         })),
         gradeWeights: z.array(z.object({
           gradeLabelKo: z.string(), weightPct: z.number(), symbols: z.array(z.string()),
@@ -699,9 +865,20 @@ export function createTerminalActions() {
       }),
       async handler(ctx, args) {
         const merged = new Map<string, number>();
+        const positionOf = new Map<string, { shares: number | null; avgCost: number | null }>();
         for (const h of args.holdings) {
           const s = h.symbol.toUpperCase();
           merged.set(s, (merged.get(s) ?? 0) + h.weight);
+          const prev = positionOf.get(s);
+          if (h.shares !== null && h.shares > 0) {
+            const shares = (prev?.shares ?? 0) + h.shares;
+            const avgCost = h.avgCost !== null && prev?.avgCost != null && prev.shares
+              ? (prev.avgCost * prev.shares + h.avgCost * h.shares) / shares
+              : h.avgCost ?? prev?.avgCost ?? null;
+            positionOf.set(s, { shares, avgCost });
+          } else if (!prev) {
+            positionOf.set(s, { shares: null, avgCost: h.avgCost });
+          }
         }
         const totalWeight = [...merged.values()].reduce((s, v) => s + v, 0);
         const symbols = [...merged.keys()];
@@ -721,10 +898,13 @@ export function createTerminalActions() {
         const missing = symbols.filter((s) => !found.includes(s));
         const foundWeight = found.reduce((s, sym) => s + (merged.get(sym) ?? 0), 0);
         const weights = new Map(found.map((s) => [s, foundWeight > 0 ? (merged.get(s) ?? 0) / foundWeight : 0]));
-        // Common dates across found holdings drive the portfolio series.
+        // Common dates across found holdings AND SPY drive the
+        // portfolio series, so portfolio and benchmark returns are
+        // aligned on identical trading days.
         const common = found.length > 0
           ? [...(closeBy.get(found[0] ?? "")?.keys() ?? [])]
-              .filter((d) => found.every((s) => closeBy.get(s)?.has(d))).sort()
+              .filter((d) => found.every((s) => closeBy.get(s)?.has(d))
+                && (closeBy.get("SPY")?.has(d) ?? false)).sort()
           : [];
         const dailyRet = new Map<string, Map<string, number>>();
         for (const s of found) {
@@ -738,19 +918,19 @@ export function createTerminalActions() {
           dailyRet.set(s, m);
         }
         let level = 100; let peak = 100; let worst = 0;
-        const portRets: number[] = [];
-        const contrib = new Map<string, number>(found.map((s) => [s, 0]));
+        const linked = linkContributions(
+          found.map((s) => weights.get(s) ?? 0),
+          common.slice(1).map((date) =>
+            found.map((s) => dailyRet.get(s)?.get(date) ?? 0)),
+        );
+        const portRets = linked.dailyPortfolio;
+        const contrib = new Map<string, number>(
+          found.map((s, i) => [s, (linked.contributions[i] ?? 0) * 100]),
+        );
         const spyBase = common[0] ? closeBy.get("SPY")?.get(common[0]) : undefined;
         const fullRows = common.map((date, i) => {
           if (i > 0) {
-            let r = 0;
-            for (const s of found) {
-              const sr = dailyRet.get(s)?.get(date) ?? 0;
-              const w = weights.get(s) ?? 0;
-              r += w * sr;
-              contrib.set(s, (contrib.get(s) ?? 0) + w * sr * 100);
-            }
-            portRets.push(r);
+            const r = portRets[i - 1] ?? 0;
             level *= 1 + r;
             peak = Math.max(peak, level);
             worst = Math.min(worst, (level / peak - 1) * 100);
@@ -813,14 +993,135 @@ export function createTerminalActions() {
             });
           }
         }
+        // Risk-adjusted stats vs SPY on common dates. Risk-free rate is
+        // the latest stored FRED DGS3MO (3-month T-bill); absent series
+        // leaves Sharpe null instead of assuming a rate.
+        const spyRets: number[] = [];
+        for (let i = 1; i < common.length; i++) {
+          const prev = closeBy.get("SPY")?.get(common[i - 1] ?? "");
+          const cur = closeBy.get("SPY")?.get(common[i] ?? "");
+          if (prev && cur && prev > 0) spyRets.push(cur / prev - 1);
+        }
+        // Date-aligned risk-free: DGS3MO on/before each return date,
+        // divided daily — same definition as PRAC riskStats.
+        const rfRows = await ctx.db<typeof schema>().select({
+          periodDate: schema.indicatorObservations.periodDate,
+          value: schema.indicatorObservations.value,
+        }).from(schema.indicatorObservations)
+          .where(eq(schema.indicatorObservations.seriesPk, "fred:DGS3MO"))
+          .orderBy(sql`${schema.indicatorObservations.periodDate} DESC`).limit(1);
+        const riskFreePct = rfRows[0]?.value ?? null;
+        const rfSeries = common.length > 0
+          ? await ctx.db<typeof schema>().select({
+              periodDate: schema.indicatorObservations.periodDate,
+              value: schema.indicatorObservations.value,
+            }).from(schema.indicatorObservations)
+              .where(sql`${schema.indicatorObservations.seriesPk} = 'fred:DGS3MO'
+                AND ${schema.indicatorObservations.periodDate} <= ${common[common.length - 1] ?? ""}`)
+              .orderBy(sql`${schema.indicatorObservations.periodDate} ASC`)
+          : [];
+        const rfDaily: number[] = [];
+        {
+          let idx = 0; let lastVal: number | null = null;
+          for (const date of common.slice(1)) {
+            while (idx < rfSeries.length
+              && (rfSeries[idx]?.periodDate ?? "") <= date) {
+              lastVal = rfSeries[idx]?.value ?? lastVal;
+              idx += 1;
+            }
+            rfDaily.push(lastVal !== null ? lastVal / 100 / 252 : 0);
+          }
+        }
+        const meanOf = (xs: number[]) =>
+          xs.length > 0 ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
+        const sharpeOf = (rets: number[]): number | null => {
+          if (riskFreePct === null || rets.length < 20) return null;
+          const excess = rets.map((r, i) => r - (rfDaily[i] ?? 0));
+          const vol = volOf(excess);
+          const mean = meanOf(excess);
+          if (vol === null || vol <= 0 || mean === null) return null;
+          return (mean * 252 * 100) / vol;
+        };
+        let beta: number | null = null;
+        let alphaAnnPct: number | null = null;
+        let trackingErrorPct: number | null = null;
+        let informationRatio: number | null = null;
+        const nPairs = Math.min(portRets.length, spyRets.length);
+        if (nPairs >= 20) {
+          // Market model on excess returns (rf subtracted from both
+          // sides): alpha is the intercept, arithmetic-annualized —
+          // same definition as PRAC.
+          const portEx = portRets.slice(0, nPairs)
+            .map((r, i) => r - (rfDaily[i] ?? 0));
+          const spyEx = spyRets.slice(0, nPairs)
+            .map((r, i) => r - (rfDaily[i] ?? 0));
+          const mp = meanOf(portEx) ?? 0;
+          const ms = meanOf(spyEx) ?? 0;
+          let cov = 0; let varS = 0;
+          const excess: number[] = [];
+          for (let i = 0; i < nPairs; i++) {
+            const dp = (portEx[i] ?? 0) - mp;
+            const ds = (spyEx[i] ?? 0) - ms;
+            cov += dp * ds; varS += ds * ds;
+            excess.push((portRets[i] ?? 0) - (spyRets[i] ?? 0));
+          }
+          if (varS > 0) {
+            beta = cov / varS;
+            alphaAnnPct = riskFreePct !== null
+              ? (mp - beta * ms) * 252 * 100 : null;
+          }
+          trackingErrorPct = volOf(excess);
+          const meanExcess = meanOf(excess);
+          if (trackingErrorPct !== null && trackingErrorPct > 0 && meanExcess !== null) {
+            informationRatio = (meanExcess * 252 * 100) / trackingErrorPct;
+          }
+        }
+        const benchmarkRetPct = spyBars.length > 1
+          ? (((spyBars[spyBars.length - 1]?.close ?? 0) / (spyBars[0]?.close ?? 1)) - 1) * 100 : null;
+        // Current valuation from latest stored close per symbol.
+        const valuation = new Map<string, {
+          lastClose: number | null; lastDate: string | null;
+          marketValue: number | null; costBasis: number | null;
+          unrealizedPnl: number | null; unrealizedPnlPct: number | null;
+        }>();
+        let totalMarketValue: number | null = null;
+        let totalCostBasis: number | null = null;
+        for (const s of symbols) {
+          const bars = all.get(s) ?? [];
+          const last = bars[bars.length - 1] ?? null;
+          const pos = positionOf.get(s);
+          const marketValue = last && pos?.shares ? last.close * pos.shares : null;
+          const costBasis = pos?.shares && pos.avgCost !== null && pos.avgCost !== undefined
+            ? pos.avgCost * pos.shares : null;
+          if (marketValue !== null) totalMarketValue = (totalMarketValue ?? 0) + marketValue;
+          if (costBasis !== null) totalCostBasis = (totalCostBasis ?? 0) + costBasis;
+          valuation.set(s, {
+            lastClose: last?.close ?? null, lastDate: last?.date ?? null,
+            marketValue, costBasis,
+            unrealizedPnl: marketValue !== null && costBasis !== null
+              ? marketValue - costBasis : null,
+            unrealizedPnlPct: marketValue !== null && costBasis !== null && costBasis > 0
+              ? (marketValue / costBasis - 1) * 100 : null,
+          });
+        }
         return {
           from: common[0] ?? null, to: common[common.length - 1] ?? null,
           tradingDays: common.length,
           retPct: common.length > 1 ? level - 100 : null,
           volPct: volOf(portRets),
           mddPct: common.length > 1 ? worst : null,
-          benchmarkRetPct: spyBars.length > 1
-            ? (((spyBars[spyBars.length - 1]?.close ?? 0) / (spyBars[0]?.close ?? 1)) - 1) * 100 : null,
+          benchmarkRetPct,
+          sharpe: sharpeOf(portRets),
+          benchmarkSharpe: sharpeOf(spyRets),
+          riskFreePct, riskFreeDate: rfRows[0]?.periodDate ?? null,
+          beta, alphaAnnPct, trackingErrorPct, informationRatio,
+          excessRetPct: common.length > 1 && benchmarkRetPct !== null
+            ? (level - 100) - benchmarkRetPct : null,
+          totalMarketValue, totalCostBasis,
+          totalUnrealizedPnl: totalMarketValue !== null && totalCostBasis !== null
+            ? totalMarketValue - totalCostBasis : null,
+          totalUnrealizedPnlPct: totalMarketValue !== null && totalCostBasis !== null && totalCostBasis > 0
+            ? (totalMarketValue / totalCostBasis - 1) * 100 : null,
           benchmarkVolPct: annVol(spyBars),
           benchmarkMddPct: maxDrawdown(spyBars),
           rows,
@@ -828,9 +1129,23 @@ export function createTerminalActions() {
             const bars = common.map((d) => closeBy.get(s)?.get(d)).filter((v): v is number => v !== undefined);
             return {
               symbol: s,
-              weightPct: totalWeight > 0 ? ((merged.get(s) ?? 0) / totalWeight) * 100 : 0,
+              // Displayed weight = calculation weight (renormalized
+              // over found holdings; missing holdings show 0).
+              weightPct: (weights.get(s) ?? 0) * 100,
               retPct: bars.length > 1 ? (((bars[bars.length - 1] ?? 0) / (bars[0] ?? 1)) - 1) * 100 : null,
               contributionPct: found.includes(s) ? contrib.get(s) ?? null : null,
+              excessContributionPct: found.includes(s) && benchmarkRetPct !== null
+                ? (contrib.get(s) ?? 0) - (weights.get(s) ?? 0) * benchmarkRetPct : null,
+              shares: positionOf.get(s)?.shares ?? null,
+              avgCost: positionOf.get(s)?.avgCost ?? null,
+              lastClose: valuation.get(s)?.lastClose ?? null,
+              lastDate: valuation.get(s)?.lastDate ?? null,
+              marketValue: valuation.get(s)?.marketValue ?? null,
+              costBasis: valuation.get(s)?.costBasis ?? null,
+              unrealizedPnl: valuation.get(s)?.unrealizedPnl ?? null,
+              unrealizedPnlPct: valuation.get(s)?.unrealizedPnlPct ?? null,
+              marketWeightPct: valuation.get(s)?.marketValue != null && totalMarketValue
+                ? ((valuation.get(s)?.marketValue ?? 0) / totalMarketValue) * 100 : null,
               sector: sectorOf.get(s) ?? null,
               found: found.includes(s),
               gradeLabelKo: gradeMap.get(s)?.gradeLabelKo ?? null,
@@ -848,14 +1163,251 @@ export function createTerminalActions() {
           missing,
           notes: [
             "고정 비중을 매일 리밸런싱하는 가정입니다. 실제 매수 후 보유(비중 변동) 수익률과 다릅니다. 배당 제외 가격수익률이며 수수료·세금은 반영하지 않습니다.",
-            "기여도는 Σ(비중×일별수익률)의 근사치로, 복리 효과 때문에 기여도 합이 포트폴리오 수익률과 정확히 일치하지 않을 수 있습니다.",
+            "기여도는 기하 연결(각 날짜 기여도에 그날 이전까지의 성장계수를 곱함)이라 기여도 합이 포트폴리오 총수익률과, 초과 기여도 합이 초과수익률과 정확히 일치합니다. 표시 비중은 계산에 쓴 비중(일봉 있는 종목으로 재배분한 값)입니다.",
             missing.length > 0
               ? `저장된 일봉이 없어 제외된 종목: ${missing.join(", ")}. 제외 종목 비중은 나머지 종목으로 재배분해 계산했습니다.`
-              : "모든 보유 종목의 저장 일봉으로 계산했습니다. 공통 거래일만 사용합니다.",
+              : "모든 보유 종목의 저장 일봉으로 계산했습니다. 보유 종목과 SPY의 공통 거래일만 사용합니다.",
             "벤치마크는 S&P 500 추종 ETF인 SPY의 가격수익률입니다(지수 자체가 아님).",
+            "보유 수량·평균단가는 수동 입력입니다. 실제 증권계좌와 연동되지 않으며, 평가액은 종목별 마지막 저장 종가 기준이라 실시간 시세가 아닙니다. 수량·평단을 입력하지 않은 종목의 평가손익은 빈 값으로 둡니다.",
+            riskFreePct !== null
+              ? `샤프·알파의 무위험수익률은 날짜별 FRED DGS3MO(3개월 국채)를 일별로 나눠 차감한 초과수익률 기준입니다(최근값 ${riskFreePct.toFixed(2)}%, ${rfRows[0]?.periodDate ?? "날짜 없음"}). 알파는 초과수익률 시장모형 절편의 산술 연율 환산입니다. 초과 기여도는 기여도에서 비중×벤치마크 수익률을 뺀 값으로, 섹터 배분 효과와 종목 선택 효과를 분리한 Brinson 귀속은 아닙니다.`
+              : "저장된 DGS3MO가 없어 샤프지수는 빈 값입니다. 무위험수익률을 가정으로 채우지 않습니다.",
             nonCoreWeightPct > 0
               ? `핵심급이 아닌 종목(확장급 이하·미분류) 비중이 ${nonCoreWeightPct.toFixed(1)}%입니다. 이 구간은 60일 거래대금 대비 비중과 청산 가능성을 함께 보세요. 저유동성 종목의 상관은 가격 갱신이 뜸해 실제보다 낮게 나올 수 있습니다.`
               : "보유 종목이 모두 핵심급 또는 유니버스 외(ETF 등)입니다. 등급 기준 유동성 제약은 낮습니다.",
+          ],
+        };
+      },
+    }),
+
+    getPortfolioOptimization: defineAction({
+      description:
+        "Mean-variance portfolio optimization over manually entered holdings from stored daily bars: sample covariance and Ledoit-Wolf shrinkage (intensity reported) on common trading days, minimum-variance, maximum-Sharpe (tangency), risk-parity (equal risk contributions) and efficient-frontier weights under optional no-short and per-name cap constraints, current vs optimal weights with expected return/volatility/Sharpe and marginal/component risk contributions. Expected returns default to historical mean (noisy estimate, stated) and can be overridden per symbol. Dividend-excluded price returns.",
+      request: z.object({
+        holdings: z.array(holdingSchema).min(2).max(30),
+        years: z.number().int().min(1).max(10).default(3),
+        covariance: z.enum(["sample", "ledoitWolf"]).default("ledoitWolf"),
+        allowShort: z.boolean().default(false),
+        capPct: z.number().min(1).max(100).default(100),
+        maxTurnoverPct: z.number().min(0).max(100).nullable().default(null),
+        sectorCapPct: z.number().min(1).max(100).nullable().default(null),
+        expectedReturns: z.array(z.object({
+          symbol: z.string().trim().min(1).max(12),
+          pct: z.number().min(-90).max(500).nullable(),
+        })).max(30).default([]),
+      }),
+      response: z.object({
+        from: z.string().nullable(), to: z.string().nullable(),
+        observations: z.number(), shrinkageIntensity: num(),
+        covarianceUsed: z.string(), riskFreePct: num(),
+        symbols: z.array(z.object({
+          symbol: z.string(),
+          currentWeightPct: z.number(),
+          histReturnPct: num(), expectedReturnPct: num(),
+          expectedSourceKo: z.string(), volPct: num(),
+          minVarWeightPct: num(), maxSharpeWeightPct: num(),
+          riskParityWeightPct: num(),
+          currentMctrPct: num(), currentRcSharePct: num(),
+          riskParityRcSharePct: num(),
+        })),
+        portfolios: z.array(z.object({
+          key: z.string(), labelKo: z.string(),
+          retPct: num(), volPct: num(), sharpe: num(),
+          turnoverPct: num(),
+        })),
+        constraintErrorKo: z.string().nullable(),
+        frontier: z.array(z.object({ retPct: z.number(), volPct: z.number() })),
+        correlations: z.array(z.object({
+          a: z.string(), b: z.string(), value: num(),
+        })),
+        missing: z.array(z.string()),
+        notes: z.array(z.string()),
+      }),
+      async handler(ctx, args) {
+        const merged = new Map<string, number>();
+        for (const h of args.holdings) {
+          const s = h.symbol.toUpperCase();
+          merged.set(s, (merged.get(s) ?? 0) + h.weight);
+        }
+        const symbolsAll = [...merged.keys()];
+        const all = await loadBars(ctx, symbolsAll, null);
+        const maxDate = symbolsAll
+          .flatMap((s) => (all.get(s) ?? []).slice(-1).map((b) => b.date))
+          .sort().at(-1) ?? null;
+        const cutoff = maxDate
+          ? new Date(new Date(`${maxDate}T00:00:00Z`).getTime()
+              - args.years * 365.25 * 86400000).toISOString().slice(0, 10)
+          : null;
+        const closeBy = new Map<string, Map<string, number>>();
+        for (const s of symbolsAll) {
+          closeBy.set(s, new Map((all.get(s) ?? [])
+            .filter((b) => !cutoff || b.date >= cutoff)
+            .map((b) => [b.date, b.close])));
+        }
+        const found = symbolsAll.filter((s) => (closeBy.get(s)?.size ?? 0) > 30);
+        const missing = symbolsAll.filter((s) => !found.includes(s));
+        const emptyNotes = [
+          "최적화에는 저장 일봉이 있는 종목이 2개 이상 필요합니다.",
+        ];
+        if (found.length < 2) {
+          return {
+            from: null, to: null, observations: 0, shrinkageIntensity: null,
+            covarianceUsed: args.covariance, riskFreePct: null,
+            symbols: [], portfolios: [], frontier: [], correlations: [],
+            constraintErrorKo: null,
+            missing, notes: emptyNotes,
+          };
+        }
+        const common = [...(closeBy.get(found[0] ?? "")?.keys() ?? [])]
+          .filter((d) => found.every((s) => closeBy.get(s)?.has(d))).sort();
+        const dailyReturns: number[][] = [];
+        for (let i = 1; i < common.length; i++) {
+          dailyReturns.push(found.map((s) => {
+            const prev = closeBy.get(s)?.get(common[i - 1] ?? "") ?? 0;
+            const cur = closeBy.get(s)?.get(common[i] ?? "") ?? 0;
+            return prev > 0 ? cur / prev - 1 : 0;
+          }));
+        }
+        const cov = covariance(dailyReturns);
+        const sigma = args.covariance === "ledoitWolf" ? cov.shrunk : cov.sample;
+        const override = new Map(
+          args.expectedReturns
+            .filter((e) => e.pct !== null)
+            .map((e) => [e.symbol.toUpperCase(), e.pct as number]),
+        );
+        const muDaily = found.map((s, i) => {
+          const o = override.get(s);
+          return o !== undefined ? o / 100 / 252 : (cov.means[i] ?? 0);
+        });
+        const rfRows = await ctx.db<typeof schema>().select({
+          value: schema.indicatorObservations.value,
+        }).from(schema.indicatorObservations)
+          .where(eq(schema.indicatorObservations.seriesPk, "fred:DGS3MO"))
+          .orderBy(sql`${schema.indicatorObservations.periodDate} DESC`).limit(1);
+        const riskFreePct = rfRows[0]?.value ?? null;
+        const rfDaily = riskFreePct !== null ? riskFreePct / 100 / 252 : 0;
+        const cap = Math.max(args.capPct / 100, 1 / found.length);
+        const foundWeight = found.reduce((s, sym) => s + (merged.get(sym) ?? 0), 0);
+        const currentW = found.map((s) =>
+          foundWeight > 0 ? (merged.get(s) ?? 0) / foundWeight : 1 / found.length);
+        // Sector labels from the stored universe list; symbols the
+        // list does not cover stay uncapped (null), never guessed.
+        let sectorOf: (string | null)[] = found.map(() => null);
+        if (args.sectorCapPct !== null) {
+          const memberRows = await ctx.db<typeof schema>()
+            .select({
+              symbol: schema.universeMembers.symbol,
+              sector: schema.universeMembers.sector,
+            })
+            .from(schema.universeMembers)
+            .where(inArray(schema.universeMembers.symbol, found));
+          const sectorBy = new Map(memberRows.map((r) => [r.symbol, r.sector]));
+          sectorOf = found.map((s) => sectorBy.get(s) ?? null);
+        }
+        const constraints: Constraints = {
+          lo: args.allowShort ? -cap : 0, cap,
+          currentWeights: currentW,
+          maxTurnover: args.maxTurnoverPct !== null ? args.maxTurnoverPct / 100 : null,
+          sectorOf,
+          sectorCap: args.sectorCapPct !== null ? args.sectorCapPct / 100 : null,
+        };
+        const constraintErrorKo = validateConstraints(found.length, constraints);
+        if (constraintErrorKo) {
+          return {
+            from: common[0] ?? null, to: common[common.length - 1] ?? null,
+            observations: cov.observations, shrinkageIntensity: cov.intensity,
+            covarianceUsed: args.covariance, riskFreePct,
+            symbols: [], portfolios: [], frontier: [], correlations: [],
+            constraintErrorKo,
+            missing,
+            notes: [constraintErrorKo, "제약을 임의로 완화하지 않았습니다. 상한을 조정해 다시 계산하세요."],
+          };
+        }
+        const minVarW = minimizeVariance(sigma, muDaily, 0, constraints);
+        const tangencyW = maxSharpe(sigma, muDaily, rfDaily, constraints);
+        const rpW = riskParity(sigma, constraints);
+        const statsOf = (w: number[]) => portfolioStats(
+          w, muDaily, sigma,
+          riskFreePct !== null ? riskFreePct / 100 : null,
+        );
+        const current = statsOf(currentW);
+        const minVar = statsOf(minVarW);
+        const tangency = tangencyW ? statsOf(tangencyW) : null;
+        const rp = statsOf(rpW);
+        // Efficient frontier: sweep risk aversion lambda.
+        const frontier: { retPct: number; volPct: number }[] = [];
+        const muSpread = Math.max(...muDaily) - Math.min(...muDaily);
+        const sigmaScale = Math.max(
+          ...sigma.map((row, i) => row[i] ?? 0), 1e-12);
+        for (let k = 0; k <= 24; k++) {
+          const lambda = k === 0 ? 0
+            : (sigmaScale / Math.max(muSpread, 1e-9)) * 10 ** (-2 + (k / 24) * 4);
+          const w = minimizeVariance(sigma, muDaily, lambda, constraints);
+          const st = statsOf(w);
+          const point = { retPct: st.ret * 100, volPct: st.vol * 100 };
+          const last = frontier[frontier.length - 1];
+          if (!last || Math.abs(point.volPct - last.volPct) > 1e-6
+            || Math.abs(point.retPct - last.retPct) > 1e-6) {
+            frontier.push(point);
+          }
+        }
+        const correlations: { a: string; b: string; value: number | null }[] = [];
+        for (let i = 0; i < found.length; i++) {
+          for (let j = i + 1; j < found.length; j++) {
+            const vi = Math.sqrt(Math.max(0, cov.sample[i]?.[i] ?? 0));
+            const vj = Math.sqrt(Math.max(0, cov.sample[j]?.[j] ?? 0));
+            correlations.push({
+              a: found[i] ?? "", b: found[j] ?? "",
+              value: vi > 0 && vj > 0
+                ? (cov.sample[i]?.[j] ?? 0) / (vi * vj) : null,
+            });
+          }
+        }
+        return {
+          from: common[0] ?? null,
+          to: common[common.length - 1] ?? null,
+          observations: cov.observations,
+          shrinkageIntensity: cov.intensity,
+          covarianceUsed: args.covariance,
+          riskFreePct,
+          symbols: found.map((s, i) => ({
+            symbol: s,
+            currentWeightPct: (currentW[i] ?? 0) * 100,
+            histReturnPct: (cov.means[i] ?? 0) * 252 * 100,
+            expectedReturnPct: (muDaily[i] ?? 0) * 252 * 100,
+            expectedSourceKo: override.has(s) ? "직접 입력" : "과거 평균",
+            volPct: Math.sqrt(Math.max(0, cov.sample[i]?.[i] ?? 0))
+              * Math.sqrt(252) * 100,
+            minVarWeightPct: (minVarW[i] ?? 0) * 100,
+            maxSharpeWeightPct: tangencyW ? (tangencyW[i] ?? 0) * 100 : null,
+            riskParityWeightPct: (rpW[i] ?? 0) * 100,
+            currentMctrPct: (current.mctr[i] ?? 0) * 100,
+            currentRcSharePct: (current.rcShare[i] ?? 0) * 100,
+            riskParityRcSharePct: (rp.rcShare[i] ?? 0) * 100,
+          })),
+          portfolios: [
+            { key: "current", labelKo: "현재 비중", retPct: current.ret * 100, volPct: current.vol * 100, sharpe: current.sharpe, turnoverPct: 0 },
+            { key: "minVar", labelKo: "최소분산", retPct: minVar.ret * 100, volPct: minVar.vol * 100, sharpe: minVar.sharpe, turnoverPct: turnoverOf(minVarW, currentW) * 100 },
+            { key: "maxSharpe", labelKo: "최대 샤프 (접점)", retPct: tangency ? tangency.ret * 100 : null, volPct: tangency ? tangency.vol * 100 : null, sharpe: tangency?.sharpe ?? null, turnoverPct: tangencyW ? turnoverOf(tangencyW, currentW) * 100 : null },
+            { key: "riskParity", labelKo: "리스크 패리티", retPct: rp.ret * 100, volPct: rp.vol * 100, sharpe: rp.sharpe, turnoverPct: turnoverOf(rpW, currentW) * 100 },
+          ],
+          frontier,
+          correlations: correlations
+            .sort((x, y) => Math.abs(y.value ?? 0) - Math.abs(x.value ?? 0))
+            .slice(0, 30),
+          constraintErrorKo: null,
+          missing,
+          notes: [
+            `공분산은 공통 거래일 ${cov.observations}개 관측의 일별 수익률로 추정했습니다. ${args.covariance === "ledoitWolf" ? `Ledoit-Wolf 수축(강도 ${cov.intensity.toFixed(3)})을 적용한 행렬을 썼습니다.` : `표본 공분산을 썼습니다. Ledoit-Wolf 수축 강도는 ${cov.intensity.toFixed(3)}입니다.`}`,
+            "기대수익률 기본값은 과거 평균 수익률입니다. 평균 수익률의 추정 오차는 변동성보다 훨씬 커서, 최대 샤프·프론티어 비중은 입력 가정에 극도로 민감합니다. 실무에서는 기대수익률을 직접 입력하거나 최소분산·리스크 패리티처럼 기대수익률을 쓰지 않는 해를 함께 봅니다.",
+            `제약: ${args.allowShort ? "공매도 허용" : "공매도 금지(비중 0 이상)"}, 종목별 상한 ${(cap * 100).toFixed(0)}%${args.maxTurnoverPct !== null ? `, 현재 비중 대비 편도 회전율 상한 ${args.maxTurnoverPct}%` : ""}${args.sectorCapPct !== null ? `, 섹터별 상한 ${args.sectorCapPct}% (섹터 미확인 종목은 상한 제외)` : ""}. 회전율은 ½Σ|Δ비중| 편도 기준입니다.`,
+            "배당 제외 가격수익률 기준입니다. 거래비용·세금·유동성·최소 거래 단위는 반영하지 않으므로, 최적 비중으로의 이동은 실제 매매 가능성과 함께 봐야 합니다.",
+            tangencyW === null
+              ? "모든 종목의 기대 초과수익률이 0 이하라 최대 샤프(접점) 포트폴리오가 정의되지 않아 빈 값으로 둡니다."
+              : "최대 샤프 비중은 기대수익률 가정이 조금만 바뀌어도 크게 달라지는 불안정한 해입니다. 프론티어 곡선에서 현재 위치와 비교해 읽으세요.",
+            ...(missing.length > 0
+              ? [`저장 일봉이 부족해 제외된 종목: ${missing.join(", ")}.`]
+              : []),
           ],
         };
       },

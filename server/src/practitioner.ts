@@ -37,28 +37,31 @@ import { defineAction, z, type Ctx } from "@hatch/space-sdk";
 import { eq, inArray, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import {
-  FINANCIAL_METRICS,
-  normalizeMetric,
-  type NormalizedMetric,
-  type NormalizedValue,
+FINANCIAL_METRICS,
+normalizeMetric,
+type NormalizedMetric,
+type NormalizedValue,
 } from "./history";
 import { classifyGradeWithFallback, marketCapSourceLabelKo, medianDollarVolume60 } from "./universe";
+import { getOrComputeSnapshot, practitionerMarketFingerprint } from "./snapshot-cache";
+import { loadFacts } from "./financials-store";
 import {
-  FUNDAMENTAL_BANDS,
-  bandCheck,
-  combineGates,
-  denominatorChecks,
-  gateCounts,
-  gateFrom,
-  gateSchema,
-  isFlagged,
-  isQuarantined,
-  periodSpreadCheck,
-  revenueContinuityChecks,
-  stalenessCheck,
-  type GateCheck,
-  type GateResult,
+FUNDAMENTAL_BANDS,
+bandCheck,
+combineGates,
+denominatorChecks,
+gateCounts,
+gateFrom,
+gateSchema,
+isFlagged,
+isQuarantined,
+periodSpreadCheck,
+revenueContinuityChecks,
+stalenessCheck,
+type GateCheck,
+type GateResult,
 } from "./plausibility";
+import { factorLongShortStats, quintileFormation } from "./finance-math";
 
 const num = () => z.number().nullable();
 
@@ -67,7 +70,14 @@ const num = () => z.number().nullable();
 export function mean(xs: number[]): number | null {
   return xs.length === 0 ? null : xs.reduce((a, b) => a + b, 0) / xs.length;
 }
-export function stdev(xs: number[]): number | null {
+export /** Geometric annualized return (%) from monthly returns. */
+function geoAnnMonthly(rets: number[]): number | null {
+  if (rets.length === 0) return null;
+  const growth = rets.reduce((g, r) => g * (1 + r), 1);
+  return growth > 0 ? (growth ** (12 / rets.length) - 1) * 100 : null;
+}
+
+function stdev(xs: number[]): number | null {
   if (xs.length < 2) return null;
   const m = mean(xs) ?? 0;
   return Math.sqrt(xs.reduce((s, v) => s + (v - m) ** 2, 0) / (xs.length - 1));
@@ -163,6 +173,7 @@ export function riskStats(
   asset: number[],
   benchmark: number[],
   rfDaily: number[],
+  opts?: { calmarWindow?: boolean },
 ): RiskStats {
   const n = asset.length;
   const empty: RiskStats = {
@@ -210,7 +221,10 @@ export function riskStats(
     sharpe,
     sortino,
     maxDrawdownPct,
-    calmar: annReturnPct !== null && maxDrawdownPct < 0
+    // Calmar is defined on a 3-year window only; shorter windows
+    // (and a 3-year window without 756 trading days) stay null.
+    calmar: opts?.calmarWindow === true && n >= 756
+      && annReturnPct !== null && maxDrawdownPct < 0
       ? annReturnPct / Math.abs(maxDrawdownPct) : null,
     var95Pct: var95,
     cvar95Pct: tail.length > 0 ? mean(tail) : null,
@@ -226,7 +240,9 @@ export function riskStats(
     const reg = regression(excess, benchExcess);
     if (reg) {
       out.beta = reg.beta;
-      out.alphaAnnPct = ((1 + reg.alpha) ** 252 - 1) * 100;
+      // Arithmetic annualization (daily intercept x 252), unified
+      // with the portfolio alpha definition.
+      out.alphaAnnPct = reg.alpha * 252 * 100;
       out.r2 = reg.r2;
     }
     out.correlation = correlation(asset, benchmark);
@@ -242,12 +258,19 @@ export function riskStats(
       if (b > 0) { upA.push(asset[i] ?? 0); upB.push(b); }
       if (b < 0) { dnA.push(asset[i] ?? 0); dnB.push(b); }
     }
-    const upMeanB = mean(upB);
-    const dnMeanB = mean(dnB);
-    out.upCapturePct = upMeanB !== null && upMeanB !== 0
-      ? ((mean(upA) ?? 0) / upMeanB) * 100 : null;
-    out.downCapturePct = dnMeanB !== null && dnMeanB !== 0
-      ? ((mean(dnA) ?? 0) / dnMeanB) * 100 : null;
+    // Geometric capture (Morningstar-style): annualized compounded
+    // return on benchmark up/down days, asset over benchmark.
+    const geoAnn = (rets: number[]): number | null => {
+      if (rets.length === 0) return null;
+      const growth = rets.reduce((g, r) => g * (1 + r), 1);
+      return growth > 0 ? growth ** (252 / rets.length) - 1 : null;
+    };
+    const upGeoA = geoAnn(upA); const upGeoB = geoAnn(upB);
+    const dnGeoA = geoAnn(dnA); const dnGeoB = geoAnn(dnB);
+    out.upCapturePct = upGeoA !== null && upGeoB !== null && upGeoB !== 0
+      ? (upGeoA / upGeoB) * 100 : null;
+    out.downCapturePct = dnGeoA !== null && dnGeoB !== null && dnGeoB !== 0
+      ? (dnGeoA / dnGeoB) * 100 : null;
   }
   return out;
 }
@@ -272,18 +295,18 @@ export async function loadBars(
   if (symbols.length === 0) return map;
   const db = ctx.db<typeof schema>();
   const rows = await db.select({
-    symbol: schema.priceHistory.symbol,
-    date: schema.priceHistory.date,
-    open: schema.priceHistory.open,
-    high: schema.priceHistory.high,
-    low: schema.priceHistory.low,
-    close: schema.priceHistory.close,
-    volume: schema.priceHistory.volume,
-  }).from(schema.priceHistory)
+    symbol: schema.priceHistoryCanonical.symbol,
+    date: schema.priceHistoryCanonical.date,
+    open: schema.priceHistoryCanonical.open,
+    high: schema.priceHistoryCanonical.high,
+    low: schema.priceHistoryCanonical.low,
+    close: schema.priceHistoryCanonical.close,
+    volume: schema.priceHistoryCanonical.volume,
+  }).from(schema.priceHistoryCanonical)
     .where(sinceDate
-      ? sql`${schema.priceHistory.symbol} IN (${sql.join(symbols.map((s) => sql`${s}`), sql`, `)}) AND ${schema.priceHistory.date} >= ${sinceDate}`
-      : inArray(schema.priceHistory.symbol, symbols))
-    .orderBy(schema.priceHistory.symbol, schema.priceHistory.date);
+      ? sql`${schema.priceHistoryCanonical.symbol} IN (${sql.join(symbols.map((s) => sql`${s}`), sql`, `)}) AND ${schema.priceHistoryCanonical.date} >= ${sinceDate}`
+      : inArray(schema.priceHistoryCanonical.symbol, symbols))
+    .orderBy(schema.priceHistoryCanonical.symbol, schema.priceHistoryCanonical.date);
   for (const r of rows) {
     const list = map.get(r.symbol) ?? [];
     list.push({
@@ -778,6 +801,10 @@ export interface FundamentalSet {
   finFiled: string | null;
   conflictCount: number;
   fcfTtm: number | null;
+  /** FCFF = FCF + after-tax interest; null when interest/tax unknown. */
+  fcffTtm: number | null;
+  minorityInterest: number | null;
+  dilutedShares: number | null;
   netDebt: number | null;
   enterpriseValue: number | null;
   revenueTtm: number | null;
@@ -890,8 +917,31 @@ function computeFundamentals(
     ? tax.value / pretax.value : null;
   const nopat = operating && taxRate !== null && taxRate >= -0.5 && taxRate <= 0.6
     ? operating.value * (1 - taxRate) : null;
-  const investedCapital = equity !== null && netDebt !== null
-    ? equity + netDebt + (minority ?? 0) : null;
+  // ROIC denominator is average invested capital (latest + ~1y prior
+  // balance averaged per component), matching the TTM NOPAT flow.
+  const avgInst = (id: string) => avgInstant(metrics.get(id))?.value ?? null;
+  const avgCash = avgInst("cash");
+  const avgCashLike = avgCash !== null
+    ? avgCash + (avgInst("short_term_investments") ?? 0) : null;
+  const avgLtTotal = avgInst("long_term_debt_total");
+  const avgLtNoncurrent = avgInst("long_term_debt_noncurrent");
+  const avgDebtCurrent = avgInst("debt_current");
+  const avgStBorrow = avgInst("short_term_borrowings");
+  let avgDebt: number | null = null;
+  if (avgLtTotal !== null) avgDebt = avgLtTotal + (avgStBorrow ?? 0);
+  else if (avgLtNoncurrent !== null) {
+    avgDebt = avgLtNoncurrent
+      + (avgDebtCurrent ?? ((avgInst("long_term_debt_current") ?? 0) + (avgStBorrow ?? 0)));
+  }
+  const avgOpLease = avgInst("operating_lease_liability");
+  const avgFinLease = avgInst("finance_lease_liability");
+  const avgLeases = avgOpLease !== null || avgFinLease !== null
+    ? (avgOpLease ?? 0) + (avgFinLease ?? 0) : null;
+  const avgNetDebt = avgDebt !== null && avgCashLike !== null
+    ? avgDebt + (avgLeases ?? 0) - avgCashLike : null;
+  const avgMinority = avgInst("minority_interest");
+  const investedCapital = avgEquity !== null && avgNetDebt !== null
+    ? avgEquity.value + avgNetDebt + (avgMinority ?? 0) : null;
   const shareholderReturn = dividends !== null || buybacks !== null
     ? (dividends?.value ?? 0) + (buybacks?.value ?? 0) : null;
 
@@ -1112,6 +1162,17 @@ function computeFundamentals(
       ?? instantParts.map((v) => v.filed).sort().at(-1) ?? null,
     conflictCount: ttmParts.filter((v) => v.conflict).length,
     fcfTtm: fcf,
+    fcffTtm: fcf !== null && interest !== null && taxRate !== null
+      && taxRate >= -0.5 && taxRate <= 0.6
+      ? fcf + interest.value * (1 - taxRate)
+      : fcf !== null && interest !== null && interest.value === 0 ? fcf : null,
+    minorityInterest: minority,
+    dilutedShares: (() => {
+      const d = ttm("diluted_shares");
+      if (d && d.value > 0) return d.value;
+      const so = inst("shares_outstanding");
+      return so !== null && so > 0 ? so : null;
+    })(),
     netDebt,
     enterpriseValue,
     revenueTtm: revenue?.value ?? null,
@@ -1142,9 +1203,9 @@ const FUNDAMENTAL_DEFS: {
   { key: "capexIntensityPct", labelKo: "자본적 지출 강도", unit: "%", formulaKo: "TTM 자본적 지출 ÷ 매출", groupKo: "수익성·현금흐름" },
   { key: "sbcRevenuePct", labelKo: "주식보상/매출", unit: "%", formulaKo: "TTM 주식보상비용 ÷ 매출", groupKo: "수익성·현금흐름" },
   { key: "rdRevenuePct", labelKo: "연구개발비/매출", unit: "%", formulaKo: "TTM 연구개발비 ÷ 매출", groupKo: "수익성·현금흐름" },
-  { key: "roePct", labelKo: "ROE", unit: "%", formulaKo: "TTM 순이익 ÷ 평균 자본 (DuPont: 순이익률×자산회전율×자본승수)", groupKo: "수익성·현금흐름" },
+  { key: "roePct", labelKo: "ROE", unit: "%", formulaKo: "TTM 순이익 ÷ 평균 자본 (DuPont: 순이익률×(매출÷평균 총자산)×(평균 총자산÷평균 자본))", groupKo: "수익성·현금흐름" },
   { key: "roaPct", labelKo: "ROA", unit: "%", formulaKo: "TTM 순이익 ÷ 평균 총자산", groupKo: "수익성·현금흐름" },
-  { key: "roicPct", labelKo: "ROIC (근사)", unit: "%", formulaKo: "영업이익×(1−실효세율) ÷ (자본+순차입금+비지배지분)", groupKo: "수익성·현금흐름" },
+  { key: "roicPct", labelKo: "ROIC (근사)", unit: "%", formulaKo: "영업이익×(1−실효세율) ÷ 평균 투하자본 (평균 자본+평균 순차입금+평균 비지배지분)", groupKo: "수익성·현금흐름" },
   { key: "assetTurnover", labelKo: "자산회전율", unit: "배", formulaKo: "TTM 매출 ÷ 평균 총자산", groupKo: "수익성·현금흐름" },
   { key: "equityMultiplier", labelKo: "자본승수", unit: "배", formulaKo: "평균 총자산 ÷ 평균 자본", groupKo: "수익성·현금흐름" },
   { key: "interestCoverage", labelKo: "이자보상배율 (영업이익)", unit: "배", formulaKo: "TTM 영업이익 ÷ 이자비용", groupKo: "재무 건전성" },
@@ -1251,12 +1312,12 @@ async function loadNormalizedFor(
       .filter((c) => c.relation === "exact" || c.relation === "near")
       .map((c) => c.concept)),
   )];
-  const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.companyFinancials)
-    .where(sql`${schema.companyFinancials.ticker} IN (${sql.join(symbols.map((s) => sql`${s}`), sql`, `)})
-      AND ${schema.companyFinancials.concept} IN (${sql.join(concepts.map((c) => sql`${c}`), sql`, `)})
-      AND ${schema.companyFinancials.filed} <= ${asOf}
-      ${periodCutoff ? sql`AND ${schema.companyFinancials.periodEnd} >= ${periodCutoff}` : sql``}`);
+  const rows = await loadFacts(ctx, {
+    tickers: symbols,
+    concepts,
+    filedLte: asOf,
+    periodEndGte: periodCutoff ?? undefined,
+  });
   const byTicker = new Map<string, typeof rows>();
   for (const r of rows) {
     const list = byTicker.get(r.ticker) ?? [];
@@ -1349,7 +1410,8 @@ export function createPractitionerActions() {
           confirmed: z.boolean(),
         })),
         calculatorInputs: z.object({
-          fcfTtm: num(), revenueTtm: num(), netDebt: num(),
+          fcfTtm: num(), fcffTtm: num(), minorityInterest: num(),
+          dilutedShares: num(), revenueTtm: num(), netDebt: num(),
           enterpriseValue: num(), atr14: num(), vol252Pct: num(),
           beta252: num(),
         }),
@@ -1407,6 +1469,7 @@ export function createPractitionerActions() {
             aligned.asset.slice(-n),
             aligned.benchmark.slice(-n),
             rfDaily.slice(-n),
+            { calmarWindow: w.days === 756 },
           );
           return {
             labelKo: w.labelKo,
@@ -1749,6 +1812,9 @@ export function createPractitionerActions() {
           })),
           calculatorInputs: {
             fcfTtm: fund.fcfTtm,
+            fcffTtm: fund.fcffTtm,
+            minorityInterest: fund.minorityInterest,
+            dilutedShares: fund.dilutedShares,
             revenueTtm: fund.revenueTtm,
             netDebt: fund.netDebt,
             enterpriseValue: fund.enterpriseValue,
@@ -1758,7 +1824,7 @@ export function createPractitionerActions() {
           },
           missing,
           notes: [
-            "수익률·베타·샤프 등은 Nasdaq 일봉 종가 기준 배당 제외 가격수익률입니다. 배당 조정가·총수익률은 제공처가 제공하지 않아 계산하지 않습니다.",
+            "수익률·베타·샤프 등은 Nasdaq 일봉 종가 기준 배당 제외 가격수익률입니다. 배당 조정 총수익률은 워크스페이스 조정종가 패널에서 수집된 종목·기간에 한해 별도로 계산합니다.",
             `무위험수익률은 FRED DGS3MO(3개월 국채 수익률, 최신 ${rfLatest?.date ?? "—"} ${rfLatest ? `${rfLatest.value.toFixed(2)}%` : "없음"})를 일별로 나눠 적용했습니다. 알파는 무위험수익률 차감 후 시장모형 절편의 연율 환산입니다.`,
             `재무는 가격 기준일(${asOf})까지 제출된 SEC 공시만 사용했습니다. TTM은 최신 연간+현재 누적−전년 누적으로 구성하고, 구성할 수 없으면 최신 연간값이라고 명시합니다.`,
             "기업가치(EV)는 시가총액+순차입금(차입금+리스부채−현금성자산)+비지배지분 근사입니다. 연금부채·우선주는 포함하지 않습니다. 시가총액은 Nasdaq 스크리너 제공값이라 복수 주식종류는 중복될 수 있습니다.",
@@ -1826,7 +1892,7 @@ export function createPractitionerMarketActions() {
   return {
     getPractitionerMarket: defineAction({
       description:
-        "Practitioner market analysis from stored data: breadth history (advance/decline, % above 50/200-day averages, McClellan oscillator and summation index, Arms TRIN, 52-week new highs/lows), monthly-rebalanced characteristic factor quintiles (12-1 momentum, 1-month reversal, low volatility, low beta, liquidity) with long-short and long-only performance, turnover and current membership, cross-asset daily correlations (equities, VIX, dollar, oil, 10Y yield, credit spreads) with rolling correlations, yield-curve forwards/curvature/real yields/breakevens, credit gaps/ratios and spread equity betas, inflation momentum (YoY/3m/6m annualized), Sahm rule, payroll momentum, and financial-conditions z-scores/percentiles. Current-constituent survivorship bias and dividend-excluded returns are stated; nothing is interpolated.",
+        "Practitioner market analysis from stored data: breadth history (advance/decline, % above 50/200-day averages, McClellan oscillator and summation index, Arms TRIN, 52-week new highs/lows), monthly-rebalanced characteristic factor quintiles (12-1 momentum, 1-month reversal, low volatility, low beta, liquidity) with long-short and long-only performance, turnover and current membership, cross-asset daily correlations (equities, VIX, dollar, oil, 10Y yield, credit spreads) with rolling correlations, yield-curve forwards/curvature/real yields/breakevens, credit gaps/ratios and spread equity betas, inflation momentum (YoY/3m/6m annualized), Sahm rule, payroll momentum, and financial-conditions z-scores/percentiles. Current-constituent survivorship bias and dividend-excluded returns are stated; nothing is interpolated. P1-3: the whole computation is snapshot-cached by input fingerprint (inputs change only at collection); snapshot.computedAt is the calculation basis time, fromCache says whether this response reused it, and persisted=false means the cache write failed and the value was freshly computed.",
       request: z.object({}),
       response: z.object({
         asOf: z.string().nullable(),
@@ -1875,17 +1941,30 @@ export function createPractitionerMarketActions() {
           realGdpGrowthPct: num(),
         }),
         notes: z.array(z.string()),
+        snapshot: z.object({
+          computedAt: z.string(),
+          fromCache: z.boolean(),
+          persisted: z.boolean(),
+        }),
       }),
       async handler(ctx) {
+        // P1-3 snapshot cache: breadth/factor inputs change only at
+        // collection time, so an unchanged fingerprint serves the
+        // stored payload instead of rescanning the bar history.
+        const snap = await getOrComputeSnapshot(
+          ctx,
+          "practitioner-market:v1",
+          await practitionerMarketFingerprint(ctx),
+          async () => {
         const db = ctx.db<typeof schema>();
         const members = await db.select({ symbol: schema.universeMembers.symbol })
           .from(schema.universeMembers)
           .where(eq(schema.universeMembers.active, true));
         const symbols = members.map((m) => m.symbol);
         const maxRow = symbols.length > 0
-          ? await db.select({ last: sql<string | null>`max(${schema.priceHistory.date})` })
-              .from(schema.priceHistory)
-              .where(inArray(schema.priceHistory.symbol, symbols))
+          ? await db.select({ last: sql<string | null>`max(${schema.priceHistoryCanonical.date})` })
+              .from(schema.priceHistoryCanonical)
+              .where(inArray(schema.priceHistoryCanonical.symbol, symbols))
           : [];
         const asOf = maxRow[0]?.last ?? null;
 
@@ -2014,24 +2093,24 @@ export function createPractitionerMarketActions() {
         // so aggregate first, then fetch closes on the month-end dates
         // and join in memory.
         const monthlyAgg = await db.select({
-          symbol: schema.priceHistory.symbol,
-          month: sql<string>`substr(${schema.priceHistory.date}, 1, 7)`,
-          date: sql<string>`max(${schema.priceHistory.date})`,
-          dollarVolume: sql<number>`sum(${schema.priceHistory.close} * coalesce(${schema.priceHistory.volume}, 0))`,
-        }).from(schema.priceHistory)
-          .where(sql`${schema.priceHistory.symbol} IN (${sql.join([...symbols, "SPY"].map((s) => sql`${s}`), sql`, `)})
-            AND ${schema.priceHistory.date} >= ${monthlySince}`)
-          .groupBy(schema.priceHistory.symbol, sql`substr(${schema.priceHistory.date}, 1, 7)`)
-          .orderBy(schema.priceHistory.symbol, sql`substr(${schema.priceHistory.date}, 1, 7)`);
+          symbol: schema.priceHistoryCanonical.symbol,
+          month: sql<string>`substr(${schema.priceHistoryCanonical.date}, 1, 7)`,
+          date: sql<string>`max(${schema.priceHistoryCanonical.date})`,
+          dollarVolume: sql<number>`sum(${schema.priceHistoryCanonical.close} * coalesce(${schema.priceHistoryCanonical.volume}, 0))`,
+        }).from(schema.priceHistoryCanonical)
+          .where(sql`${schema.priceHistoryCanonical.symbol} IN (${sql.join([...symbols, "SPY"].map((s) => sql`${s}`), sql`, `)})
+            AND ${schema.priceHistoryCanonical.date} >= ${monthlySince}`)
+          .groupBy(schema.priceHistoryCanonical.symbol, sql`substr(${schema.priceHistoryCanonical.date}, 1, 7)`)
+          .orderBy(schema.priceHistoryCanonical.symbol, sql`substr(${schema.priceHistoryCanonical.date}, 1, 7)`);
         const monthEndDates = [...new Set(monthlyAgg.map((r) => r.date))];
         const monthEndCloses = monthEndDates.length > 0
           ? await db.select({
-              symbol: schema.priceHistory.symbol,
-              date: schema.priceHistory.date,
-              close: schema.priceHistory.close,
-            }).from(schema.priceHistory)
-              .where(sql`${schema.priceHistory.symbol} IN (${sql.join([...symbols, "SPY"].map((s) => sql`${s}`), sql`, `)})
-                AND ${schema.priceHistory.date} IN (${sql.join(monthEndDates.map((d) => sql`${d}`), sql`, `)})`)
+              symbol: schema.priceHistoryCanonical.symbol,
+              date: schema.priceHistoryCanonical.date,
+              close: schema.priceHistoryCanonical.close,
+            }).from(schema.priceHistoryCanonical)
+              .where(sql`${schema.priceHistoryCanonical.symbol} IN (${sql.join([...symbols, "SPY"].map((s) => sql`${s}`), sql`, `)})
+                AND ${schema.priceHistoryCanonical.date} IN (${sql.join(monthEndDates.map((d) => sql`${d}`), sql`, `)})`)
           : [];
         const closeBySymbolDate = new Map(
           monthEndCloses.map((r) => [`${r.symbol}|${r.date}`, r.close]),
@@ -2062,9 +2141,6 @@ export function createPractitionerMarketActions() {
           return cur && prev && prev.close > 0 ? cur.close / prev.close - 1 : null;
         };
         const spyMonthlyRets = months.map((_, i) => monthlyRet("SPY", i));
-        const rfMonthly = (await loadIndicators(
-          ctx, ["fred:DGS3MO"], monthlySince,
-        )).get("fred:DGS3MO") ?? [];
         const factorDefs: {
           key: string; labelKo: string; definitionKo: string;
           score: (symbol: string, i: number) => number | null;
@@ -2158,38 +2234,24 @@ export function createPractitionerMarketActions() {
               }
             }
             if (scored.length < 100) continue;
-            scored.sort((a, b) => b.score - a.score);
-            const q = Math.floor(scored.length / 5);
-            const top = scored.slice(0, q);
-            const bottom = scored.slice(-q);
-            const topReturn = mean(top.map((x) => x.next)) ?? 0;
-            const bottomReturn = mean(bottom.map((x) => x.next)) ?? 0;
+            const formation = quintileFormation(scored);
+            if (!formation) continue;
             formations.push({
               month: months[i + 1] ?? "",
-              top: top.map((x) => x.symbol),
-              bottom: bottom.map((x) => x.symbol),
-              lsReturn: topReturn - bottomReturn,
-              topReturn,
-              universeReturn: mean(scored.map((x) => x.next)) ?? 0,
+              top: formation.top,
+              bottom: formation.bottom,
+              lsReturn: formation.lsReturn,
+              topReturn: formation.topReturn,
+              universeReturn: formation.universeReturn,
               eligible: scored.length,
             });
           }
           const recent = formations.slice(-60);
           const ls = recent.map((f) => f.lsReturn);
-          const rf = recent.map((f) => {
-            const v = valueOnOrBefore(rfMonthly, `${f.month}-01`)?.value;
-            return v !== undefined && v !== null ? v / 100 / 12 : 0;
-          });
-          const lsExcess = ls.map((r, i) => r - (rf[i] ?? 0));
-          const lsSd = stdev(ls);
-          const exSd = stdev(lsExcess);
-          let level = 100; let peak = 100; let worst = 0;
-          const points = recent.map((f) => {
-            level *= 1 + f.lsReturn;
-            peak = Math.max(peak, level);
-            worst = Math.min(worst, (level / peak - 1) * 100);
-            return { date: `${f.month}-01`, f };
-          });
+          // Long-short is a zero-investment excess return already;
+          // subtracting the risk-free rate again would double-count.
+          const lsStats = factorLongShortStats(ls);
+          const points = recent.map((f) => ({ date: `${f.month}-01`, f }));
           let topLevel = 100; let uniLevel = 100;
           const chartPoints = points.map(({ date, f }) => {
             topLevel *= 1 + f.topReturn;
@@ -2236,17 +2298,13 @@ export function createPractitionerMarketActions() {
             months: recent.length,
             from: recent[0]?.month ?? null,
             to: recent[recent.length - 1]?.month ?? null,
-            longShortAnnReturnPct: ls.length > 0 ? (mean(ls) ?? 0) * 12 * 100 : null,
-            longShortVolPct: lsSd !== null ? lsSd * Math.sqrt(12) * 100 : null,
-            longShortSharpe: exSd !== null && exSd > 0
-              ? ((mean(lsExcess) ?? 0) / exSd) * Math.sqrt(12) : null,
-            longShortMaxDrawdownPct: recent.length > 0 ? worst : null,
-            longShortHitRatePct: ls.length > 0
-              ? (ls.filter((r) => r > 0).length / ls.length) * 100 : null,
-            topQuintileAnnReturnPct: recent.length > 0
-              ? (mean(recent.map((f) => f.topReturn)) ?? 0) * 12 * 100 : null,
-            universeAnnReturnPct: recent.length > 0
-              ? (mean(recent.map((f) => f.universeReturn)) ?? 0) * 12 * 100 : null,
+            longShortAnnReturnPct: lsStats.annReturnPct,
+            longShortVolPct: lsStats.volPct,
+longShortSharpe: lsStats.sharpe,
+            longShortMaxDrawdownPct: recent.length > 0 ? lsStats.maxDrawdownPct : null,
+longShortHitRatePct: lsStats.hitRatePct,
+            topQuintileAnnReturnPct: geoAnnMonthly(recent.map((f) => f.topReturn)),
+            universeAnnReturnPct: geoAnnMonthly(recent.map((f) => f.universeReturn)),
             avgTurnoverPct: mean(turnovers),
             eligibleLatest: currentScored.length,
             currentTop: currentScored.slice(0, 10).map((x) => x.symbol),
@@ -2643,12 +2701,18 @@ export function createPractitionerMarketActions() {
           },
           notes: [
             "시장 폭·팩터는 현재 S&P 500 구성종목 기준이라 지수에서 제외된 기업이 빠져 생존편향이 있습니다. 수익률은 배당 제외 가격수익률이며 거래비용·세금·공매도 비용을 반영하지 않았습니다.",
-            "팩터는 월말 특성으로 5분위를 만들고 다음 달 동일가중 수익률을 측정합니다. 특성은 형성 시점까지의 데이터만 사용합니다. 롱숏 누적 곡선은 월별 롱숏 수익률 차이를 복리로 연결한 표시입니다.",
+            "팩터는 월말 특성으로 5분위를 만들고 다음 달 동일가중 수익률을 측정합니다. 특성은 형성 시점까지의 데이터만 사용합니다. 롱숏 누적 곡선은 월별 롱숏 수익률 차이를 복리로 연결한 표시입니다. 롱숏 샤프는 무위험수익률을 차감하지 않습니다(롱숏 자체가 초과수익). 연율 수익률은 기하(복리) 연율입니다.",
             "맥클렐런 오실레이터는 비율조정 순상승종목수((상승−하락)/(상승+하락)×1000)의 19일−39일 지수이동평균 차이, 합산지수는 최근 약 560거래일 구간의 누적합이라 절대 수준보다 방향을 봅니다. TRIN은 (상승/하락 종목수)÷(상승/하락 거래량)입니다. 팩터는 완성된 월말까지만 사용하고 진행 중인 달의 부분 수익률은 제외합니다.",
             "상관행렬은 공통 거래일 일별 변화 기준입니다. 주가·VIX·환율·유가는 로그 변화(%), 금리·스프레드는 bp 변화입니다. ICE OAS 공개 범위가 약 3년이라 표본이 그 구간으로 제한됩니다.",
             "선도금리는 패러 수익률곡선에서 근사한 값으로, 제로금리곡선·기간프리미엄을 분리한 선도금리와 다릅니다. 손익분기 인플레이션에는 유동성·위험 프리미엄이 섞여 있습니다.",
             "물가 모멘텀 표의 열은 값=전년동월비, 다음 열=3개월 연율, 그다음 열=6개월 연율입니다. 샴 규칙은 수정된 최신 실업률로 계산해 실시간 발표 당시 값과 다를 수 있습니다.",
           ],
+        };
+          },
+        );
+        return {
+          ...snap.payload,
+          snapshot: { computedAt: snap.computedAt, fromCache: snap.fromCache, persisted: snap.persisted },
         };
       },
     }),

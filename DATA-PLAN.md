@@ -2,6 +2,14 @@
 
 ## 현재 상태 (2026-12-17 전수 점검 복구 — 아래 역사 기록보다 우선)
 
+- 메인 화면 자동 전환 현상 수정 (2026-12-25 지시): 아무것도 누르지 않았는데 메인에서 분석하기로 넘어가던 원인은 마지막 화면 복원이다. 셸이 대시보드 도착 뒤에야 마운트되고 그때부터 `getShellState`를 조회해(실측 4.6~10.1초 사례), 메인이 그려진 뒤 복원 화면으로 교체했으며 스크롤·읽기 중이어도 막지 않았다. 수정: ① `App`이 대시보드와 병렬로 `getShellState`를 프리페치하고 셸 초기 상태가 첫 표시 전에 복원을 결정한다. ② 해시·캐시가 없고 정본 조회가 아직인 경우에만 본문 영역을 최대 2초 복원 게이트로 잡아두고(마스트헤드·메뉴는 동작), 추측한 홈을 그렸다가 교체하지 않는다. ③ 이미 그려진 화면과 다른 정본이 늦게 도착하거나 사용자가 스크롤·터치·클릭·키 입력으로 관여한 뒤에는 화면을 교체하지 않고 복원을 미룬다 — 정본 포인터를 덮어쓰지 않아 다음 열기 때 첫 표시 전 복원이 다시 시도되고, 사용자의 다음 이동이 실제 선택으로 저장된다. ④ 셸 상태 저장을 직렬화해 오래된 저장이 새 저장 뒤에 도착해 낡은 화면을 되살리는 순서 역전을 막았다. 복원 기능·우선순위(해시 > 미저장 캐시 > 서버 정본 > 캐시)는 유지, 서버 액션·수집·데이터 변경 없음. 헬퍼는 `client/src/shell-restore.ts`로 분리(design.tsx 줄 수 예산), `scripts/check.mjs`에 재발 방지 검사를 추가했고 재발한 빌드 게이트 회귀(package.json 스크립트 소실·recharts 재유입 40개 항목)도 함께 복원해 게이트 97건 전건 통과.
+
+- 차트 표현 실무 기준 3단계 거시·비교 다듬기 (2026-12-25 지시): 거시 시계열에 NBER 경기침체 음영을 넣었다 — 저장된 FRED USREC(1=침체 월, 기존 수집·기존 `getIndicatorSeries` 액션 재사용, 신규 수집·출처 없음)에서 연속 구간을 만들어 지표 탐색(토글, USREC 자체 선택 시 제외)·지표 패널·역사 통계 차트에 FRED식으로 음영 처리하고, 사후 확정 정보임을 명시하며 판독값에도 침체 구간을 표시한다. 이중축 차트(베타·변동성, 맥클렐런·TRIN, 지표 겹치기, 단위 다른 지표 비교)는 축 눈금을 시리즈 색으로 맞추고 축 단위 제목과 오른쪽 축 0선(점선)을 그리며, 선의 겹침·교차가 동행의 증거가 아니라는 주의를 자동 병기하고 시리즈별 단위로 최신값·판독값을 표기한다. 비교 차트에는 기준선(지수화 100, RSI 30/70, 베타 1, 이동평균 위 비율 50%, TRIN 1, 상승/하락 1배 — 축 도메인에 포함)과 마지막 관측점 직접 라벨(넓은 화면에서만, 좁으면 범례가 같은 값 유지)을 붙였고, 범례 최신값은 차트 끝보다 오래된 시리즈에 관측일을 병기한다. 리베이스는 공통 기준일로 통일했다: 지표 탐색 지수화·지표 패널 기간 시작 대비 %·시장 상대수익률은 각 시리즈의 첫 관측이 아니라 공통 시작일 이후 첫 관측을 기준으로 삼고 그 이전 구간은 그리지 않으며 기준일을 명시한다(기존에는 시작일이 다른 시리즈끼리 다른 기간의 변화를 비교할 수 있었다). 업종 히트맵 색 척도는 당일 최대 변동 기준에서 고정 ±3%(포화 구간 명시, 타일 텍스트 대비 확보)로 바꿔 날짜 간 같은 농도가 같은 등락률을 뜻하게 했고, 상관행렬에도 고정 −1~+1 범례를 붙였다. 수익률곡선에는 10년−2년·10년−3개월 스프레드(bp, 최신/1개월 전/1년 전, 역전 표시)를 공통일 관측값으로 계산해 병기한다. 세로축이 0에서 시작하지 않는 차트는 그 사실을 자동 고지한다. 서버 액션·계산 정의·수집 변경 없음(표현 층만). 재발한 빌드 게이트 회귀(package.json 스크립트 소실·recharts 재유입)도 함께 복원했고 `scripts/check.mjs`에 3단계 검사를 추가했다.
+
+- 차트 표현 실무 기준 1단계 가격 차트 (2026-12-25 지시): 종목 가격 차트를 종가선에서 전용 `PriceChart`(`client/src/price-chart.tsx`)로 교체했다 — 캔들스틱+거래량 패널, 20/50/200일 이동평균(일봉 종가 단순평균, 기간 시작 전 워밍업 봉까지 포함해 계산), 거래일 축(주말·휴장 간격 없음), 선형/로그 축, 십자선·방향키 OHLC 판독값(시가·고가·저가·종가·등락·거래량·이동평균·제공처), 배당 D·분할 S 이벤트 마커, 저장된 Yahoo 조정종가 점선 오버레이(수집된 종목·기간만, 없으면 토글 비활성), 기간 선택(기업·시장 화면은 기존 기간 칩, 전체종목·상위500은 차트 내 1개월~전체). 긴 기간은 주봉/월봉 집계(시가=첫 거래일 시가·고가=최고·저가=최저·종가=마지막·거래량=합계)로 표시하고 집계임을 명시한다. 데이터는 신규 액션 `getPriceChart`(`server/src/price-chart.ts`)가 정본 일봉(price_history_canonical, Nasdaq 우선·Yahoo/finance 보완) OHLCV+표시 구간 이전 워밍업 260봉(inWindow=false)+조정종가+기업행동+구간 제공처 수를 반환하며, 배치 `getPricePanel` 응답은 무겁게 만들지 않았다. 캔들은 비조정 공표값(배당 제외)임을 차트에 명시하고, 시가·고가·저가가 없는 보완 봉은 종가 눈금으로만 그린다. 새 수집·출처 없음. 빌드 게이트 회귀(recharts 의존성·package 스크립트)도 함께 복원해 `scripts/check.mjs` 전 항목 통과 상태로 되돌렸다.
+
+- 차트 표현 실무 기준 2단계 프론티어·페이오프 (2026-12-25 지시): 고정 640 viewBox라 모바일에서 글자가 축소되고 눈금·격자가 없던 효율적 프론티어(`client/src/terminal.tsx`)와 만기 페이오프(`client/src/derivatives.tsx`)를 공용 XY 프레임 `XyPlot`(`client/src/xy-chart.tsx`)로 이관했다 — 실측 픽셀 폭 렌더링(글자 크기 일정), 양축 1/2/5 눈금·격자선, 단위 포함 축 제목, 0선 강조, 십자선·방향키/Home/End 판독값. 프론티어는 변동성 0(무위험 지점, DGS3MO)부터 축을 그려 자본배분선(무위험수익률에서 최대 샤프 지점을 지나는 직선; 제약 하에서는 접선이 아닐 수 있음을 명시)과 개별 종목 점(기대수익률·표본 변동성, 12종목 초과 시 티커 생략)을 함께 표시하고, 현재(마름모)·최소분산(원)·최대 샤프(별)·리스크 패리티(사각) 마커를 모양·색으로 구분해 범례에 변동성·수익률·샤프를 병기한다. 페이오프는 이익/손실 구간 음영과 곡선 색 분리, 행사가 점선·현재가 파선·손익분기점 마커와 값 라벨, 무제한 쪽 화살표, 판독값(만기 주가·현재가 대비 %·주당/계약당 손익)을 갖추고, 가로축은 현재가 50~160%와 모든 행사가를 포함해 넓힌 뒤 눈금 경계까지 곡선을 그린다(구간 밖 기울기 연장은 명시). 새 수집·서버 액션·계산 정의 변경 없음(기존 최적화 응답의 종목별 기대수익률·변동성·무위험수익률 재사용). 재발한 빌드 게이트 회귀(package.json 스크립트 소실·recharts 재유입)도 함께 복원했고 `scripts/check.mjs`에 공용 프레임 사용 검사를 추가했다.
+
 - 분석·계산 결과의 시장 영향 해석 (2026-12-19 지시): 모든 분석·계산 표면에 표시 수치 옆 시장 영향 해석을 붙였다(공통 `client/src/impact.tsx`). 원칙은 관측 사실(표시 수치)과 조건부 해석(할인율·이익 기대·위험 프리미엄·유동성/포지셔닝·신용·정책 기대 전달 경로), 반대 시나리오를 분리하고 "조건부 해석 · 예측 아님" 배지를 붙이는 것이다. 해석 문장은 옆에 표시된 저장 수치에서 결정적으로 생성하며(백분위·변화 방향·임계 구간), 값이 없으면 문장을 만들지 않는다. 적용 범위: 홈 GDP 기여도·물가, 시장 워크스테이션 기간 성과·업종 등락, 상위 500 등급별 분석·시장 폭·수익률 분포·섹터, 전체종목 분류는 등급 해석으로 포함, 장기 지표 탐색(지표별 행 해석), 역사적 국면 비교, 관계 탐색(상관+전달 경로), 기업 가격·재무 비율·연간 추세, 분석 도구 전 탭(스크리너 결과 집합·차트 비교·포트폴리오·수익률 곡선/신용 행별·종목 실무분석 위험/기술/재무 45종 행별/컴프스/특성/스트레스/실적/계산기 3종·시장 실무분석 폭/팩터/상관/금리·신용·거시 표 행별/테일러), 경제·리스크 분석 패널(GDP·소득소비·물가·금리 분해·신용·유동성), 역사 통계, 연구 영역 판단·국면 비교·시장 간 상호작용·이벤트 스터디, 실적 캘린더, 섹터 수익률 표, 알림 등급별 시장 폭, ALFRED 수정치 이력, 법안 입법 단계 분포, 기관 연구 과제 결과·전망 원장 평가. AI 품질 벤치마크·실험 기록 같은 메타 연구 결과에는 시장 전망을 강제하지 않는다. 새 데이터 수집·서버 액션·계산 정의 변경 없음(클라이언트 해석 층만 추가).
 
 - 목록·일봉 로딩 최적화 (2026-12-18 지시): 데이터가 쌓일수록 느려지는 경로를 실측 구조 기준으로 제거했다. ① 기업 목록·재무 커버리지(`loadFinancialCoverage`)와 재무 수집 배치(`collectFinancialsBatch`)가 매번 수백만 행 `company_financials`를 GROUP BY 하던 것을, 수집 시점에 종목별 `financial_fact_count`/`financial_latest_filed` 메타데이터를 그 종목의 저장 사실로 스탬프하는 방식으로 교체(0022 마이그레이션이 기존 값을 사실 테이블에서 동기화). ② 일봉 차트 패널(`getPricePanel`)은 요청 기간+기준봉만 날짜·종가 열로 종목 병렬 조회(기존: 종목별 10년 전체 순차·전 열). ③ `price_history` 커버링 인덱스(symbol,date,close,volume,high,low)와 universe_members 활성/상장·종류·시총 복합 인덱스 추가. ④ 전체종목·상위500 목록 저장을 200행 다중행 upsert로 교체(약 7,400문장→약 37문장), 수집 청크 끝의 전 행 재조회·등급 재계산의 전 행 로딩을 SQL 집계·대상 종목 조회로 교체, 목록/스크리너/실무분석 조회는 필요 열만 투영. ⑤ Nasdaq 일봉 무응답 시간 초과 20초→12초(서킷 브레이커 조기 작동); 요청 속도(4레인·300ms)는 Nasdaq 차단 전례 때문에 올리지 않음. ⑥ 화면: 전체종목 검색 300ms 디바운스+이전 페이지 유지, 목록·차트·스크리너·실무분석 5분 캐시. ⑦ 전체종목 자동 수집 간격 1시간→30분(회당 예산 420초·요청 속도는 동일, 유휴 시간만 축소; ETA 가정 시간당 240종목으로 갱신). 수집 범위·등급 기준·표시 값의 정의는 바꾸지 않았고, 사전계산 스냅샷(4-3)은 남은 과제로 OPT 화면에 명시했다.
@@ -302,3 +310,992 @@
 - **구조적 원인**: mode=all이 매시간 전체종목 목록(스크리너 약 7,400행)을 무조건 재다운로드했고, 목록 실패가 예외로 전파돼 뒤의 발행주식수·일봉·재무 단계가 전혀 실행되지 않았다. 상위 500 refreshUniverse도 시가총액을 "보완 정보"라면서 스크리너 실패 시 전체가 실패했다. 일봉 수집은 8레인×100ms 간격(초당 약 5~8건)으로 차단 유발 가능성이 있었고, 종목당 최악 184초(60초×3회)라 무응답 시 청크가 수십 분씩 매달렸다.
 - **수정**: ① mode=all 목록 갱신은 20시간 이상 지난 경우에만(마감 수집과 동일 게이트), 목록 실패 시 기존 목록 유지하고 일봉·재무 수집 계속(명시적 mode=list는 실패를 그대로 보고). 상위 500 목록 갱신 실패도 기존 구성종목 일봉 수집을 막지 않음. ② 스크리너 시간 초과 45초·재시도 1회(최악 약 91초), 상위 500 경로는 스크리너 실패를 비치명적으로 처리해 기존 시가총액 유지. ③ 일봉 종목당 20초·재시도 1회(최악 약 41초), 연속 시간 초과 6회 시 회로 차단으로 청크 조기 중단(남은 종목은 다음 수집에서 재개, 차단 IP를 계속 두드리지 않음). ④ 동시성 8→4레인, 간격 100→300ms(초당 약 3~5건)로 낮춤. 추적 24종목도 4레인 병렬. ⑤ 제공처 상태는 실제 데이터 흐름 기준: 목록만 실패하고 일봉·재무가 저장되면 실패로 표시하지 않음.
 - **남은 한계**: Nasdaq 차단이 풀리기 전까지 Nasdaq 일봉·스크리너는 수집되지 않으며, 그 동안 일봉은 마지막 저장본(12월 16일) 기준으로 표시된다. 차단 해제 후 시간당 수집이 등급 순 소급을 자동 재개한다. 정기 작업 주기·범위 변경은 없다.
+
+### company_financials 정규화 마이그레이션 (2026-12-21, 설계 v2)
+- **설계 문서**: `~/workspace/goals/financial-monitor/files/2026-12-21-normalization-migration-design.md` (v2). 사전 측정(표본 9,979행): 반복 텍스트 평균 215.9바이트/행, 전체 추정 2.93GB. 컬럼별 평균 source_url 96.5, concept_label 36.1, concept 26.8, accession 20, label_ko 18.2바이트.
+- **새 스키마** (마이그레이션 0023): `concept_dict(id, taxonomy, concept, concept_label, label_ko)` — 유일 키는 (taxonomy, concept, concept_label)이고 label_ko는 같은 키에서 충돌할 때 별도 행으로 분리하기 위해서만 유일 인덱스에 포함한다. `filing_dict(id, accession, form, filed, source_url)` — ticker를 넣지 않고 본 테이블에 유지한다(같은 accession이 여러 ticker에 붙을 수 있고 source_url에 CIK가 들어가 accession 단독으로는 유일하지 않으므로 전체 튜플이 키). `unit_dict(id, unit)`. 본 테이블은 id·ticker·concept_id·unit_id·period_end·period_start·period_start_key·fiscal_year·fiscal_period·filing_id·value·frame·fetched_at. `period_start_key`는 COALESCE(period_start, '')인 비NULL 형태로, 유일 인덱스가 NULL을 서로 다른 값으로 취급하기 때문에 필요하다는 것을 코드(0010·schema 주석)에서 확인하고 유지한다.
+- **인덱스**: 본 테이블은 dedupe 유일 인덱스 (ticker, concept_id, unit_id, period_start_key, period_end, filing_id) 하나만 둔다. 설계의 (ticker, concept_id, period_end)는 이 인덱스의 접두로 커버되고, (filing_id) 단독 조회는 없어 filing_id 인덱스는 절감 목표를 위해 생략했다(필요해지면 추가 가능). 사전 테이블은 각 유일 인덱스만 둔다.
+- **실행 방식**: 빌드(180초 상한)와 분리해 런타임 청크로 실행한다. `runFinancialsNormalization(maxSeconds)` 액션이 티커 단위로 사전 채우기+복사(id 보존, 재실행 시 id 기준 조정)를 하고, 상태 기계(`financials_normalization_state`: copy→verify→delta→finalize, 커서·리스·검증 증거 저장)가 중단 후 이어받는다. 제출 직후 post_submit 1회 + `fm-financials-normalization` 5분 간격 정기 청크가 완료까지 이어받으며, 완료 후에는 상태 행만 읽는 무동작이다(완료 확인 후 정기 작업 제거 필요).
+- **수집 일시정지/재개**: 상태가 running인 동안 SEC 정기 작업(runSecJob)·전체종목 수집(collectFullUniverse)·재무 수집 진입점(collectForCompanies/collectFinancialsBatch)이 실패로 세지 않고 깨끗이 건너뛴다. 실패 카운터·자동 일시정지 상태는 건드리지 않으므로 완료 시 마이그레이션 전 상태 그대로 재개된다. 전후 SEC 작업 상태는 검증 증거(detail_json)에 기록한다.
+- **전환 방식**: 교체 전에는 기존 테이블, 교체 후에는 사전 조인으로 읽고 쓰는 이중 모드(`financials-store.ts`의 loadFacts/insertFacts/countAndLatestFiled)가 상태 행 하나로 일괄 전환된다. 교체는 검증 통과 후 이름 변경(old→company_financials_old, v2→company_financials)으로 하며, 중간 중단 시에도 재진입 가능한 멱등 절차다.
+- **호환 뷰**: `company_financials_compat`가 기존 19개 컬럼을 재현한다(교체 전에는 기존 테이블, 교체 후에는 조인). 사용처 전수 확인 결과: 활성 조회·쓰기 경로는 전부 financials-store로 이동했고, 동결 연구 레이어(research·institute)는 건드리지 않았으며 ticker·행 수만 읽어 양쪽 스키마에서 동작한다. 뷰를 직접 읽는 코드는 없고, 점진 전환·외부 확인용으로 제공한다.
+- **검증 기준**: 행 수·티커 수 일치, 전 티커 행 수 대조(불일치 시 delta 재복사 최대 3회), ESS/UDR/MCD/NEE/AAPL 행 수·합계·절대합계 동일성(게이트 입력 동일성), label_ko 충돌 그룹·accession 다중 튜플 그룹 실측, 스크리너 격리 83·주의 42(2026-12-19 기준) 대조, DB 페이지 수·파일 크기 실측.
+- **미결정 유지**: `company_financials_old` 삭제와 VACUUM(실제 파일 축소 단계)은 검증 결과 보고 후 사용자 확인을 받아 별도로 진행한다. 임의로 삭제하지 않는다. price_history 정규화와 Drive 냉동 백업은 이번 범위에 포함하지 않는다.
+
+### P0/P1 디테일 로드맵 (2026-12-21)
+- **소스 실측 (이 실행 환경)**: Yahoo chart(`https://query1.finance.yahoo.com/v8/finance/chart/AAPL?range=5y&interval=1d&events=div%2Csplit`)는 OHLCV·adjclose·배당/분할 이벤트를 반환(AAPL·SPY 확인). SEC 전종목 최신 공시 Atom(`https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=&company=&dateb=&owner=include&count=100&output=atom`)은 선언 User-Agent로 동작. Treasury FiscalData 입찰 결과(`https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/od/auctions_query`)는 공식 필드(high_yield/high_discnt_rate/bid_to_cover_ratio/간접·직접·딜러 낙찰) 확인. Stooq는 봇 차단, Nasdaq 배당 캘린더·공개 옵션체인·CME 연방기금 선물은 시간 초과. Finnhub 본격 추정치·목표주가는 유료, Nasdaq 공식 옵션체인은 유료 Cloud Data Service 계정 필요.
+- **조정종가·총수익**: Yahoo 조정종가를 `adjusted_prices`(source=yahoo-chart)에 Nasdaq 종가와 분리 저장하고 배당·분할을 `corporate_actions`에 저장한다. 총수익률은 조정종가가 수집된 종목·기간에서만 계산하며 합성하지 않는다. 일봉은 빈 날짜만 채우는 gap-fill(source=yahoo)이라 Nasdaq 일봉을 덮어쓰지 않으며, Nasdaq 수집 실패 종목은 Yahoo → finance 채널 순으로 대체한다.
+- **SEC 스트림·half-open**: 전종목 공시 스트림은 기존 SEC 정기 작업에 실어 수집한다(새 cron 없음). 자동 일시정지는 백오프 만료 후 half-open 재시도 1회를 자동 허용하고 성공 시 해제, 실패 시 재백오프한다.
+- **잡 SLA·stale 배지**: 작업별 신선도 SLA(마지막 성공 경과/예산)를 알림과 운영 화면에 숫자로 표시한다. 보고 기준일 뿐 수집 주기·게이트는 바꾸지 않는다.
+- **격리 검토 큐**: 스크리너 게이트(격리 83·주의 42, 2026-12-21 동기화 실측)를 `quarantine_reviews`에 동기화하고 사람의 처분만 기록한다. 검토로 게이트를 해제하지 않으며 격리값은 계속 집계·순위·필터에서 제외된다.
+- **포트폴리오 원장**: 사용자 거래 원장(`portfolio_transactions`)에서 보유·현금·손익을 파생하고 FRED DEXKOUS로 원화 환산한다. 목표 비중 대비 리밸런싱 목록과 최적화 회전율·섹터 상한 제약을 제공한다.
+- **정책·유동성 상한**: 선물 내재 정책경로는 CME 선물에 닿지 못해 만들지 않는다. 국채-정책금리 스프레드를 대리 지표로 명시하고, 입찰 테일은 발행 전 수익률이 공식 데이터에 없어 계산하지 않는다. 서프라이즈는 저장된 Finnhub EPS 예상 대비 실제치만 쓰며 표본 부족 시 z점수를 만들지 않는다.
+- **컨센서스·옵션 상한**: 무료 실적 일정에 저장된 EPS·매출 예상/실제만 `consensus_snapshots`로 정규화한다. 선행 P/E는 분기 예상×4 근사로 명시한다. 옵션체인은 검증된 무료 공식 소스가 없어 빈 상태와 입력 기반 계산기로 제한한다.
+- **국채 입찰 소스 정정 (2026-12-21 후속)**: FiscalData auctions 데이터셋은 최신 record_date 2026-10-30·최신 입찰 2026-10-22에서 멈추고 최근 행 결과 필드가 null이라 단독 소스로 부적합함을 실측했다. 최근 결과는 공식 TreasuryDirect `https://www.treasurydirect.gov/TA_WS/securities/auctioned?format=json&days=180`(최신 2026-12-17, highYield/highRate·bidToCoverRatio populated)에서 수집하고 FiscalData는 과거 백필로 병합한다. null 결과는 저장된 값을 덮지 않는다(COALESCE). 빌은 highRate=할인율, investmentRate=쿠폰환산 수익률로 매핑한다.
+- **SEC 잡 성공 판정 (2026-12-21 후속)**: 재무 배치의 부분 실패(정규화 불가 기업 반복 재시도)가 잡 전체를 실패로 만들어 half-open probe마다 자동 일시정지를 재장전했다(실행 1018: 공시·스트림 100건 성공, 재무 3건 실패로 failed). 이제 공시 실패 또는 재무 배치 예외일 때만 잡이 실패하고, 스트림은 재무 배치보다 먼저 수집한다. bootstrap에도 SEC 스트림 단계를 넣어 제출 직후 적재를 보장하고, bootstrap 실행은 operation_runs(job_key=bootstrap)에 기록한다.
+- **컨센서스 정리 (2026-12-21 후속)**: 예상·실제가 모두 없는 빈 행은 저장하지 않고 기존 빈 행·중복 행을 동기화 시 삭제한다. 매출 예상 0은 Finnhub의 무추정 placeholder로 보고 null 처리한다.
+
+## Free official data expansion (2026-12-21)
+
+All probed with real calls from this environment before wiring; official
+free sources only, no keys, no unofficial mirrors.
+
+- FINRA short interest: https://cdn.finra.org/equity/otcmarket/biweekly/shrt20261130.csv (200, pipe-delimited, daysToCoverQuantity) and Reg SHO daily short volume https://cdn.finra.org/equity/regsho/daily/CNMSshvol20261218.txt (200). Settlement dates are the 15th/month-end rolled back to a business day; unpublished dates return S3 403 and are skipped.
+- SEC EDGAR: https://data.sec.gov/submissions/CIK0000320193.json (Form 4 in issuer recent filings), ownership XML under https://www.sec.gov/Archives/edgar/data/..., 13F-HR information tables. 20 manager CIKs verified by name + 13F presence (Berkshire 1067983, Vanguard 102909, BlackRock 2012383, State Street 93751, FMR 315066, JPMorgan 19617, Goldman 886982, Morgan Stanley 895421, Bridgewater 1350694, Renaissance 1037389, Citadel 1423053, Millennium 1273087, Point72 1603466, D.E. Shaw 1009207, Two Sigma 1179392, ARK 1697748, Capital Research 1422848, T. Rowe 80255, Wellington 902219, Geode 1214717).
+- CFTC COT: https://publicreporting.cftc.gov/resource/6dca-aqww.json (legacy futures-only) and https://publicreporting.cftc.gov/resource/72hh-3qpy.json (disaggregated, managed money), Socrata API, no key.
+- CBOE VIX term structure: https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv plus VIX9D/VIX3M/VIX6M/VIX1Y (200). CBOE delayed option chains https://cdn.cboe.com/api/global/delayed_quotes/options/SPY.json returned Cloudflare 403 — not collected, limit stated in UI.
+- EIA natural gas: https://ir.eia.gov/ngs/wngsr.json (200). EIA petroleum weekly files (eia.gov) returned Akamai 403 and the EIA API needs a key, so crude/SPR/gasoline/distillate stocks ride the existing FRED channel as EIA series WCESTUS1/WCSSTUS1/WGTSTUS1/WDISTUS1 added to the catalog.
+- NY Fed: https://markets.newyorkfed.org/api/rates/secured/sofr/last/5.json (also tgcr/bgcr, unsecured effr/obfr) and https://markets.newyorkfed.org/api/soma/summary.json (200, no key).
+- House PTR: https://disclosures-clerk.house.gov/public_disc/financial-pdfs/2026FD.zip (200, TSV index inside; FilingType P = PTR, 524 filings in 2026). Transaction detail is inside PDFs — index + PDF link only; Senate eFD has no machine-readable bulk surface here.
+- Cadence: per-source gates in collectFreeData (daily sources 20h, 13F/congress 6d, short-interest checked daily but published biweekly); daily artifact-action schedule + weekly job + manual refresh. Stale badges use each source's publication budget.
+
+### 13F fill + gate fix (2026-12-22)
+
+- Defect found in the first daily run: every source was gate-skipped (20h gate vs the previous evening's bootstrap run), and 13F processed only 2 managers per run behind a 6-day gate, so filling 20 managers would have taken ~60 days; partial work also started the gate. Fix: the gate is now a uniform 6-hour overlap-dedupe window (never blocks the next daily run), collectors return complete/partial, and only complete runs write the gate timestamp. 13F checks every manager each run (4 parallel) and downloads only new accessions; amendments replace the same period's rows. Explicit subset runs get an 8-minute budget so one call can fill the list.
+- Vanguard split its 13F reporting in 2026: Vanguard Group Inc (102909) files 13F-NT (latest stored HR was 2025-12-31) and five subsidiaries file 13F-HR. Tracked instead (24 managers total): Vanguard Capital Management 2100119, Vanguard Portfolio Management 2100121, Vanguard Global Advisers 1811242, Vanguard Asset Management 1680208, Vanguard Fiduciary Trust Co 933478. Sources: https://www.sec.gov/Archives/edgar/data/2100119/000210011926001527/0002100119-26-001527-index.htm and https://SEC-API.io/insights/us-investment-managers-ranked-by-13f-value-growth-from-q3-2021-q3-2016-and-q3-2026-northwestern-mutual-wealth-101x-vanguard-6-802bn-sec-filing-analysis ; each CIK then verified against SEC submissions in the sandbox run (all five stored 2026-09-30, 24/24 managers current). Rows under the old 102909 CIK remain as history, excluded from current-manager/holder views by a tracked-CIK filter.
+- Sandbox verification 2026-12-22: one explicit 13F call filled the 16 missing managers (173,195 rows), a second filled the five Vanguard filers (17,438 rows); a full gated run then collected the other 8 sources (incl. congress, previously 6-day gated) and an immediate rerun gate-skipped all 9. Production fill runs once via post-submit collectFreeData only=["13f"].
+
+### P0-4 출처·이력을 지우는 유니크 키 수정 (2026-12-23)
+- **계획**: `~/workspace/goals/financial-monitor/files/2026-12-23-structure-remediation-plan.md` P0-4. 마이그레이션 0027, 기존 행 전량 보존(인덱스 교체 + soma 테이블 재구축 시 행 복사).
+- **price_history**: 유니크 키 (symbol, date) → (symbol, date, source). Nasdaq 공식 일봉은 자기 출처 행을 upsert하고, Yahoo/finance gap-fill은 다른 출처가 이미 덮은 날짜에는 쓰지 않는다(병렬 복사본 방지). 나중에 Nasdaq 일봉이 도착하면 gap-fill 행 옆에 공존하며, 조회는 `price_history_canonical` 뷰가 출처 우선순위(nasdaq > yahoo > finance > 기타, 동순위 최신 fetched_at)로 날짜당 1행을 고른다. 모든 가격 값 조회(대시보드·등급·스크리너·터미널·실무자·차트·동결 연구층 포함)를 뷰로 전환했고, 원본 테이블은 쓰기·gap-fill 출처 확인·저장 행 수 집계·버전 토큰 지문만 읽는다(정적 검사로 강제). 종목 차트 출처 표기는 실제 출처별 거래일 수로 표시한다.
+- **consensus_snapshots**: as_of를 키에 포함해 개정 이력 보존. 동기화는 값이 바뀐 경우에만 새 개정 스냅샷을 쓰고(변경 없음은 쓰지 않음), incoming null은 알려진 값을 지우지 않는다. 화면은 보고서별 최신 개정본 + 기준시점·개정 횟수를 표시하고, 종목 필터 시 개정 이력을 보여준다. 서프라이즈 계산도 최신 개정본만 쓴다.
+- **option_chain_snapshots**: fetched_at을 키에 포함해 스냅샷 누적 보존(현재 0행, 무료 공식 소스 없음은 기존 한계 그대로).
+- **무료 공식 데이터**: short_interest·short_volume_daily·cot_positions·vix_term_structure·energy_inventories·nyfed_rates·soma_holdings(PK 재구축) 모두 source를 유니크 키에 포함. 각 테이블의 공식 수집기는 여전히 하나뿐이며, 읽기 경로는 자연키 중복 제거를 적용해 두 번째 출처가 생겨도 시리즈가 이중으로 세어지지 않는다.
+- **의도적으로 바꾸지 않은 키**: treasury_auctions는 FiscalData 이력과 TreasuryDirect 최근 결과를 필드 병합하는 단일 레코드라 출처 분리 시 레코드가 조각난다(둘 다 공식 재무부 표면, null은 덮지 않음). news_ticker_tags는 수동 태그가 자동 태그를 승격하고 삭제가 실제로 지워져야 해서 (event, ticker) 단일 키가 맞다. indicator_observations는 series_pk에 제공처가 포함되고 개정은 indicator_vintages가 보존한다. quotes·universe 등급의 최신본 덮어쓰기는 P2-2 시점 이력 범위다.
+
+## P1-1 액션 분류와 고위험 액션 보호 (2026-12-23)
+
+- 공개 액션 전체(128개)를 읽기 48 · 쓰기 19 · 수집 19 · 주입 11 ·
+  연구(동결) 31으로 분류해 `server/src/action-catalog.ts`에 기록했다.
+  `scripts/check.mjs`가 defineAction과 분류표의 일치를 빌드 게이트에서
+  강제하므로 새 액션이 분류 없이 평면에 합류할 수 없다. 운영 화면
+  (출처·설정 > 자동 갱신 운영 모니터링)에 분류표와 고위험 목록을
+  표시한다(`getActionCatalog`).
+- 파괴적 삭제 3종(removeWatch, deletePortfolioTransaction,
+  deleteChartAnnotation)은 `confirm=true` 없이는 실행되지 않고,
+  화면에서는 2단계 확인(삭제 → 삭제 확정)을 거친다. 선택적
+  `idempotencyKey`를 주면 재시도가 첫 결과를 duplicate 표시와 함께
+  재생한다.
+- 고비용 수집 7종(refreshAllData, collectFullUniverse, collectTop500,
+  collectFinancialsBatch, collectFreeData, bootstrapRoadmapData,
+  runBackfill)은 선택적 멱등성 키를 받는다. 키 없는 기존 호출(예약
+  작업)은 그대로 동작하고, 청크 반복 호출은 청크마다 새 키를 써서
+  이어받기가 중복으로 거부되지 않는다. 기존 리스·게이트·재개
+  구조는 유지된다.
+- base64 주입 6종(ingestConnectorData, ingestFinnhubData,
+  ingestCongressData, ingestVintages, ingestReleaseCalendar,
+  ingestCoverageAudit)은 `payloadSha256`(디코딩된 파일 바이트의
+  SHA-256)을 검증하고, 멱등성 키가 있으면 중복 실행을 거부한다.
+  키가 없어도 동일 파일은 30분 안에 다시 주입되지 않는다(재시도·
+  이중 트리거 방지). 같은 키를 다른 내용으로 재사용하면 거부한다.
+  에이전트 수집 지시에 체크섬·키 사용법을 넣었다.
+- 멱등성 기록은 `idempotency_records`(마이그레이션 0028)에 키·액션·
+  내용 해시·결과 JSON으로 남고 30일 뒤 정리된다. 성공한 결과만
+  기록하므로 실패한 시도는 같은 키로 재시도할 수 있다.
+- 구조화 주입(ingestNews 등)은 base64 채널이 아니며 자연키 upsert로
+  중복을 흡수하므로 체크섬 대상이 아니다. 연구층 액션은 동결 상태로
+  수동 전용임을 분류표에 명시했다.
+
+## P1-2 FK·CHECK 단계 적용 (2026-12-23)
+
+- 먼저 `getIntegrityAudit`로 오염을 집계했다(검사 72건). 고아는
+  coverage_audit 2,988건(감사 키 공간이 indicator_series보다 넓어
+  설계상 고아)과 empirical_cells.problem_id 34건(동결 실험 기록)
+  뿐이었고, 나머지 FK 후보 14건은 고아 0이었다. 사전 테이블
+  (concept/filing/unit dict) 중복 키도 0이었다.
+- 집계에서 발견한 오염: insider_transactions의 acquired_disposed와
+  direct_indirect에 Form 4 `<value>A</value>` XML 원문이 그대로
+  저장돼 있었다(293행). 파서를 고쳐 코드값만 추출·검증하게 하고,
+  마이그레이션 복사 과정에서 기존 행을 'A'/'D'/'I'로 정리했다.
+- 마이그레이션 0029: 부모 테이블부터 40개 테이블을 재구축해 FK
+  14건(뉴스 자식 5종 CASCADE, 지표 관측·빈티지 RESTRICT, 연구·
+  벤치마크·실험 관계), 열거형·범위 CHECK 55건, 사전 유니크
+  인덱스 3건을 적용했다. 허용 집합은 주석이 아니라 실측 distinct
+  값과 코드가 쓰는 값으로 확정했다(예: 지표 category 21종,
+  calendar source에 fedreg·finnhub, benchmark protocol v3.0).
+- 보류(사유와 건수는 운영 화면 무결성 섹션에 표시): coverage_audit
+  FK, empirical_cells.problem_id FK, filings.ticker(보안 마스터
+  P2-2), company_financials 사전 id FK(1,355만 행 재구축 단계
+  분리), price_history.source CHECK(수백만 행 재구축 단계 분리),
+  다형·소프트 참조.
+- 스키마 정의(schema.ts)에도 references/check/유니크 인덱스를
+  반영했고, 정적 검사가 레지스트리와 마이그레이션의 동행을 강제한다.
+
+## P1-3 페이지네이션과 재계산 스냅샷 캐시 (2026-12-24)
+
+- getScreener: 섹터·등급·비율 조건, 정렬, limit/offset을 서버로
+  이동했다(기본 100행, totalFiltered로 전체 결과 수 보고). 격리값이
+  비율 필터에서 제외되고 비율 순위를 가라앉는 규칙은 기존 클라이언트
+  로직 그대로 서버에서 재현했고, 결과 집합 영향 패널용 집계
+  (filteredStats)는 페이지가 아니라 전체 필터 집합 기준이다.
+  화면에는 이전/다음 페이지 이동이 생겼다(기존에는 상위 100개만 표시).
+- getFinancialCoverage: 검색어와 limit/offset을 서버 SQL로 이동했다.
+  기업 화면은 30행, 명령줄 자동완성은 50행만 받는다(기존에는 전체
+  상장 보통주·ADR 약 5,600행 전량 다운로드). symbol 파라미터로 열린
+  기업의 멤버 행만 따로 받는다. 요약 카운트는 페이지와 무관하게
+  전체 범위 기준이며, 수집 경로의 loadFinancialCoverage는 그대로다.
+- getFullUniverse: 응답은 이미 페이지였지만 요약·필터·정렬을 위해
+  전체 멤버 행(약 7,400행)을 매번 메모리에 올렸다. 요약 집계, 등급·
+  섹터·거래소 분포, 당일 등락 게이트 카운트(격리/주의 판정을 SQL로
+  재현), 필터·정렬·페이지를 전부 SQL로 옮겼다.
+- 재계산 스냅샷 캐시(마이그레이션 0030 analysis_snapshots): 입력이
+  수집 시점에만 바뀌는 스크리너 전종목 지표와 시장 실무분석
+  (breadth/factor/상관/금리·신용·물가) 계산 결과를 입력 지문과 함께
+  저장한다. 지문은 읽는 테이블들의 집계(행수·최대 시각·반올림 합)와
+  최신 operation_runs를 포함해 어떤 기록된 수집이든 지문을 움직이고,
+  벽시계 의존 구간(내부자 90일, 게이트 기준일)은 UTC 날짜 버킷으로
+  하루 한 번 재계산을 보장한다. 화면에는 계산 기준시점과 캐시 사용
+  여부를 표기한다. 캐시는 파생 데이터라 지워도 안전하다.
+- 정적 검사(check.mjs)가 페이지네이션·캐시 존재와 클라이언트의
+  전량 조회 회귀를 빌드 게이트에서 막는다.
+
+## P1-4 URL 해시 라우팅과 상태 정본 결정 (2026-12-24)
+
+- 정본 결정: 사용자 상태의 정본은 서버다. 셸 상태(마지막 화면·종목·
+  지표·시장 심볼·분석 도구 탭·보고서)는 settings의 shell_state_v1
+  (getShellState/saveShellState)에 저장하고, 워크스페이스 레이아웃과
+  터미널 프리셋·보유 종목도 기존대로 서버가 정본이다.
+  localStorage의 fm-workspace는 서버 버전과 pending 플래그를 단
+  즉시 표시용 캐시로 강등됐다. 명령줄 최근 명령(fm-recent-commands)은
+  사용자 데이터가 아닌 기기 편의 기록이라 기기 로컬로 남긴다.
+- 해시 라우팅(client/src/routing.ts): #/companies/NVDA,
+  #/indicators/fred:DGS10, #/markets/SPY, #/terminal/portfolio,
+  #/reports/macro 등 화면·종목·지표·탭·보고서 딥링크를 지원한다.
+  이동은 해시를 push해 뒤로가기·앞으로가기가 방문한 화면을 오가고,
+  화면 내 선택 변경은 replace로 해시만 갱신한다(히스토리 오염 없음).
+  로드 우선순위는 해시 딥링크 > pending 캐시(미저장 마지막 이동) >
+  서버 정본(버전이 캐시 이상일 때) > 캐시다. 딥링크로 연 화면은
+  새 정본으로 저장되고, 서버에 정본이 없으면 기존 캐시가 한 번
+  마이그레이션된다. 잘못된 해시는 화면을 추측하지 않고 정본으로
+  돌아간다. 복구(오류 경계)는 캐시와 해시를 함께 지워 충돌 화면으로
+  되돌아가는 루프를 막고, 셸이 홈을 정본으로 다시 저장한다.
+- 버전 필드: 터미널 상태와 워크스페이스 레이아웃의 전체 교체
+  저장에 version/baseVersion을 추가했다. 조회가 버전을 돌려주고,
+  저장은 편집 기준 버전을 제시해야 하며 오래된 기준이면 거부하고
+  클라이언트가 최신 상태를 다시 불러온다(다른 탭의 저장을 조용히
+  덮지 않음). P1-4 이전 저장본은 버전 0으로 읽히고, baseVersion
+  생략(null)은 기존 무조건 교체를 유지한다. 셸 상태는 포인터라
+  마지막 이동 우선이며 버전은 캐시 신선도 판정용 단조 카운터다.
+- 검증: scripts/routing-check.ts(전 화면 왕복·딥링크·오류 해시·
+  구 캐시 형식)가 빌드 게이트에 들어갔고, check.mjs가 해시 리스너·
+  정본 액션·baseVersion·캐시 쓰기 중앙화를 강제한다.
+
+## P2-1 거대 파일 분할과 카탈로그 데이터화 (2026-12-24)
+
+- 카탈로그 데이터 모듈: 지표 시리즈(`server/src/catalog/series.ts` —
+  ProviderId·PROVIDER_META·SERIES_CATALOG·메타·도메인 분류), 시장
+  인스트루먼트(`catalog/instruments.ts`), 발표·빈티지 캘린더
+  (`catalog/calendar.ts`), 13F 매니저(`catalog/managers13f.ts`)를
+  수집 코드에서 분리했다. 지표·매니저·일정 추가는 해당 데이터 파일
+  편집만으로 되고 수집기 코드 변경이 필요 없다. 기존 호출 경로는
+  providers.ts 재내보내기로 유지해 동작·값은 동일하다.
+- 화면 분할: design.tsx(4,701줄)에서 시장 화면
+  (`client/src/design-markets.tsx`), 지표·국면 화면
+  (`design-indicators.tsx`), 공용 헬퍼(`design-shared.tsx`)를 분리해
+  design.tsx는 셸·홈·관계·정치·기업·보고서·일정 중심으로 줄었다.
+- 서버 분할: actions.ts에서 대시보드 스키마·저장 행 로더
+  (`server/src/dashboard-data.ts`)와 NYSE/KST 시장 캘린더 순수 로직
+  (`server/src/market-calendar.ts`, easternToUtcIso 포함)을 분리했다.
+- 검증: 클라이언트·서버 타입체크, 정적 검사에 P2-1 게이트 추가
+  (카탈로그 재인라인 금지, 13F CIK·인스트루먼트 키 유일성).
+  데이터·수집 주기·화면 디자인·계산 정의 변경 없음. 남은 거대
+  파일(actions/providers/agent/history/research 등)의 추가 분할은
+  계획대로 한 파일씩 별도 단계에서 진행한다.
+
+## 회귀 수정 묶음 (2026-12-24)
+
+P0~P2-1 진행 점검에서 발견된 회귀·미검증을 P2-2 전에 수정했다.
+
+- **빌드 게이트 회귀**: P0-1에서 제거했다고 보고된 recharts가
+  package.json·bun.lock에 다시 들어 있었고, formula-check는 패키지
+  스크립트로 등록돼 있지 않았으며, 서버 빌드(`build:server`)는
+  게이트를 거치지 않았다. recharts와 그 전용 의존 트리(d3·victory
+  등 40개 항목)를 package.json·bun.lock에서 제거했고(소스 import는
+  원래 없음, 자체 SVG 차트 사용), check/formula-check/routing-check/
+  test/build:gate 스크립트를 등록했다. `build`는 게이트를 한 번
+  실행한 뒤 서버·클라이언트를 번들하고, `build:server` 단독 실행도
+  게이트를 먼저 거치며, `client/build.mjs` 직접 실행도 게이트를
+  실행한다(부모 빌드가 이미 실행한 경우만 FM_SKIP_BUILD_GATE로
+  중복을 피한다). 정적 검사가 recharts 재등장·스크립트 등록·진입점
+  게이트 연결을 강제하므로 같은 회귀는 빌드 실패로 드러난다.
+- **실제 저장소 미검증**: 스냅샷 캐시(analysis_snapshots 0행)와
+  서버 정본 셸 상태(shell_state_v1 없음)가 샌드박스 검증만으로
+  완료 보고된 상태였다. 스냅샷 저장 실패를 조용히 삼키던 경로를
+  `persisted` 플래그로 화면(스크리너·시장 실무분석)과 액션 응답에
+  드러냈고, 운영 화면에 실제 저장 행을 읽는 "저장 상태 검증"
+  섹션(스냅샷별 저장 여부·계산 시각·크기·현재 입력 일치 여부,
+  서버 정본 존재·버전)을 추가했다. `warmAnalysisSnapshots` 액션이
+  두 캐시 계산을 한 번 실행해 실제 저장소에 채우고(제출 후 1회
+  실행 선언), 운영 화면 버튼으로도 다시 채울 수 있다. 셸 상태는
+  합성 기본값으로 만들지 않는다 — 기본값이 기존 localStorage
+  캐시의 1회 마이그레이션을 이겨 버리기 때문이다. 첫 실제 이동
+  저장이 정본을 만들고, 저장 실패는 세션당 한 번 화면에 알린다.
+- **정리 미지속**: 감사 캡처 11개(84MB)와 프로브 샌드박스 DB
+  복사본 2.7GB가 재생성돼 있었다. 보존 규칙을
+  `scripts/prune-artifacts.mjs`(`bun run prune`)로 코드화했다:
+  최신 감사 2개만 유지하고, 프로브 DB 복사본은 세션이 살아 있지
+  않을 때만 지운다. 실행해 2,659MB를 회수했다(audits 84MB→1.9MB,
+  .harness 2.6GB→44KB). DATA-PLAN.md는 136KB로 작고 빌더가 읽어야
+  하는 설계 기록이라 계획의 "트리 밖 이동"을 적용하지 않고 트리에
+  유지한다. 프로브 복사본 자체는 플랫폼이 감사마다 재생성하므로
+  규칙은 누적 방지가 목적이다.
+- **P2-1 잔여 범위 명시**: P2-1은 design.tsx 분할과 카탈로그
+  데이터화까지였고, actions.ts(4,989줄)·providers.ts(3,418줄)를
+  비롯한 거대 파일 분할은 완료되지 않았다. 정적 검사에 거대 파일
+  줄 수 예산(actions 5,050 / providers 3,450 / agent 4,600 /
+  history 4,050 / research 3,150 / design 2,325)을 넣어 각 파일의
+  분할 단계 전까지 더 커지지 않게 동결했다. 분할은 계획대로 한
+  파일씩 별도 단계에서 진행한다.
+
+## P2-2a 측정 (2026-12-24)
+
+설계 승인 후 첫 하위 단계. 읽기 전용 측정 액션 `getP22Measurement`
+(`server/src/p22-measurement.ts`, 액션 카탈로그 read 분류)와 운영 화면
+"P2-2a 측정" 섹션(버튼 실행, 대용량 테이블 집계라 자동 실행 안 함)을
+추가했다. 스키마·데이터·수집·화면 디자인 변경 없음. 아래 수치는
+샌드박스(실제 저장소 복사본) 측정값이며, 실제 저장소 수치는 운영
+화면 버튼으로 같은 액션을 실행해 확인한다.
+
+- **티커 정체성**: 유니버스 7,371행(상장 7,353, 목록에서 사라짐 18).
+  CIK 없음 495건이나 상장 보통주·ADR에서는 8건뿐이라 초기 보안 ID는
+  대부분 CIK로 잡을 수 있다. 복수 티커 공유 CIK 591그룹·1,554티커 —
+  예시는 대부분 같은 발행사의 우선주·채권 종류라, 보안 ID는 종류별로
+  발급하고 CIK를 공유하는 설계가 맞다. 공시 이력에서 복수 CIK를 가진
+  티커와 복수 티커를 가진 CIK는 모두 0건이라 티커 재사용·변경의 직접
+  증거는 현재 저장소에 없다(유니버스가 티커당 1행이라 과거 재사용은
+  덮어써져 보이지 않음). 유니버스에 없는 일봉 티커 21개, 재무 티커
+  0개 — 발급 시 고아 가격 이력 21종목을 검토 목록으로 분리한다.
+- **13F CUSIP**: 263,629행, 고유 CUSIP 12,143개. 유니버스에 CUSIP가
+  없어 직접 연결률은 0이고, 이름 매칭으로 심볼이 붙은 CUSIP는
+  892개(7.3%), 심볼 없는 행이 223,986행(85%)이다. 복수 심볼로
+  매칭된 CUSIP는 0개라 매칭 자체는 일관되지만 커버리지가 낮다.
+  복수 CUSIP를 가진 심볼 221개, 복수 발행사명 CUSIP 6,684개, 형식
+  이상 CUSIP 0개. 결론: P2-2e 확정 연결은 이름 매칭 승격으로 불가능
+  하고, P2-2b에서 CUSIP 확보 경로(공식 출처)를 정해야 한다. 확보
+  전까지 13F 심볼은 후보(method=name_match)로만 둔다.
+- **공시일 커버리지**: filing_dict 195,310행(2010-11-09~2026-12-17),
+  공시일 형식 이상·미래 공시일·form 누락 모두 0건. 재무 사실
+  13,554,154행 전 행이 filing_id를 가지므로 P2-2d 시점 조회는 공시일
+  기준으로 전 행 적용 가능하다. 컨센서스 스냅샷 58행, 이력은 P0-4
+  이후만 존재.
+- **등급 변경 빈도**: 이력이 없어 실제 빈도는 측정 불가. 대리 지표로
+  확정·잠정 모두 있는 2,949종목 중 불일치 42건(1.4%), 경계 ±20%
+  이내 854종목, 확정 등급 없는 상장 보통주·ADR 2,653종목(일봉
+  미확보). 변경 빈도는 P2-2c 기록 시작 후 실제 이력으로 센다.
+- **대용량 테이블(설계 §9-1 결정 자료)**: price_history 6,289,030행
+  (고유 티커 2,990), company_financials 13,554,154행(5,416),
+  institutional_holdings 263,629행, adjusted_prices 32,198행.
+  security_id 컬럼을 두 대용량 테이블에 직접 넣으면 약 1,984만 행
+  재구축·인덱스 비용이 들고, 티커 인덱스가 이미 있어 조회 시
+  security_tickers 조인으로 해결할 수 있다. 권고: 1차는 유니버스·
+  13F·이력 테이블에만 security_id를 두고 대용량 테이블은 조인으로
+  해결하며, 시점 조회 성능이 문제 될 때 재검토한다. 최종 결정은
+  P2-2b 승인 시 확정한다.
+- **빌드 게이트 재발견**: 회귀 수정 묶음에서 복원했다고 기록된
+  package.json 스크립트와 recharts 제거가 이 소스에 되돌아가 있어
+  게이트 5건이 실패했다(1건은 이번 측정 쿼리의 raw price_history
+  읽기 표시 누락으로 함께 수정). 기록대로 스크립트(check/
+  formula-check/routing-check/test/build:gate/prune, 모든 빌드
+  진입점 게이트 연결)를 복원하고 recharts를 package.json·bun.lock
+  에서 다시 제거해 게이트 전건 통과를 확인했다. 플랫폼 패키지
+  복원이 package.json을 되돌리는 것으로 보이며, 다음 편집에서
+  재발하면 같은 방식으로 복원한다.
+
+## P2-2b 보안 마스터 구축 (2026-12-24)
+
+설계 §4와 P2-2a 측정 후 단계. 마이그레이션 0031 + `server/src/security-master.ts`.
+
+- **테이블**: `securities`(내부 security_id 불변, cik, 확인된 경우만 cusip/figi+출처, issuer_name, security_type CHECK, status listed/delisted/unknown, first/last_seen), `security_tickers`(티커 구간 valid_from/valid_to, 현재 티커는 티커·보안 양쪽 부분 유니크), `security_links`(link_kind universe_ticker/financials_cik/cusip_13f, method cik_exact/cusip_exact/name_match/ticker_exchange/manual, confidence confirmed/candidate). FK 4건·CHECK 5건을 무결성 레지스트리에 등록했다.
+- **§9-1 결정 확정**: 대용량 테이블(price_history, company_financials)에 security_id 컬럼을 넣지 않고 security_tickers 조인으로 해결한다(P2-2a 권고). 병행 컬럼은 universe_members와 institutional_holdings에만 추가했고, holdings는 확정 연결 전까지 null이다.
+- **초기 발급 방식**: 설계는 마이그레이션 1회 실행이었으나, 티커↔ID 매핑 확정과 멱등 재실행·건수 보고를 위해 `syncSecurityMaster` 액션으로 발급한다. 제출 직후 1회 실행(post-submit)하고, 이후 전체종목·상위500 목록 갱신 직후 자동 동기화한다. 동기화 실패는 수집 결과에 보고하되 이미 저장된 목록을 되돌리지 않는다.
+- **정체성 규칙**: 복수 주식 종류는 별도 ID로 같은 CIK 공유. CIK 없는 종목은 티커+거래소로 초기 정체성을 잡고 method에 남긴다. 목록에서 사라진 종목은 상장폐지로 단정하지 않고 unknown. CIK 충돌·현재 티커 불일치·복수 심볼 CUSIP는 자동 병합하지 않고 검토 목록(운영 화면)으로 남긴다.
+- **13F**: 이름 매칭 심볼은 candidate 링크로만 기록하고 securities.cusip과 holdings.security_id는 채우지 않는다. CUSIP 확보 경로는 SEC FTD(재무 결제 실패) 공식 파일로 정했다 — 심볼·CUSIP 쌍이 함께 실리고, 2026-12-24 실측에서 https://www.sec.gov/files/data/fails-deliver-data/cnsfails202611b.zip 가 200으로 닿았다(202612a는 미발행 404). 단 FTD는 결제 실패가 있는 종목만 실리므로 커버리지는 파일 누적과 일관성 검사로 넓히고, 충돌 쌍은 검토 목록으로 보낸다. 확정 전환은 P2-2e.
+- **샌드박스 실측(실제 저장소 복사본)**: 발급 7,371개(상장 7,353·미확인 18), CIK 보유 6,876·없음 495(상장 보통주·ADR 중 8개), 확정 링크 14,247, 13F 후보 CUSIP 892·미연결 11,251·모호 0, 유니버스에 없는 일봉 티커 21개(SPY·QQQ 등 추적 ETF), CIK 충돌·티커 불일치 0. 재실행 시 신규 발급 0(멱등). 무결성 검사 전건 위반 0, 기존 행 수 보존(universe 7,371, holdings 263,629). 실제 저장소 수치는 제출 후 동기화와 운영 화면 "보안 마스터" 섹션으로 확인한다.
+- **빌드 게이트 재발견(3회째)**: package.json 스크립트와 recharts 제거가 또 되돌아가 있어 기록대로 복원했다(recharts 전용 40개 항목 제거). check.mjs에 P2-2b 게이트(마이그레이션·동기화 연결·이름 매칭 후보 유지)를 추가했다.
+
+## P2-2c 등급·유니버스 이력 기록 시작 (2026-12-24)
+
+설계 §5.1·§5.5. 마이그레이션 0032 + `server/src/grade-history.ts`.
+
+- **테이블**: `grade_history`(보안 ID·티커, 등급, 확정/임시 종류, 분류 기준
+  버전, 입력 요약=시가총액·출처/거래대금·종류(median60·day)/등급 기준일,
+  computed_at=기록 시점, valid_from~valid_to 구간, source
+  baseline/list_refresh/recompute/manual; 현재 구간은 보안·종류별 부분
+  유니크), `universe_history`(baseline/added/removed/grade_change/
+  ticker_change 사건, prev/new 값, 근거 detail). FK 2건·CHECK 6건을
+  무결성 레지스트리에 등록했다.
+- **소급 없음**: 첫 기록이 현재 등급·구성을 기준선으로 남기고, 그 이전
+  구간은 "시점 정보 없음"이다. 기준선 행의 valid_from은 기록 시각이며
+  편입·등급 적용 시점으로 소급하지 않는다(등급 기준 일봉 날짜는
+  grade_as_of에 별도 보관).
+- **기록 방식은 diff**: 현재 universe_members 상태와 열린 등급 구간·최근
+  구성 사건을 대조해 바뀐 것만 기록한다. 그래서 목록 갱신(임시 등급·
+  편입/제외), recomputeGrades(확정 등급, 청크 범위 스캔), 주식수 보완
+  경로를 모두 잡고, 재실행은 멱등이다. 등급이 판정 불가(null)로 떨어지면
+  구간을 닫고 사건으로 남긴다. 기록 실패는 이미 저장된 등급·목록을
+  되돌리지 않으며 다음 기록이 현재 상태에서 자가 치유한다. 제출 직후
+  1회 실행(post-submit)으로 실제 저장소에 기준선을 만들고, 운영 화면
+  "등급·유니버스 이력 (P2-2c)" 섹션에서 상태·최근 변경·수동 실행을 본다.
+- **한계 명시**: 임시 등급은 당일 거래량 기반이라 목록 갱신마다 경계
+  종목이 자주 바뀔 수 있고 그 변경이 그대로 이력에 쌓인다(확정과 분리
+  보관). 티커 변경 사건은 같은 보안 ID에 새 티커가 연결될 때만 잡힌다 —
+  현재 동기화는 티커 변경 후보를 자동 병합하지 않으므로 실제 티커 변경은
+  제외+신규 편입으로 남는다. S&P 500 편입/제외는 유니버스 구성 사건이
+  아니라서 이번 단계에서 기록하지 않는다.
+- **샌드박스 실측(실제 저장소 복사본)**: 기준선 등급 8,551행(확정
+  2,949=핵심 849·확장 1,043·관찰 1,033·제외 24, 임시
+  5,602=핵심 858·확장 1,049·관찰 1,251·제외 2,428·미분류 16),
+  구성 기준선 7,371건, 재실행 시 변경 0건(멱등). 등급 변경·제외·재편입·
+  등급 소실 경로는 임시 DB 하네스로 검증(구간 닫힘+새 행+사건 생성).
+  무결성 검사 전건 위반 0, 기존 행 보존(universe 7,371, holdings
+  263,629). 실제 저장소 수치는 제출 후 기준선 기록과 운영 화면으로
+  확인한다.
+- **빌드 게이트 재발견(4회째)**: package.json 스크립트와 recharts 제거가
+  또 되돌아가 있어 기록대로 복원했다(recharts 전용 41개 항목 제거).
+  check.mjs에 P2-2c 게이트(마이그레이션·기록 연결·소급 금지)를 추가했다.
+
+## P2-2d 재무·컨센서스 시점 조회 경로 (2026-12-24)
+
+설계 §5.2·§5.3·§5.4·§6. 마이그레이션 0033 + `server/src/point-in-time.ts`
+(`getPointInTime` 읽기 액션, 운영 화면 "시점 조회 (P2-2d)" 섹션).
+
+- **조회 계약**: 티커+기준일을 받아 기준일에 알 수 있었던 값만 반환한다.
+  재무는 공시일(filing_dict.filed ≤ 기준일) 기준이라 기준일 이후 정정본이
+  과거 조회에 섞이지 않고, 공시일이 없거나 형식이 이상한 사실은 임의
+  날짜로 채우지 않고 제외 건수로 보고한다. 컨센서스는 보고서별
+  as_of ≤ 기준일 종료 시각인 최신 개정본, 등급·유니버스 구성은 기준일을
+  덮는 기록 구간만 반환하며 기록 시작 이전은 "시점 정보 없음"이다(현재
+  값 대체 금지). 가격은 비조정 종가 정본 뷰가 기본이고 조정종가는
+  현재 기준 소급 조정임을 표기한다(§9-2 조정 계수 이력 제외 유지).
+  결과에는 기준일·사용 구간·제외 건수(기준일 이후 공시/개정, 공시일
+  없음, 기준일 이후 정정된 사실 수)가 함께 실린다. 기본 화면 조회는
+  현행 최신본 그대로다.
+- **재무 지표 표기**: 정규화 지표 정의(FINANCIAL_METRICS)의 exact 후보만
+  써서 기준일에 공개돼 있던 최신 연간(흐름)·잔액(시점) 값 10종을
+  기간말·공시일·양식·개념·접근번호와 함께 보여주고, 최신본과 다르면
+  "기준일 이후 변경"으로 최신본을 병기한다. broader/narrower 후보는
+  병합하지 않으므로 개념 태깅이 바뀐 기업은 옛 기간 값이 그대로
+  표시될 수 있고 기간말 표기로 드러난다.
+- **컨센서스 보안 연결(§5.2)**: 마이그레이션 0033이
+  consensus_snapshots에 security_id를 추가하고 현재 티커 구간으로
+  기존 행을 채웠다(구간 없는 심볼은 null 유지, 추정 금지).
+  syncConsensusSnapshots도 새 개정 스냅샷에 같은 규칙으로 찍는다.
+  FK 1건을 무결성 레지스트리에 등록했다. 대용량 테이블은 §9-1
+  결정대로 컬럼 없이 공시일·티커 구간 조인으로 해결한다.
+- **한계 명시**: 기준일 당일 공시·스냅샷까지 포함한다(공시일은 날짜
+  단위라 장중 공개 시각은 구분하지 못함). 티커 구간이 기준일을 덮지
+  않으면 정체성은 시점 정보 없음으로 두고 재무·가격은 티커 문자열
+  기준으로 조회함을 표기한다(티커 재사용 구간에서는 옛 발행사와 섞일
+  수 있음). 컨센서스 이력은 P0-4 이후, 등급·구성은 P2-2c 이후만
+  존재한다.
+- **샌드박스 실측(실제 저장소 복사본)**: AAPL 2024-12-24 기준 알려진
+  사실 5,240/5,935건(기준일 이후 695건 제외, 공시일 없음 0건), 매출
+  3,910억 달러(기간말 2024-09-28, 공시 2024-11-01)로 최신본과 달라
+  "기준일 이후 변경" 표시, 등급·구성·컨센서스는 시점 정보 없음.
+  AAPL 2026-12-24 기준 전 사실·컨센서스 2건·확정/임시 핵심급 구간이
+  알려짐으로 전환. GE 2020-12-31 기준 기준일 이후 정정된 사실 63건.
+  NVDA 2026-12-23 기준 컨센서스 EPS 예상 3.372(12-21 스냅샷)를
+  반환하고 12-24 개정(3.3764)은 제외 건수·개정 있음으로만 표시,
+  동기화로 새로 저장된 개정 포함 미연결 스냅샷 0건. 무결성 검사
+  전건 위반 0, 기존 행 보존(consensus 58행, universe 7,371,
+  holdings 263,629). 실제 저장소 수치는 운영 화면 시점 조회로
+  확인한다.
+- **빌드 게이트 재발견(5회째)**: package.json 스크립트와 recharts
+  제거가 또 되돌아가 있어 기록대로 복원했다(recharts 전용 항목
+  제거, 피어 의존성 트리는 유지). check.mjs에 P2-2d 게이트
+  (마이그레이션·지식시점 필터·제외 건수·정본 뷰)를 추가했다.
+
+## P2-2e 13F CUSIP 연결 전환 (2026-12-24)
+
+설계 §4.3. 마이그레이션 0034 + `server/src/cusip-links.ts`
+(`collectCusipLinks` 액션, 일간 무료 데이터 소스 `cusip-ftd`,
+운영 화면 "보안 마스터·13F CUSIP 연결" 섹션). 이로써 P2-2
+(시점 이력·보안 마스터) 하위 단계가 마무리된다.
+
+- **증거 출처**: SEC FTD(재무 결제 실패) 공식 반월 파일
+  https://www.sec.gov/files/data/fails-deliver-data/cnsfails202611b.zip
+  (2026-12-24 실측 최신 발행본, 파일당 심볼·CUSIP 쌍 약 13,000건).
+  202612a/b는 미발행(404, 발표 대기), 202605a/b는 같은 이름으로
+  발행된 적이 없어 미발행으로 기록하고 재시도하지 않는다. 쌍은
+  `cusip_symbol_observations`에 관측 증거로 누적되며 관측 자체는
+  확정 연결이 아니다. SEC zip은 데이터 디스크립터 방식이라 로컬
+  헤더에 크기가 없어 중앙 디렉터리로 읽는다(하원 PTR 리더로는
+  EOF 실패 실측). 내부 항목명이 확장자 없는 파일(202604a)도 있다.
+- **확정 규칙(측정 후 결정)**: CUSIP의 최신 관측 파일에 심볼이
+  하나뿐이고, 그 심볼의 최신 관측 파일에도 그 CUSIP 하나뿐이며
+  (상호 최신 관측 1:1), 심볼이 현재 티커 구간 하나와 맞을 때만
+  `securities.cusip`+출처, `security_links`(cusip_exact/confirmed),
+  `institutional_holdings.security_id`를 확정한다. 전 구간 1:1
+  규칙은 창이 길수록 티커·CUSIP 변경이 쌓여 확정 가능 건수가
+  줄었다(24개 파일 기준 6,538 vs 상호 최신 7,231)라 채택하지
+  않았다. FTD 심볼 정규화는 HEI.A→HEIA, ABR^D→ABRPRD, AAC.U→AACU
+  규칙으로 현재 티커와 맞추고, XXXX/ZZZZ 접미사 플레이스홀더
+  심볼(XOMXXXX 등)은 증거에서 제외한다. 모호한 쌍은 확정하지
+  않고 검토 목록에 남기며, 확정 후 증거가 충돌해도 자동 해제하지
+  않고 건수로 보고한다. 이름 매칭 심볼과 candidate 링크는 삭제하지
+  않고 method 구분으로 보존한다.
+- **누적 경로**: 제출 직후 1회 실행(post-submit, 최근 24개 파일)이
+  초기 확정을 만들고, 이후 일간 무료 데이터 수집이 실행당 2개
+  파일씩 이어서 누적·재확정한다(부분 수집은 게이트를 시작하지
+  않음). 신규 13F 행은 수집 시점에 확정 CUSIP으로 보안 ID가
+  찍히고, 이름 매칭 후보는 찍히지 않는다.
+- **샌드박스 실측(실제 저장소 복사본, FTD 24개 파일
+  202511a~202611b)**: 관측 쌍 21,459건, CUSIP 확정 7,253개
+  (보안 7,371개 중), 13F 행 확정 228,693/263,629행, 13F 고유
+  CUSIP 12,143개 중 확정 6,076·모호 358·유니버스 외 종목(ETF 등)
+  4,395·FTD 미관측 1,314. 이름 매칭 후보는 확정 제외 383개로
+  줄었고, 이름 매칭 심볼이 확정 티커와 다른 20건(우선주·주식
+  종류: LEN→LEN.B, HEI.A→HEI 등)은 기존 심볼을 보존한 채 검토
+  목록으로 표시된다. 추가 2개 파일 누적 시 확정 7,259개로
+  늘었고 재실행은 신규 0건(멱등). 무결성 검사 전건 위반 0,
+  기존 행 보존(universe 7,371, holdings 263,629). 실제 저장소
+  수치는 제출 후 수집과 운영 화면으로 확인한다.
+- **한계 명시**: FTD는 결제 실패가 있는 종목만 실리므로 미관측
+  CUSIP는 파일 누적으로만 좁혀진다. 유니버스에 없는 ETF(SPY 등)
+  보유는 보안 마스터에 없어 확정 대상이 아니며 비워 둔다.
+  상호 최신 관측 규칙은 티커 재사용이 최신 관측 이후에 일어난
+  경우를 구분하지 못하므로, 확정 후 충돌 건수를 검토 신호로
+  유지한다.
+- **빌드 게이트 재발견(6회째)**: package.json 스크립트와 recharts
+  제거가 또 되돌아가 있어 기록대로 복원했다. check.mjs에 P2-2e
+  게이트(마이그레이션·상호 최신 1:1 규칙·플레이스홀더 제외·이름
+  매칭 심볼 보존·일간 소스 연결)를 추가했다.
+
+## P2-3 동결 연구층 격리 (2026-12-24)
+
+구조 정리 계획 P2-3. 동결 연구층(institute·intelligence·agent·
+empirical, 2026-12-17 동결)을 별도 모듈 경계로 격리했다. 기록은
+삭제하지 않았고 파일럿 29/30·기여도 미측정 상태는 그대로다.
+종합 연구 보고서(research.ts/research.tsx)는 핵심 화면이라 코어에
+남겼다.
+
+- **모듈 경계**: 서버 4개 파일을 `server/src/research-layer/`로,
+  클라이언트 4개 화면을 `client/src/research-layer/`로 이동하고
+  양쪽에 경계 진입점(index.ts/index.tsx)을 뒀다. 코어는 진입점만
+  가져온다(서버는 actions.ts 합성, 클라이언트는 design.tsx 지연
+  로딩). 내부 파일 직접 참조와 동결층의 코어 합성 모듈 역참조는
+  check.mjs P2-3 게이트가 빌드에서 차단한다. 동결층이 코어 공유
+  모듈(schema·providers·history·invalidate·versions)을 읽는 방향은
+  유지한다.
+- **검사 분리**: 코어 빌드 게이트(check.mjs)는 동결층 소스를 더
+  이상 스캔하지 않는다(카탈로그 완전성만 전 파일 확인). 동결층
+  자체 불변식(키 리터럴·전체 무효화·정본 가격 뷰·매니페스트와
+  액션/카탈로그 일치·기록 삭제 금지·기여도 미측정 문구·예약
+  호출자 부재)은 `scripts/check-research.mjs`
+  (`bun run check:research`)로 분리했다. 타입체크는 경계 import를
+  통해 동결층까지 계속 커버하므로 컴파일 파손이 조용히 나갈 수
+  없다. 동결 파일 줄 수 예산도 게이트에 고정했다.
+- **백업 비용 분리 집계**: 경계 매니페스트
+  (FROZEN_RESEARCH_TABLES 16개 테이블, FROZEN_RESEARCH_ACTIONS
+  31개 액션)가 동결층 소유 범위의 단일 정본이다. 운영 화면
+  "동결 연구층 격리 (P2-3)" 섹션과 `getFrozenResearchStatus`
+  읽기 액션이 테이블별 실제 저장 행수와 파일럿 완성도를
+  보여준다. 일일 DB 백업은 보존을 위해 동결 테이블을 계속
+  포함하되, 이 매니페스트 단위로 비용을 분리 집계할 수 있다.
+- **한계 명시**: 플랫폼이 단일 번들·단일 DB라 동결층을 빌드
+  산출물이나 백업 파일에서 물리적으로 제외할 수는 없다. 격리는
+  모듈 경계·검사 분리·비용 계측 단위이며, 클라이언트 지연
+  로딩(첫 페인트 제외)은 기존대로 유지된다. 연구 액션은 수동
+  실행 전용으로 예약 작업 호출자가 없다.
+- **샌드박스 실측(실제 저장소 복사본)**: 파일럿 29/30셀
+  (누락 EVAL-N4-B, 상태 partial), 기여도 미측정 문구 유지,
+  동결 테이블 16개 합계 244행(benchmark_runs 40,
+  research_agent_runs 83, empirical_cells 54 등). 액션 카탈로그
+  총 140개 중 연구(동결) 32개. 코어 게이트·동결층 검사·수식·
+  라우팅 검사 전건 통과, 서버/클라이언트 타입체크 통과.
+- **빌드 게이트 재발견(7회째)**: package.json 스크립트와
+  recharts 제거가 또 되돌아가 있어 기록대로 복원했다.
+
+## P2-4 관측·복구 (2026-12-24)
+
+구조 정리 계획 마지막 단계 P2-4. 로그 보존 상한, 백업/복원 경로
+문서화와 훈련 기록, 액션 지연 텔레메트리, 클라이언트 오류 보고를
+구현했다. 이로써 P0~P2 구조 정리 계획이 마무리된다.
+
+- **액션 지연 텔레메트리**: 클라이언트 api 래퍼(client/src/api.ts)가
+  모든 액션 호출을 체감 시간으로 측정해 30초/50표본 단위로
+  reportActionTelemetry에 배치 전송한다. 액션 이름·소요시간·성공
+  여부만 기록하고 인자·응답 본문은 기록하지 않는다. 보고 액션
+  자체는 제외해 재귀·자기 오염을 막는다. 예약 수집 실행은
+  클라이언트가 없어 operation_runs의 실행 시간이 정본이다.
+  운영 화면 "관측·복구 (P2-4)" 섹션이 최근 7일 액션별 표본·평균·
+  최대·실패를 보여준다.
+- **클라이언트 오류 보고**: 화면 렌더 오류(error-boundary),
+  윈도우 오류·처리되지 않은 거부(main.tsx 핸들러), 시작 실패를
+  reportClientError로 보고한다. 클라이언트는 동일 오류 5분 중복
+  억제·페이지당 최대 10건으로 제한하고, 서버는 지문(fingerprint)
+  으로 중복 제거하며 발생 횟수를 누적한다. 스택은 4,000자,
+  메시지는 500자로 절단한다.
+- **로그 보존 상한**: 마이그레이션 0035가 action_telemetry·
+  client_error_reports·restore_drills 3개 로그 테이블만 추가한다
+  (대용량 테이블 무변경). 보존 정책은 텔레메트리 14일·최대
+  50,000행, 클라이언트 오류 30일·최대 1,000행, fetch/provider
+  로그 90일, operation_runs 180일(실행 중 제외), 멱등성 기록
+  30일이다. 정리는 텔레메트리 보고 시 시간당 1회 자동 실행되고
+  운영 화면에서 즉시 실행할 수도 있다. 데이터 테이블과 동결
+  연구 기록은 삭제 대상이 아니며, check.mjs P2-4 게이트가 이를
+  고정한다.
+- **백업/복원**: 기존 Drive 일일 백업(fm-db-drive-backup-daily,
+  04:15 KST, 일관 스냅샷·integrity_check·zstd·SHA-256·매니페스트,
+  덮어쓰기/삭제 없음)을 전제로 복원 절차 4단계(선택·체크섬 확인 →
+  별도 위치 검증 → 검증본만 교체·수집 재개 확인 → 훈련 기록)를
+  운영 화면에 문서화했다. 복원 훈련은 분기 1회 실제 교체 없이
+  1·2단계까지 수행하고 recordRestoreDrill로 백업 날짜·결과·
+  특이사항을 남긴다. 아티팩트는 Drive에 직접 접근하지 않으므로
+  백업 파일 자체의 신선도는 Drive 쪽 작업 기록이 정본이다.
+- **샌드박스 실측(실제 저장소 복사본)**: 텔레메트리 3표본 기록·
+  집계(getDashboard 평균 230ms 등), 동일 오류 2회 보고가 1행
+  occurrences=2로 중복 제거, 기회적 정리 자동 실행(전 테이블
+  상한 이내라 삭제 0, fetch 1,312·provider 1,638·operation
+  1,599행 유지), 수동 정리·복원 훈련 기록 저장 확인. 코어
+  게이트·동결층 검사·타입체크 통과.
+- **빌드 게이트 재발견(8회째)**: package.json 스크립트와 recharts
+  제거가 또 되돌아가 있어 기록대로 복원했다.
+
+## 운영 검증 묶음 (2026-12-24)
+
+최종 점검의 다섯 항목(Nasdaq 타임아웃·배너, 관측 테이블 0행, 13F·컨센서스
+범위, weekly 성공 기록·게이트 단일화, 감사 판정 기준)을 새 기능이 아닌
+검증·기록·근본 원인 수정으로 처리했다.
+
+### 근본 원인과 수정
+
+- **빌드 게이트 회귀 9회차**: package.json에서 게이트 스크립트가 다시
+  사라지고 recharts가 복귀해 있었다. 게이트 스크립트 전체를 복원하고
+  recharts를 package.json·bun.lock에서 제거했다(소스 import 없음, 차트는
+  자체 SVG). 정적 검사에 이번 묶음의 배선 검사를 추가했다.
+- **Nasdaq 배너**: 최근 오류만으로 bad 판정하던 클라이언트 providerState를
+  품질 감사의 48시간 신선도 기준과 맞췄다. 성공 48시간 이내 + 최근 오류는
+  warn(대체 출처·저장본 신선도 유지)으로 표시하고 상단 배너는 bad에서만
+  뜬다. 전 종목 수집(all 모드)은 Nasdaq 타임아웃 오류 후 6시간 동안
+  목록·일봉 단계를 건너뛰는 백오프에 들어가, 30분마다 실패를 재기록하지
+  않는다. 백오프 중에는 오래된 핵심·확장급 40종목의 최근 일봉을 Yahoo
+  간격 채움(source=yahoo, 공식 일봉 덮어쓰기 없음, 4레인 병렬)으로
+  순환 보완한다. 배경: 유니버스 일봉이 2026-12-16에 멈춰 있었고 추적
+  종목만 Yahoo로 신선했다(JPM 12-11 확인). 명시적 list/prices 모드는
+  그대로 시도하고, 6시간 뒤 실행이 반개방 탐침이 된다. 백오프 실행은
+  Nasdaq 제공처 결과를 기록하지 않아 SEC 단계가 오류를 지우지 않는다.
+- **관측 0행**: 클라이언트 텔레메트리 전송 기준을 30초/50건에서
+  10초/10건으로 낮추고 pagehide·visibilitychange(hidden) 전송을
+  추가했다. 검증 실행은 서버 측정 표본을 점검 전에 기록해
+  (action_telemetry.source='server', 클라이언트 체감 지연과 분리 집계)
+  실제 저장소에 실적이 남는다. 클라이언트 오류 0건은 정상이며 표본을
+  만들기 위해 오류를 만들지 않는다. 복원 훈련 기록도 실제 훈련 없이
+  만들지 않는다 — 검증에서 warn으로 남는다.
+- **weekly 성공 기록**: 기록은 있었다(2026-12-20 스냅샷·서술). 운영
+  조회가 최근 500건만 읽어 주간 실행이 창 밖으로 밀려난 것이 표시
+  버그였다. 조회에 작업별 최신 실행을 합쳤다. 또 스냅샷 생성 시점에
+  주간 실행을 성공으로 마감하고 서술 도착은 그 기록에 주석으로 남긴다
+  (서술이 오지 않아도 성공 기록이 열린 채 남지 않음). quotes 작업의
+  마지막 성공 시각도 SLA 평가(장외 null)가 아닌 실행 기록에서 읽는다.
+- **게이트 단일화**: freedata 게이트 읽기의 settings 폴백과 쓰기 미러를
+  제거해 operation_job_state가 유일한 정본이다. 검증 확장이 잔존 미러
+  행(freedata:last:*)을 삭제한다.
+- **13F·컨센서스 범위**: SEC FTD 후보 창을 30→54 반월(약 27개월)로
+  넓혔다. 컨센서스 동기화가 주간 부트스트랩에만 얹혀 있던 것을 Finnhub
+  실적 일정 수집마다 실행하게 했고, 보관 범위를 추적 종목+180건·지난
+  14일 포함으로 넓혔다. 동기화 시각을 settings에 기록해 값이 바뀌지
+  않은 날도 최신 동기화로 센다(개정 행만으로는 오래돼 보임).
+
+### 운영 검증 기록 (마이그레이션 0036)
+
+ops_verification_runs에 실행마다 점검 11개의 판정·근거·기준을 JSON으로
+누적한다(덮어쓰기 없음). 점검: Nasdaq 제공처, 일봉 최신성, 텔레메트리,
+클라이언트 오류, 복원 훈련, 13F CUSIP 확정, 컨센서스 재료, 작업
+SLA·주간 기록, 게이트 단일화, 품질 감사, 보안 마스터·이력. 실행 시
+범위 확장(FTD 파일 누적→CUSIP 재확정, 컨센서스 동기화, Yahoo 최근
+일봉 순환 40종목, 게이트 미러 삭제)을 먼저 수행하며 각 단계 실패는
+격리해 기록한다. 운영 화면 "운영 검증 기록"에서 실행·이력·기준을 본다.
+
+판정 기준(화면에도 명시): 결정적 감사 실패는 제출 차단. 품질 프로브
+자문 결함은 개수만으로 판정하지 않고 수정하거나 수용 근거를 검증
+기록에 남긴다. 검증 판정은 fail 1건 이상=fail, warn만=warn, 전부
+pass=pass. 샌드박스 측정치는 실제 저장소 검증으로 세지 않는다.
+
+### 샌드박스 측정 (실제 저장소 아님)
+
+- 1차 실행: pass 7·warn 3·fail 1. 일봉 최신 2026-12-16 fail이 실제
+  문제로 드러나 Yahoo 순환 보완을 추가했다.
+- Yahoo 100종목 순차 보완은 120초 액션 제한을 초과해 40종목·4레인으로
+  조정했다.
+- 최종 실행: pass 9·warn 2·fail 0. warn은 Nasdaq 최근 타임아웃
+  (마지막 성공 10.0시간 전, 7일 실패 261회)과 복원 훈련 기록 없음.
+  일봉 최신 2026-12-23, 13F 확정 228,719/263,629행(86.8%), 확정
+  CUSIP 7,267개, 관측 파일 50개, 컨센서스 83행·69종목, 게이트 미러
+  0건, 주간 마지막 성공 2026-12-20 확인.
+
+제출 직후 실제 저장소에서 runOperationsVerification(post-submit,
+범위 확장 포함)이 실행돼 첫 실제 검증 기록과 서버 텔레메트리 표본을
+남기고, FTD 누적·컨센서스 동기화·Yahoo 순환·미러 삭제를 실제
+저장소에 적용한다. 실제 저장소 수치는 그 실행 이후 운영 화면 기록이
+정본이며, 이 문서의 수치는 샌드박스 측정이다.
+
+### 완결·심화 1단계: 완결성 매트릭스·검증 기준 강화 (2026-12-24)
+
+계획: `~/workspace/goals/financial-monitor/files/2026-12-24-completeness-deepening-plan.md`
+1단계. 새 출처 없음 — 저장 행 집계와 판정 기준 변경만.
+
+- **완결성 매트릭스** (`server/src/completeness.ts`,
+  getCompletenessMatrix 읽기 전용): 상장 보통주·ADR 모집단을
+  유효 등급(확정 우선, 없으면 임시, 임시만 있는 종목 수 분리)으로
+  나눠 10개 도메인(일봉·조정주가·기업행동·재무·컨센서스·내부자·
+  13F CUSIP 확정·뉴스 태그·시가총액·발행주식수)의 커버리지
+  (보유 종목 수·비율), 최신성(도메인별 기준 이내 종목 수), 행수,
+  최신 날짜, 결측 비율(도메인별 정의 명시)을 운영 화면에 상시
+  공개한다. 일봉·재무는 유니버스 인벤토리 열을 써서 수백만 행
+  전수 스캔을 피한다. 기업행동·내부자는 사건이 없으면 비어 있는
+  것이 정상일 수 있어 보유율을 결측률로 읽지 않게 표기하고,
+  발행주식수는 파생 시총용 확인분만이라 낮게 나오는 것이 설계상
+  정상임을 명시한다.
+- **Nasdaq·Yahoo 가격 대조**: 같은 종목·날짜 쌍의 종가 차이
+  분포(평균 절대·부호 평균·최대·구간별 건수)와 출처별 행수를
+  매트릭스와 운영 검증 점검(price-source-agreement)에 기록한다.
+  단일 경로(Yahoo 보완) 품질 리스크 정량화이며, 차이가 커도
+  분할·조정 방식 차이일 수 있어 자동 단정하지 않는다.
+- **검증 기준 강화**: 텔레메트리 표본 하한(클라이언트 20건·액션
+  5종, 서버 자기 표본 제외) 미달은 pass가 아닌 "표본 부족"
+  (insufficient, 전체 판정에서는 warn 수준). 복원 훈련 기록 시
+  재검증 자동 실행(trigger=restore-drill, 마이그레이션 0037로
+  체크 제약 확장, 기존 기록 전량 보존)하고, 훈련이 검증보다
+  새로우면 낡은 판정으로 표시한다.
+- **weekly 상태 정본화**: 마지막 성공의 정본을
+  canonicalLastSuccess(작업 상태·최신 성공 실행·주간 보고서 중
+  최신)로 통일해 운영 화면·알림·검증이 같은 값을 읽는다. 실행
+  기록만 읽던 경로는 주간 실행이 최근 창·보존 기간 밖으로
+  밀리면 성공 기록이 없는 것처럼 보였다.
+- **coverage_audit 키 분류**: price:<종목> 행은 의도된 일봉
+  감사라 지표 고아가 아니며, 분류 불가 행만 고아로 세는 점검
+  (coverage-audit-keys)을 검증에 추가하고 무결성 보류 사유를
+  같은 기준으로 갱신했다. 데이터 삭제는 없다.
+- **빌드 게이트 회귀 복원**: package.json의 게이트 스크립트
+  (check/formula-check/routing-check/check:research/prune,
+  build·build:server의 게이트 선행)와 recharts 제거가 스캐폴드
+  상태로 되돌아가 있던 것을 복원했다. scripts/check.mjs에 1단계
+  불변식 5건을 추가했다.
+
+제출 직후 실제 저장소에서 runOperationsVerification(post-submit,
+범위 확장 포함)이 실행돼 강화된 기준(표본 부족 판정 포함)의 첫
+실제 검증 기록을 남긴다. 매트릭스 수치는 운영 화면 집계가 정본이며
+샌드박스 측정치는 실제 저장소 수치로 세지 않는다.
+
+## 완결·심화 2단계 — 가격 완결 (2026-12-24)
+
+계획 문서: `~/workspace/goals/financial-monitor/files/2026-12-24-completeness-deepening-plan.md` 2단계.
+
+- **범위**: 핵심급+확장급(확정 등급 우선, 없으면 임시등급) 상장
+  보통주·ADR의 일봉(빈 날짜 gap-fill)·조정주가·기업행동 범위를
+  일치시킨다. 관찰급 이하는 순환 범위 밖이며 매트릭스 수치를 보고
+  별도 결정한다. 1단계 매트릭스 기준 일봉은 핵심·확장급 100%이나
+  조정주가는 핵심급 14.1% 수준이라 실제 공백은 조정주가·기업행동과
+  일봉 깊이(5년 구간 빈 날짜)다.
+- **순환 수집** (`collectPriceCompletionChunk`, providers.ts):
+  미완결 판정은 조정 행 없음 / 최신 조정일 7일 초과 / 깊이
+  1,000행 미만이며 7일 내 미수집 / 30일 내 미갱신(배당마다
+  adjclose 이력이 개정되므로 월 1회 갱신) 중 하나. 핵심급 먼저,
+  조정 행 적은 순, 시가총액 큰 순으로 60종목 청크를 4레인 병렬
+  수집한다(range=5y). 완결·신선 종목은 건너뛰어 완결 후에는
+  유지 보수 수준으로 줄어든다. Yahoo가 응답하지 않는 종목은
+  settings의 시도 기록으로 24시간 뒤로 미뤄 순환 머리를 막지
+  않는다. 수집 후 가격 인벤토리(price_rows 등)를 갱신한다.
+- **연결 경로**: 30분 전체 유니버스 수집(mode=all, Nasdaq 백오프
+  중에도 Yahoo 출처라 실행)과 주간 bootstrap(price-completion
+  단계), 그리고 collectAdjustedPrices의 core/extended/
+  core-extended 스코프(조정 패널 버튼 포함). 새 cron은 만들지
+  않는다. 제출 직후 post-submit으로 core-extended 청크 1회가
+  실제 저장소에서 실행돼 완결을 시작한다.
+- **출처 한계 유지**: 조정주가·기업행동의 무료 공식 대체 경로는
+  확인되지 않았다(Nasdaq 배당·옵션 엔드포인트 타임아웃 지속,
+  Stooq 봇 차단 — 2026-12-21 실측). Yahoo chart는 비공식 무료
+  표면으로 source=yahoo-chart/yahoo로 분리 표기하고 Nasdaq 공식
+  일봉을 덮어쓰지 않으며, Nasdaq·Yahoo 대조 통계를 상시 유지한다.
+  가격수익/총수익 구분 표기는 전 화면에서 유지한다.
+- **검증**: 등급별 커버리지 전후는 완결성 매트릭스가 정본이며,
+  청크 결과의 remainingIncomplete로 남은 미완결을 보고한다.
+  기존 행은 삭제·덮어쓰기 없이 upsert만 한다.
+
+## 완결·심화 3단계 — 전망·연결 심화 (2026-12-24)
+
+계획 문서: `~/workspace/goals/financial-monitor/files/2026-12-24-completeness-deepening-plan.md` 3단계.
+아래 수치는 전부 실제 저장소 복사본인 샌드박스 측정이며, 실제 저장소
+수치는 제출 후 순환이 돌면서 매트릭스·운영 검증이 정본으로 남긴다.
+
+- **빌드 게이트 회귀 재발·복원**: 편집 시작 시 package.json에서
+  check/formula-check/routing-check/check:research/prune 스크립트가
+  사라지고 recharts가 재유입돼 게이트 5건이 실패했다. 스크립트와
+  build:gate 연결을 복원하고 recharts를 제거했다(플랫폼 패키지 복원
+  회귀의 재발로 기록).
+- **마이그레이션 0038**: insider_collection_state,
+  consensus_collection_state, congress_ptr_transactions,
+  congress_ptr_parse_state, news_ticker_tag_reviews. "확인했지만
+  사건 없음"과 "아직 확인 안 함"을 구분하고, 뉴스 태그 삭제 기록이
+  재태깅에서 되살아나지 않게 한다.
+- **컨센서스**: Finnhub 장 마감 수집에 핵심·확장급 순환 청크를
+  얹었다(분당 60회 한도 안에서 전체 58회 이하, 순환 종목 수는
+  추적 종목 수에 따라 축소). 요청·확인 상태를 기록하고, 직접 실적
+  행은 회계분기(period)와 발표일(reportDate)을 분리해 매출 실제치
+  까지 보존한다. 값 변경 시에만 개정 스냅샷을 남기는 규칙 유지.
+  본격 추정치·목표주가는 유료라 수집하지 않으며, 실적 일정은 벤더
+  일정으로 IR 확정과 구분한다. 샌드박스 기준선 핵심급 스냅샷 보유
+  17/854(약 2.0%) — 순환 요청이 쌓여도 추정치가 없는 종목은 비워
+  둔다.
+- **내부자**: 관심+상위 12종목에서 핵심·확장급 순환(실행당 최대
+  60종목, 오래된 확인 순)으로 확대했다. Form 4가 없는 종목도 확인
+  상태를 남기고 CIK 없음·실패를 구분한다. 샌드박스 첫 청크 60종목
+  확인, 핵심급 21일 내 확인 58/854, 거래 기록 보유 핵심급
+  14→52종목. 핵심급 한 바퀴는 일간 실행 기준 약 15일, 확장급까지
+  약 32일이며 21일 신선도 창을 유지하려면 그 뒤에도 순환이 계속
+  돌아야 한다.
+- **13F**: 매니저별 최신 분기만이 아니라 직전 분기도 소급해 분기
+  이력을 누적한다(기간 순위 기준 선택 — FMR이 2026-11에 2022~2025
+  분기 정정 공시를 몰아 제출해 제출 순서로 고르면 2025Q1을 직전
+  분기로 오인하는 것을 실측으로 확인하고 수정). 샌드박스에서 추적
+  24곳 전원이 2개 분기 이상 보유(2026-09-30 + 2026-06-30, FMR은
+  정정본 2025-03-31 포함 3개), 확정 연결 행 428,128/501,222
+  (85.4%). 종목 조회는 확정 연결(security_id)을 우선하고 이름
+  매칭 후보는 후보로만 표시하며, 이름 매칭 심볼과 확정 티커가
+  다른 행(LEN vs LEN.B 등)은 확정 쪽에만 붙는다. FTD 관측·모호·
+  미관측 분류는 유지한다.
+- **의원 PTR**: 하원 Clerk 공식 PDF 텍스트 레이어를 자체 파서
+  (ToUnicode CMap 해석 포함)로 읽어 거래 내역(소유자 코드, 자산명,
+  티커, 거래 유형, 거래일·통지일, 금액 구간)을 저장한다. 금액은
+  공시 구간 그대로이며 중간값을 만들지 않는다. 종이 스캔본은
+  텍스트 레이어가 없어 no_text로 기록하고 재구성하지 않는다.
+  샌드박스 첫 청크 60건 중 성공 44·텍스트 없음 16·실패 0, 거래
+  행 3,567건, 잔여 990건은 일간 실행(60건/일)으로 약 17일.
+  공시에 미래 거래일 오기(2026년 공시에 2028-02-23)가 있어 행은
+  공시대로 보존하되 최신일 표시는 오늘 이전으로 제한한다. 상원
+  eFD 미수집·비공식 미러 미사용 한계 유지.
+- **뉴스 태그**: 원문 출처 제목과 저장 주장까지 검사하고, 한국어
+  alias(엔비디아·애플 등)를 추가하되 단일 문자·2문자 티커와 일반
+  단어·거시 약어(ALL·ON·ICE·CCC·PBM 등)는 명시 표기나 회사명
+  동반 없이는 붙이지 않는다. 다단어 회사명은 전체 이름 또는 앞
+  두 단어만 인정하고(Trump→DJT 오태깅 차단), 같은 이름이 복수
+  종목에 대응하면 붙이지 않는다. 낮은 신뢰도 자동 태그는 검토
+  큐에서 확정/삭제할 수 있고 삭제는 재태깅에서 유지된다.
+  샌드박스 기사 커버리지 38/603(6.3%)→176/603(29.2%), 태그
+  65→270개. 커버리지를 더 올리는 규칙은 표본 오태깅이 늘어
+  채택하지 않았다(정밀도 우선).
+- **검증**: 완결성 매트릭스에 PTR 거래 도메인을 11번째로 추가하고
+  컨센서스·내부자 셀에 순환 확인 수를 표기한다. 운영 검증에
+  stage3-linkage 점검을 추가했다(순환 95%·PTR 최근 파싱 시도
+  90%·13F 이력 20곳·뉴스 커버리지 15%·근거 없는 단일 문자 자동 태그 0개가
+  통과 기준, 순환 중에는 warn이 정직한 판정). 무결성 감사에 새
+  테이블 FK·enum·범위 검사를 등록했다. 제출 직후 post-submit
+  bootstrap이 실제 저장소에서 내부자 90초·13F 120초·PTR 90초
+  첫 청크와 뉴스 재태깅을 실행한다. 전체 순환 완료를 뜻하지
+  않는다.
+
+## 완결·심화 4단계 — 이력 누적 확대 (2026-12-24)
+
+계획 문서: `~/workspace/goals/financial-monitor/files/2026-12-24-completeness-deepening-plan.md` 4단계.
+아래 수치는 전부 실제 저장소 복사본인 샌드박스 측정이며, 실제 저장소
+수치는 제출 후 기준선 기록과 순환이 돌면서 운영 화면·운영 검증이
+정본으로 남긴다.
+
+- **빌드 게이트 회귀 재발·복원**: 편집 시작 시 package.json에서
+  check/formula-check/routing-check/check:research/test/build:gate/prune
+  스크립트가 사라지고 recharts가 재유입돼 있었다(플랫폼 패키지 복원
+  회귀 3회째). 스크립트와 build·build:server의 게이트 선행 연결을
+  복원하고 recharts를 package.json·bun.lock에서 제거했다.
+  providers.ts 거대 파일 예산(3,450행)은 예산을 올리지 않고 신규
+  코드 압축으로 지켰다.
+- **마이그레이션 0039**: shares_history(발행주식수 구간),
+  market_cap_history(시가총액 관측일 단위 관측),
+  index_membership_history(S&P 500 구성 구간),
+  classification_history(GICS/Nasdaq 분류 구간). 기존 행 무변경,
+  FK·CHECK·부분 유니크(열린 구간 1개) 포함. 무결성 감사 레지스트리에
+  FK 4건·enum 6건·범위 2건을 등록했다.
+- **기록 방식** (`attribute-history.ts`): 등급·구성 이력과 같은 diff
+  방식. 보통주·ADR만 대상(우선주·펀드 등 벤더 시총은 발행사 시총
+  반복이라 제외). 첫 기록이 기준선이며 그 이전은 시점 정보 없음,
+  기준선 구간 시작은 편입·변경 시점이 아니다. 시가총액은 가격 따라
+  매일 움직여 구간이 아니라 관측으로 쌓고 산출 방식(nasdaq 벤더 값
+  대 shares_x_price 파생)과 주식수 스냅샷을 행마다 남긴다. 관측일은
+  스크리너 날짜(파생값은 주식수 확인일과 비교해 늦은 쪽)라 목록
+  갱신이 멈추면 관측도 멈추고 신선한 척하지 않는다. GICS 구간은
+  현재 S&P 구성원에게만 유지(제외 시 닫힘, 저장된 섹터가 낡기 때문),
+  Nasdaq 분류 구간은 상장 중에만 유지한다. 연결 경로: 전체 유니버스
+  목록 갱신, S&P 목록 갱신, 주식수 수집 청크 뒤, 일간 Nasdaq 수집의
+  스크리너 갱신·주식수 청크 뒤, 수동 액션. 재실행 멱등(변경 없으면
+  쓰기 0건, 샌드박스 확인).
+- **샌드박스 기준선**: 주식수 구간 318종목, 시가총액 관측 5,586행
+  (관측일 2026-12-17, Nasdaq 벤더 5,268행·파생 318행), S&P 500 구성
+  503종목, 분류 구간 5,924행(GICS 현재 503, Nasdaq 현재 5,421).
+  시가총액 최신 관측이 스크리너 날짜 기준이라 Nasdaq 차단이 이어지면
+  관측 공백이 그대로 드러난다.
+- **발행주식수 순환 확대**: 기존 시총 결측 보완(우선순위 0)·파생
+  재확인(1) 뒤에 핵심·확장급 벤더 시총 종목의 주식수 미확인·노후
+  분(2)을 같은 청크 예산으로 채운다. 벤더 시총은 파생값으로 덮지
+  않고 주식수만 저장한다. 샌드박스 첫 청크 40종목에서 주식수
+  23종목 확인, 핵심·확장급 보유 3→26/1,904종목. 전체 순환 완료까지
+  수일이 걸리고 확인 불가 종목은 비워 둔다(사유 기록 유지).
+- **시점 조회 연결**: getPointInTime이 시가총액 관측(산출 방식·관측일),
+  주식수 구간(개념·기준일·공시일), 파생 시가총액(주식수 구간 × 기준일
+  종가, 벤더 값과 다를 수 있음 명시), S&P 500 구성 여부(기록 구간
+  안 비구성원과 기록 이전 시점 정보 없음 구분), GICS/Nasdaq 분류를
+  반환한다. 샌드박스에서 NVDA 기준일 2026-12-24 known, 2026-06-01
+  전 도메인 no_info 확인. 지수 구성은 S&P 500만 보유하며 다른 지수는
+  수집하지 않는다.
+- **검증**: 운영 화면에 4단계 이력 섹션(도메인별 행수·현재 구간·최근
+  편입/제외/분류/주식수 변경, 수동 기록 버튼)을 추가하고 완결성
+  매트릭스 시가총액·발행주식수 정의를 갱신했다. 운영 검증에
+  stage4-history 점검을 추가했다(기준선 존재+열린 구간 일치+관측
+  7일 이내+핵심·확장급 주식수 90% 이상이 pass, 순환 중 warn이 정직한
+  판정 — 샌드박스 warn: 주식수 보유 1.4%). 제출 직후 post-submit
+  recordAttributeHistory가 실제 저장소에 기준선을 기록한다.
+
+## 완결·심화 5단계 — 빈 루프 가동 또는 명시 (2026-12-24)
+
+계획 문서: `~/workspace/goals/financial-monitor/files/2026-12-24-completeness-deepening-plan.md` 5단계.
+아래 수치는 실제 저장소 복사본인 샌드박스 측정이며, 실제 저장소 상태는
+운영 화면의 빈 루프 섹션과 제출 후 운영 검증 기록이 정본이다.
+
+- **빌드 게이트 회귀 재발·복원**: 편집 시작 시 package.json에서
+  check/formula-check/routing-check/check:research/test/build:gate/prune
+  스크립트가 사라지고 recharts가 재유입돼 있었다(플랫폼 패키지 복원
+  회귀 4회째). 스크립트와 build·build:server의 게이트 선행 연결을
+  복원하고 recharts 전용 의존 트리 40개 항목을 package.json·bun.lock에서
+  제거했다.
+- **판정 원칙** (`empty-loops.ts`, 읽기 전용 `getEmptyLoopStatus`):
+  루프는 자기 기록이 사이클 실행을 증명할 때만 가동 중으로 센다.
+  포트폴리오 거래, 전망 평가, 옵션 스냅샷, 차트 주석 행수를 실제
+  저장소에서 세고, 선물 내재 경로는 저장 시세·수집 경로가 없어
+  0건으로 명시한다. 마이그레이션과 시드 기록은 없다.
+- **샌드박스 기준선**: 포트폴리오 거래 0건(미가동·실보유 미입력),
+  전망 0건·평가 0건(가설 5건 전부 검증 중, 경험 6건 중 실패 계열
+  3건이 있어도 예측 루프가 돈 것으로 세지 않음), 옵션 스냅샷 0건과
+  선물 내재 경로 0건(무료 공식 출처 없음으로 비활성), 차트 주석
+  0건(기능 유지·아직 미사용). 요약은 가동 0·대기 2·출처 없음 2·
+  미사용 1이다.
+- **결정**: 사용자 실보유와 사전 전망은 사용자·연구 결정 사항이라
+  예시 보유나 사후 전망을 만들지 않고 입력 대기로 명시했다. 동결
+  연구층은 확장하지 않고 전망·가설·경험 행수만 읽는다. 옵션 체인과
+  선물 내재 경로는 무료 공식 출처가 실측 확인되거나 유료 출처가
+  승인될 때만 켜며, 그전까지 입력 기반 계산기와 수익률 스프레드
+  대리 지표를 확률·호가로 제시하지 않는다. 차트 주석은 삭제하지
+  않고 수동 기능으로 유지한다.
+- **화면 표기**: 운영 화면에 빈 루프 상태 섹션(상태·기록 수·근거·
+  사유·가동 조건·표면)을 추가했다. 포트폴리오 원장은 입력 전
+  미가동 배너를 보이고 0원 통계·목표 비중·리밸런싱을 숨기며,
+  파생 화면·정책 패널·차트 주석·전망 원장에도 같은 비활성/대기
+  사유를 표시한다. 기록이 생기면 상태가 자동으로 가동으로 바뀐다
+  (샌드박스에서 입금·주석 테스트 행으로 전이를 확인한 뒤 삭제해
+  기준선 0건으로 되돌렸다).
+- **검증**: 운영 검증에 stage5-empty-loops 점검을 추가했다(5개
+  루프 분류·사유·가동 조건 공개가 pass, 기한 경과 미평가 전망이
+  있으면 warn, 누락은 fail). 제출 직후 post-submit
+  runOperationsVerification(widen=false)이 실제 저장소에 5단계
+  점검을 포함한 검증 기록을 남긴다. 범위 확장 수집은 하지 않는다.
+
+## 2026-12-24 해결 가능 항목 수정 (가격 대조 분해·텔레메트리·대비·일정)
+
+- **가격 대조 원인 분해**: Nasdaq 공식 종가(거래 당시 가격) 대 Yahoo
+  chart 종가(전 구간 분할 조정)의 1% 초과 쌍을 분할 기록 존재
+  (corporate_actions split, 쌍 날짜 이후) → 분할 비율 일치(±0.5%) →
+  $1 미만 반올림 → 최근 90일 설명 불가 → 과거 설명 불가 순으로
+  분류해 완결성 매트릭스와 운영 검증 evidence에 공개한다.
+  1차 분해에서 분할 기록 존재만으로는 설명이 안 됨을 확인해
+  (대부분 ADR 등 종목 단위 지속 오프셋), 분할 설명은 누적 분할
+  비율과 실제 일치할 때만 인정하고 지속 오프셋은 별도 버킷으로
+  분리했다
+  (`loadPriceSourceComparison`, completeness.ts 단일 구현).
+  운영 검증 판정은 1% 이내 쌍 평균(clean mean) 0.1% 이하 +
+  최근 90일 설명 불가 쌍이 최근 쌍의 0.5%(최소 10건) 이하일 때
+  pass이며, 설명 불가 과거분은 evidence에 남긴다. 어느 쪽 가격이
+  옳은지 자동 단정하지 않고 정본 우선순위(Nasdaq > Yahoo)는 유지.
+- **일정 패널 로딩**: getCalendar가 calendar_events 전체와 전 지표
+  요약을 읽던 것을 SQL 날짜 창 필터 + 관련 시리즈만 요약 로드로
+  바꿨다. 홈 패널에 오류 상태와 재시도를 추가해 실패가 "일정 없음"
+  으로 보이지 않게 했다.
+- **텔레메트리**: 클라이언트 배치 전송을 5건/5초로 앞당겼다
+  (pagehide·visibilitychange 전송 유지). 표본 자체는 실제 사용에서만
+  쌓이며 인위 표본은 만들지 않는다.
+- **대비·작은 텍스트**: 라이트 모드 상승/하락·시리즈 색을 WCAG
+  4.5:1 이상으로 어둡게 조정했고, 모바일(639px 이하)에서
+  10–11px 라벨을 12px로 올린다. 불투명도로 흐리던 작은 텍스트는
+  dim 토큰으로 교체했다.
+
+## 2026-12-24 패널 점검 권고 순서 수정 (마감→디테일 표준→순환 가시화→빈 루프→격리 큐)
+
+- **1) 마감**: 홈 일정 조회를 대시보드와 병렬 프리페치로 앞당기고
+  (같은 쿼리 키), 8초 초과 시 느림 명시 + 취소 후 재시도를 표시한다.
+  빈 상태·오류 재시도는 유지. 대비 잔존(라이트 2·다크 3)은 요소
+  단위로 특정했다: 라이트 bronze/series-1(#856844, surface-alt에서
+  4.19:1)과 series-4(#8a5a7d, 4.43:1)를 각각 #7a5c38/#7d526e로
+  어둡게(≥4.98/5.15:1), 다크 bronze 텍스트(2.82–3.46:1)를
+  #b08d57(≥4.71:1)로 밝게 했다. 밝은 글자를 bronze 배경에 올리던
+  저장 버튼은 accent/on-accent 쌍으로, 항상 어두운 터미널 스트립의
+  명령 프롬프트·실행 버튼은 전용 --terminal-accent(#c4a26b) 쌍으로
+  바꿨다(단일 bronze로는 양방향 4.5:1 동시 만족 불가). 읽음 기사와
+  메뉴 설명의 opacity 흐림은 dim 토큰으로 교체하고, 활성 메뉴
+  설명은 배경 반전에 맞춰 색을 바꾼다. 모바일 ETF 문구는
+  "추종 ETF 가격/(지수 수준 아님)" 단위 nowrap으로 어색한 줄바꿈을
+  막고, 명령 플레이스홀더를 짧게 줄였다.
+- **2) 패널 디테일 표준**: PanelMeta(기준시각·출처·커버리지·한계,
+  모르는 항목은 생략)를 홈 ETF·일정·보고서 패널에 적용했다.
+  ETF 카드에 전일 종가·당일 고저·제공처명·저장 종가 최근 약
+  30거래일 미니 차트(실제 관측, 최대 16점 다운샘플)를 추가했다.
+  뉴스 카드는 출처 개수 대신 출처명(공식 우선, 최대 3곳+외 N곳)과
+  저장 티커 태그를 표시하고, 중요도는 사회적·경제적 중요성 판정
+  기준과 기사별 근거 미저장을 명시한다(근거를 지어내지 않음).
+  보고서 A/B/C 버튼은 저장 번들만 읽는 경량
+  getResearchReportHeads(생성 안 함)로 기준일·생성 시각·첫 요약
+  줄을 표시한다.
+- **3) 순환 진행 가시화**: 완결성 매트릭스에 순환 진행률 섹션을
+  추가했다(조정주가·컨센서스·내부자·발행주식수·PTR·뉴스 태그).
+  완료 예상은 설계 속도가 아니라 수집 상태 타임스탬프의 최근
+  24시간(기록 없으면 7일 평균) 실제 처리량으로 계산하고, 처리 기록이
+  없으면 산출 불가로 표시한다. 컨센서스는 첫 순환 요청 전이면
+  그 사실과 시작 지점(장 마감 Finnhub 수집)을 명시한다.
+- **4) 빈 루프 결정**: 포트폴리오·예측 등 입력/평가 대기 루프에
+  "사용자 결정 필요", 옵션체인·선물 내재경로에 "무료 공식 출처
+  확인 전까지 비활성 유지" 배지를 붙였다. 예시 데이터는 만들지
+  않았고 결정 사항은 사용자 몫으로 남긴다.
+- **5) 격리 큐 검토 흐름**: 검토 진행률(데이터 해소 제외 분모)과
+  선택 일괄 처분(setQuarantineReviewBulk, 최대 200건, 메모 비우면
+  기존 메모 유지)을 추가해 125건 pending을 실제로 처리할 수 있게
+  했다. 처분 기록은 게이트를 해제하지 않으며, 검토 완료를 대신
+  기록하지는 않았다(사람의 처분은 사용자가 UI에서 수행).
+
+## 2026-12-24 측정 결과 기반 경량화 (서버 응답 → 폴링 → 번들)
+
+측정(홈 첫 호출 2.2–3.3초, 일정 ~2.1초, 경량 조회 ~0.91초, JS
+1.1MB 단일 파일, DB 약 2,200만 행)에 따른 권고 순서대로 적용.
+데이터 삭제·수집 축소는 하지 않았다.
+
+- **내부 타이밍 계측**: getDashboard 응답에 구간별 서버 타이밍
+  (버전 지문/뉴스/지표 요약/시세/정책/제공처/관심종목/뉴스
+  출처·태그/수집 기록, 총합, 스냅샷 여부)을 실어 홈 하단 메타
+  줄에 표시한다. getCalendar는 timingMs·summariesMs를 반환한다.
+  타이밍은 캐시 페이로드에 포함하지 않는다(응답 기술이지 데이터가
+  아님).
+- **대시보드 스냅샷 캐시**: 조립 결과를 analysis_snapshots
+  `dashboard:v1`에 버전 토큰을 지문으로 저장한다. 토큰이 같으면
+  저장 페이로드를 그대로 서빙하고, 수집으로 토큰이 바뀌면 다음
+  열기에서 한 번 재조립한다. 운영 화면 저장 상태 검증에 세 번째
+  스냅샷으로 표시되고 warmAnalysisSnapshots가 함께 채운다.
+- **로더 경량화**: 지표 요약은 전 관측(~414k행) ROW_NUMBER 윈도우
+  대신 시리즈별 인덱스 LIMIT 54 조회로 바꿨다(같은 행·순서).
+  일정 조회의 관련 시리즈 요약도 같은 경로라 함께 가벼워진다.
+  시세 바는 canonical 뷰 조회에 550일 날짜 하한을 걸어 소스
+  우선순위 검사가 최근 바에만 돌게 했다(280거래일≈392일이라
+  유지 바를 자르지 않음).
+- **지문 경량화**: 버전 토큰에서 operation_runs·
+  indicator_observations의 count(*) 전체 인덱스 스캔을 제거하고
+  (max(id)/max(finished_at)로 충분, 개정은 기록된 수집이
+  RUNS 지문을 움직임), 시세 바 합산은 최근 45일로 제한했다.
+- **폴링**: 대시보드·알림·운영·실증 폴링에
+  refetchIntervalInBackground:false를 명시했다. 라이브러리
+  기본값도 비표시 시 멈추지만, 기본값 변경에 되살아나지 않게
+  고정한다. 복귀 시 다음 틱부터 재개된다.
+- **번들**: 플랫폼 빌드(Bun.build, splitting 미사용)는 단일
+  파일이라 코드 스플리팅은 구조상 불가함을 확인했다. 대신
+  시장·지표·국면 화면, 기업재무·법안 패널, 운영·커버리지·
+  빈티지·자동갱신·섹터수익률·이력 패널을 lazy로 전환해 모듈
+  평가를 첫 화면에서 미뤘다(다운로드 크기가 아니라 평가 시점).
+  죽은 의존성 recharts와 게이트 스크립트 등록이 또 되돌아가
+  있어 복원했다(6회째). 경량화 항목은 check.mjs 게이트로 고정.
+- **한계**: 경량 조회 ~0.91초의 호출당 고정 비용(워커·DB 열기)은
+  플랫폼 구조라 코드로 줄이지 못했다. 스냅샷 히트 시에도 버전
+  지문 쿼리와 고정 비용은 남는다. 전후 비교는 응답 타이밍
+  필드와 운영 화면 스냅샷 상태로 한다.

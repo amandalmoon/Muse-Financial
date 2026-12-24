@@ -15,17 +15,15 @@ import {
 defineAction,
 refreshEach,
 refreshStatus,
-refreshStatusSchema,
 z,
 type ActionsModule,
 type Ctx,
 } from "@hatch/space-sdk";
-import { desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import {
 BEA_SERIES_LINES,
 INSTRUMENTS,
 BILL_STAGE_LABELS,
-PROVIDER_META,
 RELEASE_CALENDAR,
 SERIES_CATALOG,
 VINTAGE_SERIES,
@@ -34,7 +32,8 @@ deriveBillStage,
 easternToUtcIso,
 markProviderAttempt,
 recordProviderOutcome,
-  cleanErrorText,
+cleanErrorText,
+collectSecFilingStream,
 runProvider,
 saveCalendarEvents,
 saveSeries,
@@ -48,26 +47,62 @@ type ProviderRunResult,
 } from "./providers";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
+import { invalidate } from "./invalidate";
+import { idempotencyKeySchema, payloadSha256Schema, withIdempotency, withIngestGuard } from "./idempotency";
+import { ACTION_CATALOG, CATEGORY_LABELS_KO, protectionKo } from "./action-catalog";
+import { createIntegrityActions } from "./integrity";
+import { createP22MeasurementActions } from "./p22-measurement";
+import { createSecurityMasterActions } from "./security-master";
+import { createGradeHistoryActions } from "./grade-history";
+import { createAttributeHistoryActions } from "./attribute-history";
+import { createPointInTimeActions } from "./point-in-time";
+import { createCusipLinkActions } from "./cusip-links";
+import { createObservabilityActions } from "./observability";
+import { createOpsVerificationActions } from "./ops-verification";
+import { createCompletenessActions } from "./completeness";
+import { createEmptyLoopActions } from "./empty-loops";
+import { createPriceChartActions } from "./price-chart";
+import { claimJobLease, extendJobLeaseToRun, heartbeatJob, leaseStateOf, releaseJobLease } from "./job-lease";
+import { dashboardDataVersion } from "./data-version";
+import { DASHBOARD_SNAPSHOT_KEY, getOrComputeSnapshot } from "./snapshot-cache";
+import { addDays, isTradingDay, marketState, nextSunday18KstIso, nextTradingOpenIso, zonedParts } from "./market-calendar";
 import {
-  collectFinancialsBatch,
-  createHistoryActions,
-  loadNormalizedFinancials,
-  markBackfillChunkDone,
-  recordBackfillChunkFailure,
+  NEWS_CATEGORIES, VERIFICATION_LEVELS, ann3m, backOf, dashboardPayloadSchema,
+  dashboardTimingSchema, filingSchema, indicatorSummarySchema, latestOf,
+  loadDashboardPayload, loadIndicatorSummaries, loadNewsItems,
+  loadObservationMap, loadProviderStatuses,
+  nearestBefore, newsListItemSchema, parseHistory, pct, percentileMeta, percentileOf, policyEventSchema,
+  providerStatusSchema, refreshResponse, shiftDate,
+  stateResponse, toPolicyEvent, yoyOf, type IndicatorSummary, type ObsPoint,
+} from "./dashboard-data";
+import {
+collectFinancialsBatch,
+createHistoryActions,
+loadNormalizedFinancials,
+markBackfillChunkDone,
+recordBackfillChunkFailure,
 } from "./history";
 import { createResearchActions } from "./research";
-import { createInstituteActions } from "./institute";
-import { createIntelligenceActions } from "./intelligence";
-import { createAgentActions } from "./agent";
-import { createEmpiricalActions } from "./empirical";
+// P2-3: the frozen research layer is composed through its boundary
+// entry only; core code never imports its internal files.
+import { createFrozenResearchActions } from "./research-layer";
 import { createUniverseActions } from "./universe";
 import { createAlertActions } from "./alerts";
+import { canonicalLastSuccess, evaluateSla } from "./job-sla"; // canonical last-success
 import { createTerminalActions } from "./terminal";
+import { createShellStateActions } from "./shell-state";
+import { createPersistenceActions, loadPersistenceStatus } from "./persistence-status";
+import { createRoadmapActions } from "./roadmap";
+import { FREE_DATA_SOURCES, FREE_DATA_SOURCE_LABELS, createFreeDataActions } from "./freedata";
+import { recordConsensusRequested, selectConsensusRotation } from "./linkage";
 import {
-  createPractitionerActions,
-  createPractitionerMarketActions,
+createPractitionerActions,
+createPractitionerMarketActions,
 } from "./practitioner";
-import { createOptimizationActions } from "./optimization";
+import {
+NORMALIZATION_PAUSE_MESSAGE,
+isNormalizationActive,
+} from "./financials-store";
 
 // Core tracked companies. Ticker → CIK verified against SEC's
 // company_tickers.json during the build (AAPL 320193, NVDA 1045810,
@@ -166,458 +201,6 @@ interface CompanyPayload {
   filings: FilingRow[];
 }
 
-const filingSchema = z.object({
-  ticker: z.string(),
-  accessionNumber: z.string(),
-  form: z.string(),
-  filingDate: z.string(),
-  reportDate: z.string().nullable(),
-  acceptanceDatetime: z.string().nullable(),
-  primaryDocDescription: z.string().nullable(),
-  items: z.string().nullable(),
-  documentUrl: z.string().nullable(),
-  indexUrl: z.string(),
-});
-
-const logSchema = z.object({
-  id: z.number(),
-  ticker: z.string(),
-  endpoint: z.string(),
-  httpStatus: z.number().nullable(),
-  ok: z.boolean(),
-  filingCount: z.number().nullable(),
-  durationMs: z.number(),
-  error: z.string().nullable(),
-  calledAt: z.string(),
-});
-
-const stateResponse = z.object({
-  companies: z.array(
-    z.object({
-      ticker: z.string(),
-      cik: z.string(),
-      name: z.string().nullable(),
-      exchanges: z.array(z.string()),
-      sicDescription: z.string().nullable(),
-      storedCount: z.number(),
-      latestFilingDate: z.string().nullable(),
-      lastFetchedAt: z.string().nullable(),
-      lastCall: z
-        .object({
-          httpStatus: z.number().nullable(),
-          ok: z.boolean(),
-          calledAt: z.string(),
-          error: z.string().nullable(),
-        })
-        .nullable(),
-    }),
-  ),
-  filings: z.array(filingSchema),
-  logs: z.array(logSchema),
-  totalStored: z.number(),
-  contactEmail: z.string(),
-  status: refreshStatusSchema,
-});
-
-const refreshResponse = z.object({
-  ok: z.boolean(),
-  status: refreshStatusSchema,
-});
-
-
-// --- Financial Intelligence service: read models & news pipeline ---
-
-const NEWS_CATEGORIES = ["markets", "macro", "monetary", "politics", "world", "companies", "risk"] as const;
-const VERIFICATION_LEVELS = [
-  "PRIMARY_VERIFIED",
-  "INDEPENDENTLY_CORROBORATED",
-  "SINGLE_SOURCE",
-  "CONFLICT",
-  "UNVERIFIED",
-] as const;
-
-const indicatorSummarySchema = z.object({
-  id: z.string(),
-  provider: z.string(),
-  seriesId: z.string(),
-  titleKo: z.string(),
-  unit: z.string(),
-  frequency: z.string(),
-  seasonal: z.string(),
-  category: z.string(),
-  sourceUrl: z.string(),
-  latestValue: z.number().nullable(),
-  latestPeriod: z.string().nullable(),
-  prevValue: z.number().nullable(),
-  changeAbs: z.number().nullable(),
-  changePct: z.number().nullable(),
-  yoyPct: z.number().nullable(),
-  spark: z.array(z.object({ date: z.string(), value: z.number() })),
-  updatedAt: z.string().nullable(),
-});
-
-type IndicatorSummary = z.infer<typeof indicatorSummarySchema>;
-
-async function loadIndicatorSummaries(ctx: Ctx): Promise<IndicatorSummary[]> {
-  const db = ctx.db<typeof schema>();
-  const seriesRows = await db.select().from(schema.indicatorSeries);
-  // Only the most recent 120 observations per series are needed for
-  // latest/change/YoY (weekly YoY needs 53) and a 45-point sparkline;
-  // full history stays in the table for historical analysis instead of
-  // being loaded on every dashboard read.
-  const obsRows = await db.all<{
-    series_pk: string;
-    period_date: string;
-    period_label: string;
-    value: number;
-  }>(sql`
-    SELECT series_pk, period_date, period_label, value FROM (
-      SELECT series_pk, period_date, period_label, value,
-             ROW_NUMBER() OVER (PARTITION BY series_pk ORDER BY period_date DESC) AS rn
-      FROM indicator_observations
-    ) WHERE rn <= 120 ORDER BY period_date DESC
-  `);
-  const bySeries = new Map<string, { periodDate: string; periodLabel: string; value: number }[]>();
-  for (const row of obsRows) {
-    const list = bySeries.get(row.series_pk) ?? [];
-    list.push({ periodDate: row.period_date, periodLabel: row.period_label, value: row.value });
-    bySeries.set(row.series_pk, list);
-  }
-  const summaries: IndicatorSummary[] = [];
-  for (const def of SERIES_CATALOG) {
-    const pk = seriesPk(def);
-    const stored = seriesRows.find((r) => r.id === pk);
-    const obs = bySeries.get(pk) ?? []; // newest first
-    const latest = obs[0] ?? null;
-    const prev = obs[1] ?? null;
-    const yoySteps =
-      def.frequency === "monthly" ? 12 : def.frequency === "weekly" ? 52 : def.frequency === "quarterly" ? 4 : null;
-    const yoyBase = yoySteps !== null ? (obs[yoySteps] ?? null) : null;
-    summaries.push({
-      id: pk,
-      provider: def.provider,
-      seriesId: def.seriesId,
-      titleKo: def.titleKo,
-      unit: def.unit,
-      frequency: def.frequency,
-      seasonal: def.seasonal,
-      category: def.category,
-      sourceUrl: def.sourceUrl,
-      latestValue: latest?.value ?? null,
-      latestPeriod: latest?.periodLabel ?? null,
-      prevValue: prev?.value ?? null,
-      changeAbs: latest && prev ? latest.value - prev.value : null,
-      changePct:
-        latest && prev && prev.value !== 0 ? ((latest.value - prev.value) / Math.abs(prev.value)) * 100 : null,
-      yoyPct:
-        latest && yoyBase && yoyBase.value !== 0
-          ? ((latest.value - yoyBase.value) / Math.abs(yoyBase.value)) * 100
-          : null,
-      spark: obs
-        .slice(0, 45)
-        .reverse()
-        .map((o) => ({ date: o.periodDate, value: o.value })),
-      updatedAt: stored?.updatedAt?.toISOString() ?? null,
-    });
-  }
-  return summaries;
-}
-
-const quoteSchema = z.object({
-  symbol: z.string(),
-  labelKo: z.string(),
-  groupName: z.string(),
-  name: z.string().nullable(),
-  price: z.number().nullable(),
-  change: z.number().nullable(),
-  changePercent: z.number().nullable(),
-  currency: z.string().nullable(),
-  marketStatus: z.string().nullable(),
-  asOf: z.string().nullable(),
-  history: z.array(z.object({ date: z.string(), close: z.number() })),
-  fetchedAt: z.string().nullable(),
-  lastError: z.string().nullable(),
-  source: z.string().nullable(),
-  dayOpen: z.number().nullable(),
-  dayHigh: z.number().nullable(),
-  dayLow: z.number().nullable(),
-  prevClose: z.number().nullable(),
-});
-
-function parseHistory(json: string | null): { date: string; close: number }[] {
-  if (!json) return [];
-  try {
-    const parsed: unknown = JSON.parse(json);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (p): p is { date: string; close: number } =>
-        isRecord(p) && typeof p.date === "string" && typeof p.close === "number",
-    );
-  } catch {
-    return [];
-  }
-}
-
-async function loadQuotes(ctx: Ctx) {
-  const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.quotes);
-  // Nasdaq daily bars (price_history) backfill symbols whose quote
-  // history channel is empty — notably DIA. Price return only; the
-  // dividend-adjusted series is not provided and never synthesized.
-  // Only the tracked quote symbols' most recent 120 bars: selecting the
-  // whole price_history table (1.26M rows incl. the top-500 universe)
-  // here was the dashboard's main loading bottleneck (2026-12-17 audit).
-  const symbols = rows.map((r) => r.symbol);
-  const priceRows = symbols.length === 0 ? [] : await db.all<{
-    symbol: string; date: string; close: number;
-  }>(sql`
-    SELECT symbol, date, close FROM (
-      SELECT symbol, date, close,
-             ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
-      FROM price_history
-      WHERE symbol IN (${sql.join(symbols.map((sym) => sql`${sym}`), sql`, `)})
-    ) WHERE rn <= 120 ORDER BY date
-  `);
-  const barsBySymbol = new Map<string, { date: string; close: number }[]>();
-  for (const bar of priceRows) {
-    const list = barsBySymbol.get(bar.symbol) ?? [];
-    list.push({ date: bar.date, close: bar.close });
-    barsBySymbol.set(bar.symbol, list);
-  }
-  return rows.map((row) => ({
-    symbol: row.symbol,
-    labelKo: row.labelKo,
-    groupName: row.groupName,
-    name: row.name,
-    price: row.price,
-    change: row.change,
-    changePercent: row.changePercent,
-    currency: row.currency,
-    marketStatus: row.marketStatus,
-    asOf: row.asOf,
-    history: (() => {
-      const stored = parseHistory(row.historyJson);
-      const bars = barsBySymbol.get(row.symbol) ?? [];
-      return (stored.length >= 30 ? stored : bars).slice(-120);
-    })(),
-    fetchedAt: row.fetchedAt?.toISOString() ?? null,
-    lastError: row.lastError,
-    source: row.source,
-    dayOpen: row.dayOpen,
-    dayHigh: row.dayHigh,
-    dayLow: row.dayLow,
-    prevClose: row.prevClose,
-  }));
-}
-
-const policyEventSchema = z.object({
-  id: z.number(),
-  provider: z.string(),
-  kind: z.string(),
-  title: z.string(),
-  summary: z.string().nullable(),
-  agency: z.string().nullable(),
-  publishedAt: z.string().nullable(),
-  effectiveDate: z.string().nullable(),
-  commentCloseDate: z.string().nullable(),
-  url: z.string(),
-});
-
-function toPolicyEvent(row: typeof schema.policyEvents.$inferSelect) {
-  return {
-    id: row.id,
-    provider: row.provider,
-    kind: row.kind,
-    title: row.title,
-    summary: row.summary,
-    agency: row.agency,
-    publishedAt: row.publishedAt,
-    effectiveDate: row.effectiveDate,
-    commentCloseDate: row.commentCloseDate,
-    url: row.url,
-  };
-}
-
-const newsListItemSchema = z.object({
-  id: z.number(),
-  eventKey: z.string(),
-  category: z.string(),
-  titleKo: z.string(),
-  summaryKo: z.string(),
-  whatChanged: z.string().nullable(),
-  relatedSeries: z.array(z.string()),
-  eventTime: z.string().nullable(),
-  importance: z.number(),
-  verificationLevel: z.string(),
-  sourceCount: z.number(),
-  read: z.boolean(),
-  bookmarked: z.boolean(),
-  firstSeenAt: z.string(),
-  updatedAt: z.string(),
-});
-
-async function loadNewsItems(
-  ctx: Ctx,
-  rows: (typeof schema.newsEvents.$inferSelect)[],
-): Promise<z.infer<typeof newsListItemSchema>[]> {
-  if (rows.length === 0) return [];
-  const db = ctx.db<typeof schema>();
-  const ids = rows.map((r) => r.id);
-  const [sources, states] = await Promise.all([
-    db
-      .select({ eventId: schema.newsSources.eventId })
-      .from(schema.newsSources)
-      .where(inArray(schema.newsSources.eventId, ids)),
-    db.select().from(schema.userState).where(inArray(schema.userState.eventId, ids)),
-  ]);
-  const sourceCounts = new Map<number, number>();
-  for (const s of sources) sourceCounts.set(s.eventId, (sourceCounts.get(s.eventId) ?? 0) + 1);
-  const stateById = new Map(states.map((s) => [s.eventId, s]));
-  return rows.map((row) => ({
-    id: row.id,
-    eventKey: row.eventKey,
-    category: row.category,
-    titleKo: row.titleKo,
-    summaryKo: row.summaryKo,
-    whatChanged: row.whatChanged,
-    relatedSeries: (() => {
-      try {
-        const parsed: unknown = JSON.parse(row.relatedSeries ?? "[]");
-        return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
-      } catch {
-        return [];
-      }
-    })(),
-    eventTime: row.eventTime,
-    importance: row.importance,
-    verificationLevel: row.verificationLevel,
-    sourceCount: sourceCounts.get(row.id) ?? 0,
-    read: stateById.get(row.id)?.read ?? false,
-    bookmarked: stateById.get(row.id)?.bookmarked ?? false,
-    firstSeenAt: row.firstSeenAt.toISOString(),
-    updatedAt: row.updatedAt.toISOString(),
-  }));
-}
-
-const providerStatusSchema = z.object({
-  provider: z.string(),
-  labelKo: z.string(),
-  descriptionKo: z.string(),
-  docsUrl: z.string(),
-  needsKey: z.boolean(),
-  keyConfigured: z.boolean(),
-  connector: z.string().nullable(),
-  lastAttemptAt: z.string().nullable(),
-  lastSuccessAt: z.string().nullable(),
-  lastHttpStatus: z.number().nullable(),
-  lastError: z.string().nullable(),
-  itemCount: z.number().nullable(),
-});
-
-async function loadProviderStatuses(ctx: Ctx): Promise<z.infer<typeof providerStatusSchema>[]> {
-  const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.providerStatus);
-  const byProvider = new Map(rows.map((r) => [r.provider, r]));
-  const result: z.infer<typeof providerStatusSchema>[] = [];
-  for (const provider of Object.keys(PROVIDER_META) as ProviderId[]) {
-    const meta = PROVIDER_META[provider];
-    const row = byProvider.get(provider);
-    result.push({
-      provider,
-      labelKo: meta.labelKo,
-      descriptionKo: meta.descriptionKo,
-      docsUrl: meta.docsUrl,
-      needsKey: meta.needsKey,
-      keyConfigured: meta.connector !== undefined,
-      connector: meta.connector ?? null,
-      lastAttemptAt: row?.lastAttemptAt?.toISOString() ?? null,
-      lastSuccessAt: row?.lastSuccessAt?.toISOString() ?? null,
-      lastHttpStatus: row?.lastHttpStatus ?? null,
-      lastError: row?.lastError ?? null,
-      itemCount: row?.itemCount ?? null,
-    });
-  }
-  return result;
-}
-
-
-// --- Analysis helpers: every figure is computed from stored observations
-// with its formula preserved; nothing is estimated or interpolated. ---
-
-interface ObsPoint {
-  date: string;
-  label: string;
-  value: number;
-}
-
-async function loadObservationMap(ctx: Ctx): Promise<Map<string, ObsPoint[]>> {
-  const rows = await ctx.db<typeof schema>().all<{
-    series_pk: string;
-    period_date: string;
-    period_label: string;
-    value: number;
-  }>(sql`
-    SELECT series_pk, period_date, period_label, value FROM (
-      SELECT series_pk, period_date, period_label, value,
-             ROW_NUMBER() OVER (PARTITION BY series_pk ORDER BY period_date DESC) AS rn
-      FROM indicator_observations
-    ) WHERE rn <= 20000 ORDER BY period_date ASC
-  `);
-  const map = new Map<string, ObsPoint[]>();
-  for (const row of rows) {
-    const list = map.get(row.series_pk) ?? [];
-    list.push({ date: row.period_date, label: row.period_label, value: row.value });
-    map.set(row.series_pk, list);
-  }
-  return map;
-}
-
-const latestOf = (points: ObsPoint[] | undefined): ObsPoint | null =>
-  points && points.length > 0 ? (points[points.length - 1] ?? null) : null;
-const backOf = (points: ObsPoint[] | undefined, steps: number): ObsPoint | null =>
-  points && points.length > steps ? (points[points.length - 1 - steps] ?? null) : null;
-const pct = (now: number | null, base: number | null): number | null =>
-  now !== null && base !== null && base !== 0 ? ((now - base) / Math.abs(base)) * 100 : null;
-// Monthly index/level -> 3-month change at an annual rate: ((x_t/x_{t-3})^4 - 1) * 100
-const ann3m = (points: ObsPoint[] | undefined): number | null => {
-  const now = latestOf(points);
-  const base = backOf(points, 3);
-  if (!now || !base || base.value <= 0) return null;
-  return (Math.pow(now.value / base.value, 4) - 1) * 100;
-};
-const yoyOf = (points: ObsPoint[] | undefined, steps: number): number | null =>
-  pct(latestOf(points)?.value ?? null, backOf(points, steps)?.value ?? null);
-function nearestBefore(points: ObsPoint[] | undefined, targetDate: string): ObsPoint | null {
-  if (!points) return null;
-  let found: ObsPoint | null = null;
-  for (const point of points) {
-    if (point.date <= targetDate) found = point;
-    else break;
-  }
-  return found;
-}
-function shiftDate(date: string, months: number): string {
-  const d = new Date(`${date}T00:00:00Z`);
-  d.setUTCMonth(d.getUTCMonth() + months);
-  return d.toISOString().slice(0, 10);
-}
-function percentileOf(points: ObsPoint[] | undefined): number | null {
-  const latest = latestOf(points);
-  if (!points || !latest || points.length < 20) return null;
-  const below = points.filter((point) => point.value <= latest.value).length;
-  return (below / points.length) * 100;
-}
-function percentileMeta(points: ObsPoint[] | undefined) {
-  if (!points || points.length === 0) {
-    return { sampleCount: 0, startDate: null, endDate: null };
-  }
-  return {
-    sampleCount: points.length,
-    startDate: points[0]?.date ?? null,
-    endDate: points[points.length - 1]?.date ?? null,
-  };
-}
-
 const providerRunSchema = z.object({
   provider: z.string(),
   ok: z.boolean(),
@@ -656,9 +239,9 @@ async function writeSettingValue(ctx: Ctx, key: string, value: string): Promise<
 // connector settings.
 type ConnectorJob = "fred" | "bea" | "congress" | "fred-vintages" | "fred-releases" | "finnhub";
 
-function buildConnectorTaskMessage(job: ConnectorJob, watchTickers: string[] = [], quotesOnly = false): string {
+function buildConnectorTaskMessage(job: ConnectorJob, watchTickers: string[] = [], quotesOnly = false, rotationSymbols: string[] = []): string {
   const guard =
-    "API 키를 직접 읽거나 출력하거나 다른 주소로 보내지 마라. 헬퍼 실행 자체가 실패해 파일이 없으면 실패 사유를 그대로 보고하고 종료해라. 임의의 값으로 대체하지 마라.";
+    "API 키를 직접 읽거나 출력하거나 다른 주소로 보내지 마라. 헬퍼 실행 자체가 실패해 파일이 없으면 실패 사유를 그대로 보고하고 종료해라. 임의의 값으로 대체하지 마라. 주입 액션을 호출할 때는 sha256sum으로 구한 파일 체크섬을 payloadSha256으로, 실행·구간마다 새로 만든 idempotencyKey(예: 작업명-날짜시각-체크섬 앞 12자)를 함께 보내라. 같은 호출을 재시도할 때는 같은 키를 쓰고, 응답에 duplicate=true가 오면 이미 저장된 것이니 다시 보내지 마라.";
   if (job === "fred") {
     const seriesIds = SERIES_CATALOG.filter((d) => d.provider === "fred")
       .map((d) => d.seriesId)
@@ -687,7 +270,7 @@ function buildConnectorTaskMessage(job: ConnectorJob, watchTickers: string[] = [
   }
   if (job === "finnhub") {
     const symbols = [...new Set([...INSTRUMENTS.map((i) => i.key), ...watchTickers])].join(",");
-    const earningsSymbols = quotesOnly ? "" : [...new Set(["AAPL", "NVDA", "MSFT", ...watchTickers])].join(",");
+    const earningsSymbols = quotesOnly ? "" : [...new Set(["AAPL", "NVDA", "MSFT", ...watchTickers, ...rotationSymbols])].join(",");
     return [
       "Financial Intelligence Space의 Finnhub 시세·실적 캘린더 수집 작업이다. 아래 절차를 정확히 실행해라.",
       "",
@@ -744,35 +327,21 @@ async function startConnectorRefresh(
 ): Promise<ProviderRunResult> {
   const meta = CONNECTOR_JOB_META[job];
   const minuteBucket = new Date().toISOString().slice(0, 16);
-  const watch =
-    job === "finnhub"
-      ? (await ctx.db<typeof schema>().select().from(schema.watchlist)).map((w) => w.ticker)
-      : [];
-  const result = await ctx.agent.spawnTask(buildConnectorTaskMessage(job, watch, options.quotesOnly ?? false), {
+  const watch = job === "finnhub"
+    ? (await ctx.db<typeof schema>().select().from(schema.watchlist)).map((w) => w.ticker) : [];
+  // Stage 3 consensus rotation within the Finnhub free 60/min cap (<=58 calls).
+  const rotation = job === "finnhub" && !options.quotesOnly
+    ? await selectConsensusRotation(ctx, ["AAPL", "NVDA", "MSFT", ...watch], Math.max(0, 29 - 2 * watch.length)).catch(() => []) : [];
+  const result = await ctx.agent.spawnTask(buildConnectorTaskMessage(job, watch, options.quotesOnly ?? false, rotation.map((r) => r.symbol)), {
     expectsAction: meta.action,
     dedupeKey: `connector-${job}-${minuteBucket}`,
   });
   if (!result.ok) {
-    return {
-      provider: meta.provider,
-      ok: false,
-      skipped: false,
-      httpStatus: null,
-      itemCount: null,
-      error: `커넥터 수집 작업을 시작하지 못했습니다: ${result.error}`,
-      message: null,
-    };
+    return { provider: meta.provider, ok: false, skipped: false, httpStatus: null, itemCount: null, error: `커넥터 수집 작업을 시작하지 못했습니다: ${result.error}`, message: null };
   }
+  if (rotation.length > 0) await recordConsensusRequested(ctx, rotation).catch(() => undefined);
   await markProviderAttempt(ctx, meta.provider);
-  return {
-    provider: meta.provider,
-    ok: true,
-    skipped: false,
-    httpStatus: null,
-    itemCount: null,
-    error: null,
-    message: `${meta.label} 수집을 시작했습니다. 완료되면 실제 데이터가 자동으로 표시됩니다.`,
-  };
+  return { provider: meta.provider, ok: true, skipped: false, httpStatus: null, itemCount: null, error: null, message: `${meta.label} 수집을 시작했습니다. 완료되면 실제 데이터가 자동으로 표시됩니다.` };
 }
 
 // BLS blocks direct fetches from this environment (HTTP 403 verified) and
@@ -902,6 +471,9 @@ const JOB_DEFS: {
   { key: "weekly", labelKo: "주간 종합 분석", cadenceKo: "일요일 한국 시간 오후 6시", scheduleKo: "fm-weekly-sun · 매주 일요일 18:00 KST", callsKo: "저장 데이터 스냅샷 + 서술 에이전트 작업 1회" },
 ];
 
+// Gate-claimed starting lease; extended to the job timeout when the
+// run actually starts, expires on its own when the runner skips.
+const STARTING_LEASE_MS = 120_000;
 const JOB_TIMEOUT_MS: Record<JobKey, number> = {
   quotes: 12 * 60_000, news: 55 * 60_000, "fed-rss": 15 * 60_000,
   politics: 25 * 60_000, calendar: 40 * 60_000, "quality-audit": 15 * 60_000,
@@ -920,127 +492,6 @@ function opsSkip(jobKey: JobKey, message: string): OpsResult {
 }
 
 // --- US market calendar (NYSE rules, Eastern) ---
-function zonedParts(date: Date, timeZone: string) {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", hour12: false, weekday: "short",
-  }).formatToParts(date);
-  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
-  const weekdayMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-  return {
-    year: Number(get("year")), month: Number(get("month")), day: Number(get("day")),
-    minutes: (Number(get("hour")) % 24) * 60 + Number(get("minute")),
-    weekday: weekdayMap[get("weekday")] ?? 0,
-    dateStr: `${get("year")}-${get("month")}-${get("day")}`,
-  };
-}
-function dateStrOf(y: number, m: number, d: number): string {
-  return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-}
-function addDays(dateStr: string, days: number): string {
-  const [y = 1970, m = 1, d = 1] = dateStr.split("-").map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + days));
-  return dateStrOf(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
-}
-function weekdayOf(dateStr: string): number {
-  const [y = 1970, m = 1, d = 1] = dateStr.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
-}
-function nthWeekday(year: number, month: number, weekday: number, n: number): string {
-  let date = dateStrOf(year, month, 1);
-  while (weekdayOf(date) !== weekday) date = addDays(date, 1);
-  return addDays(date, (n - 1) * 7);
-}
-function lastWeekday(year: number, month: number, weekday: number): string {
-  let date = dateStrOf(year, month + 1, 1);
-  date = addDays(date, -1);
-  while (weekdayOf(date) !== weekday) date = addDays(date, -1);
-  return date;
-}
-function observedHoliday(dateStr: string): string {
-  const wd = weekdayOf(dateStr);
-  if (wd === 6) return addDays(dateStr, -1);
-  if (wd === 0) return addDays(dateStr, 1);
-  return dateStr;
-}
-function goodFriday(year: number): string {
-  // Computus for Easter Sunday, minus two days.
-  const a = year % 19, b = Math.floor(year / 100), c = year % 100;
-  const d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25);
-  const g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30;
-  const i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7;
-  const m = Math.floor((a + 11 * h + 22 * l) / 451);
-  const month = Math.floor((h + l - 7 * m + 114) / 31);
-  const day = ((h + l - 7 * m + 114) % 31) + 1;
-  return addDays(dateStrOf(year, month, day), -2);
-}
-function nyseHolidays(year: number): Set<string> {
-  return new Set([
-    observedHoliday(dateStrOf(year, 1, 1)),
-    nthWeekday(year, 1, 1, 3), // MLK Day
-    nthWeekday(year, 2, 1, 3), // Presidents Day
-    goodFriday(year),
-    lastWeekday(year, 5, 1), // Memorial Day
-    observedHoliday(dateStrOf(year, 6, 19)), // Juneteenth
-    observedHoliday(dateStrOf(year, 7, 4)),
-    nthWeekday(year, 9, 1, 1), // Labor Day
-    nthWeekday(year, 11, 4, 4), // Thanksgiving
-    observedHoliday(dateStrOf(year, 12, 25)),
-    observedHoliday(dateStrOf(year + 1, 1, 1)), // may fall on Dec 31
-  ]);
-}
-function isTradingDay(dateStr: string): boolean {
-  const wd = weekdayOf(dateStr);
-  if (wd === 0 || wd === 6) return false;
-  const year = Number(dateStr.slice(0, 4));
-  return !nyseHolidays(year).has(dateStr);
-}
-function earlyCloseMinutes(dateStr: string): number {
-  if (!isTradingDay(dateStr)) return 16 * 60;
-  const year = Number(dateStr.slice(0, 4));
-  const dayAfterThanksgiving = addDays(nthWeekday(year, 11, 4, 4), 1);
-  if (dateStr === dateStrOf(year, 7, 3) || dateStr === dayAfterThanksgiving || dateStr === dateStrOf(year, 12, 24)) {
-    return 13 * 60;
-  }
-  return 16 * 60;
-}
-interface MarketState {
-  etDate: string; etMinutes: number; weekday: number; tradingDay: boolean;
-  open: boolean; closeMinutes: number; phase: string; labelKo: string;
-}
-function marketState(now = new Date()): MarketState {
-  const et = zonedParts(now, "America/New_York");
-  const tradingDay = isTradingDay(et.dateStr);
-  const closeMinutes = earlyCloseMinutes(et.dateStr);
-  const open = tradingDay && et.minutes >= 9 * 60 + 30 && et.minutes < closeMinutes;
-  const phase = open ? "open"
-    : et.weekday === 0 || et.weekday === 6 ? "weekend"
-    : !tradingDay ? "holiday"
-    : et.minutes < 9 * 60 + 30 ? "pre" : "post";
-  const labelKo = open
-    ? `정규장 중 (동부 ${String(Math.floor(et.minutes / 60)).padStart(2, "0")}:${String(et.minutes % 60).padStart(2, "0")}, 마감 ${closeMinutes === 13 * 60 ? "13:00 조기 폐장" : "16:00"})`
-    : phase === "weekend" ? "주말 휴장"
-    : phase === "holiday" ? "미국 공휴일 휴장"
-    : phase === "pre" ? "개장 전" : "장 마감 후";
-  return { etDate: et.dateStr, etMinutes: et.minutes, weekday: et.weekday, tradingDay, open, closeMinutes, phase, labelKo };
-}
-function nextTradingOpenIso(now = new Date()): string | null {
-  const et = zonedParts(now, "America/New_York");
-  let date = et.dateStr;
-  if (!(isTradingDay(date) && et.minutes < 9 * 60 + 30)) date = addDays(date, 1);
-  for (let i = 0; i < 10 && !isTradingDay(date); i += 1) date = addDays(date, 1);
-  return easternToUtcIso(date, "09:30");
-}
-function nextSunday18KstIso(now = new Date()): string {
-  const kst = zonedParts(now, "Asia/Seoul");
-  let date = kst.dateStr;
-  if (!(kst.weekday === 0 && kst.minutes < 18 * 60)) {
-    do { date = addDays(date, 1); } while (weekdayOf(date) !== 0);
-  }
-  // 18:00 KST = 09:00 UTC same day.
-  return `${date}T09:00:00.000Z`;
-}
-
 // --- Job state / run recording ---
 async function ensureJobState(ctx: Ctx, key: JobKey) {
   const db = ctx.db<typeof schema>();
@@ -1059,7 +510,8 @@ async function ensureJobState(ctx: Ctx, key: JobKey) {
     .where(eq(schema.operationJobState.jobKey, key)).limit(1);
   return again[0] ?? {
     jobKey: key, enabled: secReady, autoPaused: false, consecutiveFailures: 0,
-    pausedUntil: null, lastCheckedAt: null, updatedAt: now,
+    pausedUntil: null, lastCheckedAt: null, leaseOwner: null,
+    leaseExpiresAt: null, heartbeatAt: null, lastSuccessAt: null, updatedAt: now,
   };
 }
 async function touchJobCheck(ctx: Ctx, key: JobKey): Promise<void> {
@@ -1091,7 +543,10 @@ async function startOperationRun(
     await db.delete(schema.operationRuns)
       .where(inArray(schema.operationRuns.id, stale.map((r) => r.id))).catch(() => undefined);
   }
-  return inserted[0]?.id ?? 0;
+  const runId = inserted[0]?.id ?? 0;
+  // Take over the gate's starting lease for the job timeout (P0-3).
+  if (runId > 0) await extendJobLeaseToRun(ctx, key, runId, JOB_TIMEOUT_MS[key]);
+  return runId;
 }
 const BACKOFF_MS = [15, 30, 60, 120, 240].map((m) => m * 60_000);
 async function finishOperationRun(
@@ -1112,7 +567,8 @@ async function finishOperationRun(
   const state = await ensureJobState(ctx, key);
   if (ok) {
     await db.update(schema.operationJobState).set({
-      consecutiveFailures: 0, autoPaused: false, pausedUntil: null, updatedAt: new Date(),
+      consecutiveFailures: 0, autoPaused: false, pausedUntil: null,
+      lastSuccessAt: new Date(), updatedAt: new Date(),
     }).where(eq(schema.operationJobState.jobKey, key));
   } else if (/used all your credits|크레딧/i.test(opts.error ?? "")) {
     // Credit exhaustion at agent-task start is not a provider failure:
@@ -1135,6 +591,7 @@ async function finishOperationRun(
       updatedAt: new Date(),
     }).where(eq(schema.operationJobState.jobKey, key));
   }
+  await releaseJobLease(ctx, key, `run:${runId}`);
 }
 // Ingest actions finish the running operation run for their job. When no
 // run is open (initial load, older manual path), the ingest itself is
@@ -1178,9 +635,9 @@ async function finishLatestOperationRun(
   const runId = await startOperationRun(ctx, key, "ingest", { apiCalls: opts.apiCalls ?? null });
   await finishOperationRun(ctx, runId, key, ok, opts);
 }
-// Gate: enabled / auto-paused / backoff / duplicate running run.
-// Stale running runs (no ingest within the job timeout) are closed as
-// failed so a lost agent task cannot block the job forever.
+// Gate: enabled / auto-paused / backoff / lease duplicate guard.
+// Dead running runs (heartbeat older than the job timeout) are
+// closed as failed so a lost agent task cannot block the job forever.
 async function gateJob(
   ctx: Ctx, key: JobKey, opts: { force?: boolean } = {},
 ): Promise<{ ok: boolean; reason: string }> {
@@ -1188,20 +645,62 @@ async function gateJob(
   const state = await ensureJobState(ctx, key);
   if (!opts.force) {
     if (!state.enabled) return { ok: false, reason: "작업이 일시 중지 상태입니다." };
-    if (state.autoPaused) return { ok: false, reason: "반복 실패로 자동 일시 중지됐습니다. 출처·설정에서 재개하세요." };
     if (state.pausedUntil && state.pausedUntil.getTime() > Date.now()) {
-      return { ok: false, reason: `실패 백오프 중입니다 (${state.pausedUntil.toISOString()}까지).` };
+      return {
+        ok: false,
+        reason: state.autoPaused
+          ? `반복 실패로 자동 일시 중지 중입니다. ${state.pausedUntil.toISOString()} 이후 half-open 재시도 1회가 자동 허용됩니다.`
+          : `실패 백오프 중입니다 (${state.pausedUntil.toISOString()}까지).`,
+      };
+    }
+    if (state.autoPaused) {
+      // Half-open circuit breaker: after the backoff window, allow
+      // exactly one probe run. Claiming it by pushing pausedUntil
+      // 30 minutes out means a crashed probe retries later instead
+      // of hammering the provider; finishOperationRun clears
+      // auto-pause on success and re-arms backoff on failure. This
+      // replaces the old manual-resume-only recovery that left the
+      // SEC job paused indefinitely.
+      await ctx.db<typeof schema>().update(schema.operationJobState)
+        .set({ pausedUntil: new Date(Date.now() + 30 * 60_000), updatedAt: new Date() })
+        .where(eq(schema.operationJobState.jobKey, key));
     }
   }
+  // Lease + heartbeat duplicate guard (P0-3). A running run whose
+  // heartbeat is younger than the job timeout is alive; one whose
+  // heartbeat (or, for pre-lease runs, start) is older is a dead
+  // execution — close it as failed and resume. The starting lease
+  // claim is atomic, so two concurrent gate checks cannot both pass;
+  // startOperationRun extends it to the job timeout, and a runner
+  // that skips after the gate leaves it to expire within
+  // STARTING_LEASE_MS.
   const last = await lastJobRun(ctx, key);
+  const leaseRow = await ensureJobState(ctx, key);
+  const heartbeatAgeMs = leaseRow.heartbeatAt
+    ? Date.now() - leaseRow.heartbeatAt.getTime()
+    : last
+      ? Date.now() - last.startedAt.getTime()
+      : Number.POSITIVE_INFINITY;
   if (last && last.status === "running") {
-    if (Date.now() - last.startedAt.getTime() < JOB_TIMEOUT_MS[key]) {
-      return { ok: false, reason: "같은 작업이 이미 실행 중이라 중복 실행을 건너뜁니다." };
+    if (heartbeatAgeMs < JOB_TIMEOUT_MS[key]) {
+      return {
+        ok: false,
+        reason: `같은 작업이 이미 실행 중이라 중복 실행을 건너뜁니다 (마지막 하트비트 ${Math.max(0, Math.round(heartbeatAgeMs / 60_000))}분 전).`,
+      };
     }
     await finishOperationRun(ctx, last.id, key, false, {
-      summary: "완료 기록 없이 시간 초과",
-      error: "수집 작업이 제한 시간 안에 결과를 저장하지 못했습니다. 기존 데이터는 유지됩니다.",
+      summary: "리스 만료 — 죽은 실행으로 판정해 종료",
+      error: "수집 작업이 제한 시간 안에 하트비트나 결과를 저장하지 못했습니다. 기존 데이터는 유지됩니다.",
     });
+  } else if (
+    leaseStateOf(leaseRow, Date.now()) === "active"
+    && heartbeatAgeMs < JOB_TIMEOUT_MS[key]
+  ) {
+    return { ok: false, reason: "같은 작업이 시작 중이거나 실행 중이라 중복 실행을 건너뜁니다 (리스 보유 중)." };
+  }
+  const owner = await claimJobLease(ctx, key, STARTING_LEASE_MS);
+  if (!owner) {
+    return { ok: false, reason: "같은 작업이 이미 실행 중이라 중복 실행을 건너뜁니다 (리스 경합)." };
   }
   return { ok: true, reason: "" };
 }
@@ -1314,6 +813,7 @@ async function runQuotesJob(
     // Daily history after the close + close news collection. History
     // failure never blocks the Finnhub price path.
     await runProvider(ctx, "quotes", { force: true }).catch(() => undefined);
+    await heartbeatJob(ctx, "quotes", `run:${runId}`, JOB_TIMEOUT_MS.quotes);
     await runProvider(ctx, "nasdaq", { force: true }).catch(() => undefined);
     await runNewsJob(ctx, "close", { reason: "증시 마감 별도 뉴스 수집" }).catch(() => undefined);
   }
@@ -1346,6 +846,7 @@ async function runPoliticsJob(ctx: Ctx, trigger: string, opts: { force?: boolean
     apiCalls: 133, agentTasks: 1, summary: "Federal Register 수집 + Congress.gov 수집 시작",
   });
   const fedreg = await runProvider(ctx, "fedreg", { force: true });
+  await heartbeatJob(ctx, "politics", `run:${runId}`, JOB_TIMEOUT_MS.politics);
   const congress = await startConnectorRefresh(ctx, "congress");
   if (!congress.ok) {
     await finishOperationRun(ctx, runId, "politics", fedreg.ok, {
@@ -1369,6 +870,7 @@ async function runCalendarJob(ctx: Ctx, trigger: string, opts: { force?: boolean
     runProvider(ctx, "calendar", { force: true }),
     runProvider(ctx, "treasury", { force: true }),
   ]);
+  await heartbeatJob(ctx, "calendar", `run:${runId}`, JOB_TIMEOUT_MS.calendar);
   const releases = await startConnectorRefresh(ctx, "fred-releases");
   const schedule = await startScheduleRefresh(ctx);
   if (!releases.ok && !schedule.ok) {
@@ -1424,7 +926,10 @@ async function runReleasesJob(ctx: Ctx, trigger: string, opts: { force?: boolean
     if (e.kind !== "indicator" || !e.startsAtUtc) return false;
     if (e.source !== "bls" && e.source !== "bea") return false;
     const start = new Date(e.startsAtUtc).getTime();
-    return start <= now - 5 * 60_000 && start >= now - 12 * 3600_000;
+    // 72h window: lastSuccess < release time below prevents duplicate
+    // collection, so a wider window only rescues releases whose 12h
+    // window was missed (e.g. no past calendar event remained).
+    return start <= now - 5 * 60_000 && start >= now - 72 * 3600_000;
   });
   const statuses = await db.select().from(schema.providerStatus);
   const lastSuccess = (provider: string) =>
@@ -1441,6 +946,13 @@ async function runReleasesJob(ctx: Ctx, trigger: string, opts: { force?: boolean
     const blsToday = zonedParts(new Date(lastSuccess("bls") || 0), "America/New_York").dateStr === market.etDate;
     if (!blsToday) due.add("bls");
   }
+  // Fallback: BEA releases are monthly/quarterly and past calendar
+  // events may not remain, so a missed window would skip BEA forever.
+  // On a weekday 09:00–11:00 ET, collect BEA when its last success is
+  // 6+ days old (weekly cadence, negligible API load).
+  if (!due.has("bea") && market.tradingDay && market.etMinutes >= 9 * 60 && market.etMinutes < 11 * 60) {
+    if (now - lastSuccess("bea") >= 6 * 24 * 3600_000) due.add("bea");
+  }
   if (opts.force) { due.add("bls"); due.add("bea"); }
   if (due.size === 0) return opsSkip("releases", "발표 후 수집이 필요한 BEA·BLS 일정이 없습니다.");
   const runId = await startOperationRun(ctx, "releases", trigger, {
@@ -1456,6 +968,7 @@ async function runReleasesJob(ctx: Ctx, trigger: string, opts: { force?: boolean
     blsOk = bls.ok; blsCount = bls.itemCount; blsError = bls.error;
   }
   if (due.has("bea")) {
+    await heartbeatJob(ctx, "releases", `run:${runId}`, JOB_TIMEOUT_MS.releases);
     const bea = await startConnectorRefresh(ctx, "bea");
     if (!bea.ok) {
       await finishOperationRun(ctx, runId, "releases", blsOk, {
@@ -1474,6 +987,12 @@ async function runReleasesJob(ctx: Ctx, trigger: string, opts: { force?: boolean
 }
 
 async function runSecJob(ctx: Ctx, trigger: string, opts: { force?: boolean } = {}): Promise<OpsResult> {
+  // Normalization window: skip cleanly without touching the failure
+  // counter or auto-pause state; completion resumes collection as-is.
+  if (await isNormalizationActive(ctx)) {
+    await touchJobCheck(ctx, "sec");
+    return opsSkip("sec", NORMALIZATION_PAUSE_MESSAGE);
+  }
   const email = await readContactEmail(ctx);
   if (email === DEFAULT_CONTACT_EMAIL) {
     await touchJobCheck(ctx, "sec");
@@ -1489,12 +1008,31 @@ async function runSecJob(ctx: Ctx, trigger: string, opts: { force?: boolean } = 
   if (!opts.force && since !== null && since < 25) return opsSkip("sec", "SEC 평일 30분 간격이 지나지 않았습니다.");
   const companies = await resolveSecCompanies(ctx);
   const runId = await startOperationRun(ctx, "sec", trigger, { apiCalls: companies.length + 10, summary: "SEC 공시·재무 수집" });
-  const result = await refreshCompanies(ctx, companies, false);
+  let result: { ok: boolean };
+  try {
+    result = await refreshCompanies(ctx, companies, false);
+  } catch (error) {
+    result = { ok: false };
+    void error;
+  }
+  // All-filer current-filings stream rides the same SEC job (no new
+  // cron) and runs before the financials batch so a batch failure can
+  // never starve it. A stream failure is noted but does not fail the
+  // job: the per-company submissions above are the primary record.
+  await heartbeatJob(ctx, "sec", `run:${runId}`, JOB_TIMEOUT_MS.sec);
+  let streamNote = "";
+  try {
+    const stream = await collectSecFilingStream(ctx, email, 100);
+    streamNote = ` 전종목 공시 스트림 ${stream.stored}건 저장`;
+  } catch (error) {
+    streamNote = ` 전종목 스트림 실패: ${error instanceof Error ? error.message : String(error)}`.slice(0, 160);
+  }
   // Financials are not limited to the core/watchlist filings targets:
   // each SEC run also collects the next 10 listed-equity companies' XBRL
   // facts grade-first (core, extended, watch, excluded; never-collected
   // first), so the full listed universe is covered over time and then
   // kept fresh stalest-first within grade priority.
+  await heartbeatJob(ctx, "sec", `run:${runId}`, JOB_TIMEOUT_MS.sec);
   let finNote = "";
   let finOk = true;
   try {
@@ -1506,12 +1044,19 @@ async function runSecJob(ctx: Ctx, trigger: string, opts: { force?: boolean } = 
     finOk = false;
     finNote = ` 재무 배치 실패: ${error instanceof Error ? error.message : String(error)}`.slice(0, 160);
   }
-  const ok = result.ok && finOk;
+  // Partial financials-batch failures (companies with no normalizable
+  // XBRL facts are retried stalest-first forever) must not fail the
+  // whole job: that re-armed auto-pause every half-open probe even
+  // though filings and the stream succeeded (2026-12-21 run 1018).
+  // The job fails only when filings fail or the batch collected
+  // nothing at all.
+  const finTotalFailure = !finOk && finNote.includes("재무 배치 실패");
+  const ok = result.ok && !finTotalFailure;
   await finishOperationRun(ctx, runId, "sec", ok, {
-    summary: `${result.ok ? "SEC 공시 수집 완료" : "SEC 공시 수집 일부 실패 (기존 공시 유지)"}.${finNote}`,
+    summary: `${result.ok ? "SEC 공시 수집 완료" : "SEC 공시 수집 일부 실패 (기존 공시 유지)"}.${finNote}${streamNote}`,
     error: ok ? null : "기업별 실패 사유는 호출 기록·재무 커버리지 참조",
   });
-  return { jobKey: "sec", ok, skipped: false, message: `${result.ok ? "SEC 공시를 수집했습니다." : "SEC 수집 일부 실패, 기존 공시는 유지됩니다."}${finNote}`, runId };
+  return { jobKey: "sec", ok, skipped: false, message: `${result.ok ? "SEC 공시를 수집했습니다." : "SEC 수집 일부 실패, 기존 공시는 유지됩니다."}${finNote}${streamNote}`, runId };
 }
 
 // --- Quality audit & evaluation (stored records only) ---
@@ -1680,6 +1225,30 @@ async function runQualityAuditJob(ctx: Ctx, trigger: string, opts: { force?: boo
 async function runWeeklyJob(ctx: Ctx, trigger: string, opts: { force?: boolean } = {}): Promise<OpsResult> {
   const gate = await gateJob(ctx, "weekly", { force: opts.force });
   if (!gate.ok) return opsSkip("weekly", gate.reason);
+  // Roadmap data refresh rides the weekly job (no new cron): adjusted
+  // prices, auction results, consensus sync, news tags, quarantine queue.
+  let roadmapBootstrap: unknown = null;
+  try {
+    roadmapBootstrap = await createRoadmapActions({
+      readContactEmail: (c) => readContactEmail(c),
+      defaultContactEmail: DEFAULT_CONTACT_EMAIL,
+    }).bootstrapRoadmapData.handler(ctx, {});
+  } catch (error) {
+    roadmapBootstrap = { error: error instanceof Error ? error.message : String(error) };
+  }
+  // Free official data (FINRA/SEC Form4+13F/CFTC/CBOE/EIA/NY Fed/House
+  // PTR) also rides the weekly job; per-source gates inside
+  // collectFreeData keep each source at its publication cadence, and
+  // the daily artifact-action schedule covers the daily sources.
+  let freeDataBootstrap: unknown = null;
+  try {
+    freeDataBootstrap = await createFreeDataActions({
+      readContactEmail: (c) => readContactEmail(c),
+      defaultContactEmail: DEFAULT_CONTACT_EMAIL,
+    }).collectFreeData.handler(ctx, { force: false, only: [], symbols: [] });
+  } catch (error) {
+    freeDataBootstrap = { error: error instanceof Error ? error.message : String(error) };
+  }
   const db = ctx.db<typeof schema>();
   const kst = zonedParts(new Date(), "Asia/Seoul");
   const weekKey = kst.dateStr;
@@ -1726,7 +1295,11 @@ async function runWeeklyJob(ctx: Ctx, trigger: string, opts: { force?: boolean }
   // Historical context from the full stored history: long-run mean,
   // percentile rank of the latest value, and 1-week/1-month/1-year
   // changes, each with its sample range and method.
-  const obsMap = await loadObservationMap(ctx);
+  const obsMap = await loadObservationMap(ctx, [
+    "fred:USREC", "fred:DGS10", "fred:BAMLH0A0HYM2", "fred:BAA10YM", "fred:VIXCLS",
+    "bls:CUSR0000SA0", "bls:LNS14000000", "bea:GDP_GROWTH_Q", "fred:NFCI",
+    "fred:NFCICREDIT", "fred:ANFCI", "fred:T10Y2Y",
+  ]);
   const recessionMonths = new Set(
     (obsMap.get("fred:USREC") ?? []).filter((pt) => pt.value >= 1).map((pt) => pt.date.slice(0, 7)),
   );
@@ -1795,6 +1368,8 @@ async function runWeeklyJob(ctx: Ctx, trigger: string, opts: { force?: boolean }
     })),
     etfWeeklyChangePct: Object.fromEntries(["SPY", "QQQ", "DIA", "IWM"].map((s) => [s, weeklyChange(s)])),
     keyIndicators, upcoming,
+    roadmapBootstrap,
+    freeDataBootstrap,
     operations: {
       runs7d: runs7d.length,
       succeeded: runs7d.filter((r) => r.status === "succeeded").length,
@@ -1824,14 +1399,25 @@ async function runWeeklyJob(ctx: Ctx, trigger: string, opts: { force?: boolean }
   const spawn = await ctx.agent.spawnTask(message, {
     expectsAction: "ingestWeeklyAnalysis", dedupeKey: `weekly-${weekKey}`,
   });
-  if (!spawn.ok) {
-    await finishOperationRun(ctx, runId, "weekly", true, {
-      summary: "주간 스냅샷 생성 완료 (서술 작업 시작 실패)",
-      error: null, detail: { spawnError: spawn.error },
-    });
-    return { jobKey: "weekly", ok: true, skipped: false, message: "주간 스냅샷을 생성했습니다. 서술 분석 작업은 시작하지 못했습니다.", runId };
-  }
-  return { jobKey: "weekly", ok: true, skipped: false, message: "주간 종합 분석을 시작했습니다.", runId };
+  // The snapshot is the weekly job's success record: finish the run
+  // now (SLA/last-success move) and track the narrative separately
+  // via weekly_reports.narrative. Waiting for the narrative ingest
+  // left the job with no success record at all when the agent task
+  // never returned (2026-12-20 snapshot + narrative existed, weekly
+  // run history was empty).
+  await finishOperationRun(ctx, runId, "weekly", true, {
+    summary: spawn.ok
+      ? "주간 스냅샷 생성 완료 · 서술 분석 작업 시작 (서술 대기)"
+      : "주간 스냅샷 생성 완료 (서술 작업 시작 실패)",
+    error: null,
+    detail: { weekKey, narrativePending: spawn.ok, spawnError: spawn.ok ? null : spawn.error },
+  });
+  return {
+    jobKey: "weekly", ok: true, skipped: false, runId,
+    message: spawn.ok
+      ? "주간 스냅샷을 생성하고 서술 분석을 시작했습니다."
+      : "주간 스냅샷을 생성했습니다. 서술 분석 작업은 시작하지 못했습니다.",
+  };
 }
 
 async function runJobByKey(ctx: Ctx, key: JobKey, trigger: string, force: boolean): Promise<OpsResult> {
@@ -1861,21 +1447,53 @@ function formatIssueDetail(error: { issues: { path: PropertyKey[]; code: string 
   return parts.length ? ` (${parts.join(", ")})` : "";
 }
 
+// Dashboard poll response (P0-2): the client sends its last version
+// token; when nothing the dashboard derives from has changed, the
+// server returns only { unchanged: true, version } and the client
+// keeps its cached payload instead of resending ~210KB every minute.
+// The full payload (dashboard-data.ts) is snapshot-cached under the
+// version token and carries per-response server segment timing.
+const dashboardResponse = z.union([
+  z.object({ unchanged: z.literal(true), version: z.string() }),
+  dashboardPayloadSchema.extend({ timing: dashboardTimingSchema }),
+]);
+
 export const Actions = {
   ...createResearchActions(),
-  ...createInstituteActions(),
-  ...createIntelligenceActions(),
-  ...createAgentActions(),
-  ...createEmpiricalActions(),
+  ...createFrozenResearchActions(),
   ...createUniverseActions({
     readContactEmail: (ctx) => readContactEmail(ctx),
     defaultContactEmail: DEFAULT_CONTACT_EMAIL,
   }),
   ...createAlertActions({ marketState: () => marketState() }),
   ...createTerminalActions(),
+  ...createShellStateActions(),
+  ...createPersistenceActions(),
+  ...createRoadmapActions({
+    readContactEmail: (ctx) => readContactEmail(ctx),
+    defaultContactEmail: DEFAULT_CONTACT_EMAIL,
+  }),
+  ...createFreeDataActions({
+    readContactEmail: (ctx) => readContactEmail(ctx),
+    defaultContactEmail: DEFAULT_CONTACT_EMAIL,
+  }),
+  ...createIntegrityActions(),
+  ...createP22MeasurementActions(),
+  ...createSecurityMasterActions(),
+  ...createGradeHistoryActions(),
+  ...createAttributeHistoryActions(), // stage-4 history accumulation
+  ...createPointInTimeActions(),
+  ...createCusipLinkActions({
+    readContactEmail: (ctx) => readContactEmail(ctx),
+    defaultContactEmail: DEFAULT_CONTACT_EMAIL,
+  }),
+  ...createObservabilityActions(),
+  ...createOpsVerificationActions({ readContactEmail: (ctx) => readContactEmail(ctx), defaultContactEmail: DEFAULT_CONTACT_EMAIL }),
+  ...createCompletenessActions(), // stage-1 completeness matrix
+  ...createEmptyLoopActions(), // stage-5 empty-loop status
+  ...createPriceChartActions(), // stage-1 price chart
   ...createPractitionerActions(),
   ...createPractitionerMarketActions(),
-  ...createOptimizationActions(),
   ...createHistoryActions({
     readContactEmail: (ctx) => readContactEmail(ctx),
     refreshSecFilings: async (ctx) => {
@@ -1992,7 +1610,7 @@ export const Actions = {
         summary: result.ok ? "SEC 공시 수동 수집 완료" : "SEC 공시 수동 수집 일부 실패 (기존 공시 유지)",
         error: result.ok ? null : "기업별 실패 사유는 호출 기록 참조",
       });
-      ctx.invalidateQueries();
+      invalidate(ctx, "sec", "operations", "dashboard");
       return result;
     },
   }),
@@ -2021,117 +1639,49 @@ export const Actions = {
       await db.update(schema.operationJobState).set({
         enabled: args.email !== DEFAULT_CONTACT_EMAIL, updatedAt: new Date(),
       }).where(eq(schema.operationJobState.jobKey, "sec"));
-      ctx.invalidateQueries();
+      invalidate(ctx, "sec");
       return { contactEmail: args.email };
     },
   }),
   getDashboard: defineAction({
     description:
-      "Returns the home dashboard: latest verified news, indicator summaries with sparklines, market quotes, recent policy events, latest major SEC filings, and provider connection status. Reads stored data only.",
-    request: z.object({}),
-    response: z.object({
-      news: z.array(newsListItemSchema),
-      newsTotal: z.number(),
-      indicators: z.array(indicatorSummarySchema),
-      quotes: z.array(quoteSchema),
-      policy: z.array(policyEventSchema),
-      secMajor: z.array(filingSchema),
-      providers: z.array(providerStatusSchema),
-      newsLastIngestAt: z.string().nullable(),
-      newsLastRunNote: z.string().nullable(),
-      newsLastRun: z
-        .object({
-          finishedAt: z.string(),
-          inserted: z.number(),
-          updated: z.number(),
-          excluded: z.number(),
-          totalAfter: z.number(),
-          verification: z.record(z.string(), z.number()),
-        })
-        .nullable(),
-      watchlist: z.array(z.string()),
-    }),
-    async handler(ctx) {
-      const db = ctx.db<typeof schema>();
-      const [newsRows, allNews, indicators, quotes, policyRows, filingRows, providers, watchRows] =
-        await Promise.all([
-          db
-            .select()
-            .from(schema.newsEvents)
-            .orderBy(desc(schema.newsEvents.updatedAt))
-            .limit(30),
-          db.all<{ n: number }>(sql`SELECT count(*) AS n FROM news_events`),
-          loadIndicatorSummaries(ctx),
-          loadQuotes(ctx),
-          db
-            .select()
-            .from(schema.policyEvents)
-            .orderBy(desc(schema.policyEvents.publishedAt), desc(schema.policyEvents.id))
-            .limit(40),
-          db
-            .select()
-            .from(schema.filings)
-            .orderBy(desc(schema.filings.acceptanceDatetime))
-            .limit(200),
-          loadProviderStatuses(ctx),
-          db.select().from(schema.watchlist),
-        ]);
-      const majorForms = new Set(["10-K", "10-Q", "8-K", "DEF 14A", "20-F", "6-K", "S-1"]);
+      "Returns the home dashboard: latest verified news, indicator summaries with downsampled sparklines, market quotes with server-computed period returns, recent policy events, and provider connection status. Reads stored data only; the assembled payload is snapshot-cached under its version token and the response carries server segment timing (timing.fromSnapshot says whether the stored payload was served). Pass the previous response's version as ifVersion to get { unchanged: true, version } instead of the full payload when nothing has changed.",
+    request: z.object({ ifVersion: z.string().max(200).optional() }),
+    response: dashboardResponse,
+    async handler(ctx, args): Promise<z.infer<typeof dashboardResponse>> {
+      const started = performance.now();
+      // Version first: if data changes during the load below, the
+      // payload is newer than the token and the next poll refetches —
+      // the safe direction. The token doubles as the snapshot
+      // fingerprint: equal token means identical payload.
+      const version = await dashboardDataVersion(ctx);
+      const versionMs = Math.round(performance.now() - started);
+      if (args.ifVersion !== undefined && args.ifVersion === version) {
+        return { unchanged: true, version };
+      }
+      let segments: { key: string; labelKo: string; ms: number }[] = [];
+      const snap = await getOrComputeSnapshot(
+        ctx, DASHBOARD_SNAPSHOT_KEY, version, async () => {
+          const assembled = await loadDashboardPayload(ctx, version);
+          segments = assembled.segments;
+          return assembled.payload;
+        },
+      );
+      if (snap.fromCache) {
+        segments = [{
+          key: "snapshot", labelKo: "스냅샷 읽기",
+          ms: Math.max(0, Math.round(performance.now() - started) - versionMs),
+        }];
+      }
       return {
-        news: await loadNewsItems(ctx, newsRows),
-        newsTotal: Number(allNews[0]?.n ?? 0),
-        indicators,
-        quotes,
-        policy: policyRows.map(toPolicyEvent),
-        secMajor: filingRows
-          .filter((f) => majorForms.has(f.form))
-          .slice(0, 10)
-          .map((row) => ({
-            ticker: row.ticker,
-            accessionNumber: row.accessionNumber,
-            form: row.form,
-            filingDate: row.filingDate,
-            reportDate: row.reportDate,
-            acceptanceDatetime: row.acceptanceDatetime,
-            primaryDocDescription: row.primaryDocDescription,
-            items: row.items,
-            documentUrl: row.documentUrl,
-            indexUrl: row.indexUrl,
-          })),
-        providers,
-        newsLastIngestAt: await readSettingValue(ctx, "news_last_ingest_at"),
-        newsLastRunNote: await readSettingValue(ctx, "news_last_run_note"),
-        newsLastRun: await (async () => {
-          const runs = await db
-            .select()
-            .from(schema.newsRuns)
-            .orderBy(desc(schema.newsRuns.id))
-            .limit(1);
-          const run = runs[0];
-          if (!run) return null;
-          let verification: Record<string, number> = {};
-          try {
-            const parsed: unknown = JSON.parse(run.verificationJson ?? "{}");
-            if (isRecord(parsed)) {
-              verification = Object.fromEntries(
-                Object.entries(parsed).filter(
-                  (entry): entry is [string, number] => typeof entry[1] === "number",
-                ),
-              );
-            }
-          } catch {
-            verification = {};
-          }
-          return {
-            finishedAt: run.finishedAt.toISOString(),
-            inserted: run.inserted,
-            updated: run.updated,
-            excluded: run.excluded,
-            totalAfter: run.totalAfter,
-            verification,
-          };
-        })(),
-        watchlist: watchRows.map((w) => w.ticker),
+        ...snap.payload,
+        timing: {
+          versionMs,
+          totalMs: Math.round(performance.now() - started),
+          fromSnapshot: snap.fromCache,
+          snapshotPersisted: snap.persisted,
+          segments,
+        },
       };
     },
   }),
@@ -2509,7 +2059,7 @@ export const Actions = {
           updated: result.itemCount, error: result.error,
         });
       }
-      ctx.invalidateQueries();
+      invalidate(ctx, "collection");
       return { result };
     },
   }),
@@ -2520,11 +2070,14 @@ export const Actions = {
     request: z.object({
       provider: z.enum(["fred", "bea"]),
       payloadBase64: z.string().min(2).max(48_000_000),
+      payloadSha256: payloadSha256Schema,
+      idempotencyKey: idempotencyKeySchema,
       backfillJob: z.string().max(40).nullable().optional(),
       chunkLabel: z.string().max(80).nullable().optional(),
     }),
-    response: z.object({ result: providerRunSchema }),
+    response: z.object({ result: providerRunSchema, duplicate: z.boolean().optional() }),
     async handler(ctx, args) {
+    return withIngestGuard(ctx, "ingestConnectorData", args, async () => {
       const provider = args.provider;
       const endpoint =
         provider === "fred"
@@ -2552,7 +2105,7 @@ export const Actions = {
         await finishLatestOperationRun(ctx, [provider === "fred" ? "fred" : "releases"], false, {
           summary: `${provider.toUpperCase()} 수집 실패 (기존 데이터 유지)`, error,
         });
-        ctx.invalidateQueries();
+        invalidate(ctx, "indicators", "operations");
         return { provider, ok: false, skipped: false, httpStatus, itemCount: null, error, message: null };
       };
 
@@ -2697,7 +2250,7 @@ export const Actions = {
       await finishLatestOperationRun(ctx, [provider === "fred" ? "fred" : "releases"], true, {
         summary: `${provider.toUpperCase()} 관측값 ${total}건 저장`, updated: total,
       });
-      ctx.invalidateQueries();
+      invalidate(ctx, "indicators", "operations");
       return {
         result: {
           provider,
@@ -2712,15 +2265,17 @@ export const Actions = {
               : null,
         },
       };
-    },
+    });
+  },
   }),
 
   ingestFinnhubData: defineAction({
     description:
       "Receives Finnhub quotes and earnings-calendar rows collected through the custom.finnhub Secure Vault connector as a base64 JSON file, stores prices for the tracked ETF proxies/sector ETFs/stocks/watchlist (preserving daily history), stores earnings dates with EPS/revenue estimates as unconfirmed vendor schedule entries, and records the provider outcome. Contains no credentials.",
-    request: z.object({ payloadBase64: z.string().min(2).max(8_000_000) }),
-    response: z.object({ result: providerRunSchema }),
+    request: z.object({ payloadBase64: z.string().min(2).max(8_000_000), payloadSha256: payloadSha256Schema, idempotencyKey: idempotencyKeySchema }),
+    response: z.object({ result: providerRunSchema, duplicate: z.boolean().optional() }),
     async handler(ctx, args) {
+    return withIngestGuard(ctx, "ingestFinnhubData", args, async () => {
       const endpoint =
         "https://finnhub.io/api/v1/quote + /calendar/earnings (custom.finnhub 커넥터)";
       const db = ctx.db<typeof schema>();
@@ -2737,7 +2292,7 @@ export const Actions = {
         await finishLatestOperationRun(ctx, ["quotes"], false, {
           summary: "Finnhub 시세 수집 실패 (기존 시세 유지)", error,
         });
-        ctx.invalidateQueries();
+        invalidate(ctx, "quotes", "calendar", "operations");
         return { provider: "finnhub", ok: false, skipped: false, httpStatus, itemCount: null, error, message: null };
       };
 
@@ -2865,11 +2420,10 @@ export const Actions = {
       // and the EPS estimate is labeled as Finnhub's consensus. The id
       // matches the IR agent task's id, so an IR confirmation for the
       // same date replaces this row instead of duplicating it.
-      const today = new Date().toISOString().slice(0, 10);
       const hourLabel = (hour: string | null | undefined) =>
         hour === "bmo" ? "장전 발표 예정" : hour === "amc" ? "장후 발표 예정" : hour === "dmh" ? "장중 발표 예정" : null;
       const earningsEvents: CalendarEventInput[] = parsed.data.earnings
-        .filter((e) => e.date >= today)
+        .filter((e) => e.date >= new Date(Date.now() - 14 * 86400_000).toISOString().slice(0, 10))
         .map((e) => {
           const periodParts = [
             e.year && e.quarter ? `${e.year} 회계연도 ${e.quarter}분기` : null,
@@ -2899,13 +2453,18 @@ export const Actions = {
       // Keep the calendar readable: tracked symbols always, plus the
       // soonest market-wide rows. The full vendor list stays out.
       const trackedSymbols = new Set(["AAPL", "NVDA", "MSFT", ...watch.map((w) => w.ticker)]);
-      const keptEarnings = [
-        ...earningsEvents.filter((e) => trackedSymbols.has(e.id.split(":")[1] ?? "")),
-        ...earningsEvents
-          .filter((e) => !trackedSymbols.has(e.id.split(":")[1] ?? ""))
-          .slice(0, 60),
-      ];
+      const gradeRows = await db.all<{ symbol: string; grade: string }>(sql`SELECT symbol, COALESCE(grade, provisional_grade, 'unclassified') AS grade FROM universe_members WHERE listed = 1`);
+      const gradeRank = new Map(gradeRows.map((r) => [r.symbol, r.grade === "core" ? 0 : r.grade === "extended" ? 1 : 2]));
+      const keptEarnings = [...earningsEvents].sort((a, b) => {
+        const rank = (e: CalendarEventInput) => trackedSymbols.has(e.id.split(":")[1] ?? "") ? -1 : gradeRank.get(e.id.split(":")[1] ?? "") ?? 3;
+        return rank(a) - rank(b) || a.eventDate.localeCompare(b.eventDate);
+      }).slice(0, 220);
       const { saved: savedEarnings } = await saveCalendarEvents(ctx, keptEarnings);
+      // Consensus material rides every earnings ingest (daily at the
+      // close), not only the weekly bootstrap: value changes become
+      // revision snapshots, unchanged values write nothing.
+      await createRoadmapActions({ readContactEmail: (c) => readContactEmail(c), defaultContactEmail: DEFAULT_CONTACT_EMAIL })
+        .syncConsensusSnapshots.handler(ctx, { earnings: parsed.data.earnings }).catch(() => undefined);
 
       const failures = [...parsed.data.failures, ...rejected];
       if (storedQuotes === 0) {
@@ -2927,7 +2486,7 @@ export const Actions = {
         summary: `Finnhub 시세 ${storedQuotes}종목, 실적 일정 ${savedEarnings}건 저장`,
         updated: storedQuotes + savedEarnings,
       });
-      ctx.invalidateQueries();
+      invalidate(ctx, "quotes", "calendar", "operations");
       return {
         result: {
           provider: "finnhub",
@@ -2941,7 +2500,8 @@ export const Actions = {
             (failures.length > 0 ? ` 일부 실패: ${failures.join(", ")}` : ""),
         },
       };
-    },
+    });
+  },
   }),
 
   refreshAllData: defineAction({
@@ -2950,13 +2510,20 @@ export const Actions = {
     request: z.object({
       force: z.boolean().default(true),
       initial: z.boolean().default(false),
+      idempotencyKey: idempotencyKeySchema,
     }),
     response: z.object({
       results: z.array(providerRunSchema),
       secOk: z.boolean(),
       newsStarted: z.boolean(),
+      duplicate: z.boolean().optional(),
     }),
     async handler(ctx, args) {
+    return withIdempotency(ctx, {
+        action: "refreshAllData", key: args.idempotencyKey,
+        payload: { ...args, idempotencyKey: undefined },
+        isSuccess: (r) => (r as { ok?: boolean }).ok !== false,
+      }, async () => {
       // One full refresh starts four connector agent tasks; repeating it
       // within minutes only burns credits (a root cause of the Dec 2026
       // auto-pauses). Guard repeats for 5 minutes.
@@ -3002,9 +2569,10 @@ export const Actions = {
           Date.now() - new Date(lastIngest).getTime() > 6 * 3600 * 1000;
         if (stale) newsStarted = (await startNewsSpawn(ctx)).ok;
       }
-      ctx.invalidateQueries();
+      invalidate(ctx, "collection");
       return { results, secOk: sec.ok, newsStarted };
-    },
+    });
+  },
   }),
 
 
@@ -3195,7 +2763,7 @@ export const Actions = {
           : `뉴스 신규 ${inserted}건, 기존 사건 갱신 ${updated}건, 제외 ${excluded}건`,
         inserted, updated, excluded,
       });
-      ctx.invalidateQueries();
+      invalidate(ctx, "news", "operations");
       return { inserted, updated, excluded, total: all.length };
     },
   }),
@@ -3425,7 +2993,19 @@ export const Actions = {
       }),
     }),
     async handler(ctx) {
-      const obs = await loadObservationMap(ctx);
+      const obs = await loadObservationMap(ctx, [
+        "bea:CORE_PCE_PRICE_M", "bea:DISPOSABLE_INCOME_M", "bea:GDP_CONTRIB_EQUIP_Q",
+        "bea:GDP_CONTRIB_GOV_Q", "bea:GDP_CONTRIB_INVENTORY_Q", "bea:GDP_CONTRIB_INVEST_Q",
+        "bea:GDP_CONTRIB_IP_Q", "bea:GDP_CONTRIB_NETEXPORT_Q", "bea:GDP_CONTRIB_PCE_Q",
+        "bea:GDP_CONTRIB_RESIDENTIAL_Q", "bea:GDP_CONTRIB_STRUCTURES_Q", "bea:GDP_GROWTH_Q",
+        "bea:PCE_LEVEL_M", "bea:PCE_PRICE_M", "bea:PERSONAL_INCOME_M", "bea:SAVING_RATE_M",
+        "bls:CUSR0000SA0", "bls:CUSR0000SA0L1E",
+        "fred:ANFCI", "fred:BAA10Y", "fred:BAA10YM", "fred:BAMLC0A0CM", "fred:BAMLH0A0HYM2",
+        "fred:DFII10", "fred:DGS1", "fred:DGS10", "fred:DGS2", "fred:DGS20", "fred:DGS30",
+        "fred:DGS3MO", "fred:DGS5", "fred:DGS7", "fred:M2SL", "fred:NFCI", "fred:NFCICREDIT",
+        "fred:NFCILEVERAGE", "fred:NFCIRISK", "fred:STLFSI4", "fred:T10Y2Y", "fred:T10Y3M",
+        "fred:T10YIE", "fred:VIXCLS", "fred:WALCL",
+      ]);
       const get = (id: string) => obs.get(id);
       const contributionDefs: [string, string][] = [
         ["bea:GDP_CONTRIB_PCE_Q", "개인소비"],
@@ -3670,7 +3250,7 @@ export const Actions = {
         .insert(schema.userState)
         .values(next)
         .onConflictDoUpdate({ target: schema.userState.eventId, set: next });
-      ctx.invalidateQueries();
+      invalidate(ctx, "news");
       return { ok: true };
     },
   }),
@@ -3695,32 +3275,51 @@ export const Actions = {
       // Finnhub price + earnings for the new ticker arrive via its
       // connector task; the finance channel above filled the history.
       await startConnectorRefresh(ctx, "finnhub");
-      ctx.invalidateQueries();
+      invalidate(ctx, "watchlist");
       return { ok: result.ok, result };
     },
   }),
 
   removeWatch: defineAction({
-    description: "Removes a ticker from the watchlist and deletes its stored quote row.",
-    request: z.object({ ticker: z.string().trim().min(1).max(12) }),
-    response: z.object({ ok: z.boolean() }),
+    description:
+      "Removes a ticker from the watchlist and deletes its stored quote row. Destructive: requires confirm=true; an optional idempotencyKey makes retries replay the first result instead of re-executing.",
+    request: z.object({
+      ticker: z.string().trim().min(1).max(12),
+      confirm: z.boolean().default(false),
+      idempotencyKey: idempotencyKeySchema,
+    }),
+    response: z.object({
+      ok: z.boolean(), messageKo: z.string(), duplicate: z.boolean().optional(),
+    }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      await db.delete(schema.watchlist).where(eq(schema.watchlist.ticker, args.ticker));
-      if (!INSTRUMENTS.some((i) => i.key === args.ticker)) {
-        await db.delete(schema.quotes).where(eq(schema.quotes.symbol, args.ticker));
+      if (!args.confirm) {
+        return {
+          ok: false,
+          messageKo: "관심 해제는 저장 시세 행까지 삭제합니다. confirm=true로 다시 호출하세요.",
+        };
       }
-      ctx.invalidateQueries();
-      return { ok: true };
+      return withIdempotency(ctx, {
+        action: "removeWatch", key: args.idempotencyKey,
+        payload: { ticker: args.ticker },
+      }, async () => {
+        const db = ctx.db<typeof schema>();
+        await db.delete(schema.watchlist).where(eq(schema.watchlist.ticker, args.ticker));
+        if (!INSTRUMENTS.some((i) => i.key === args.ticker)) {
+          await db.delete(schema.quotes).where(eq(schema.quotes.symbol, args.ticker));
+        }
+        invalidate(ctx, "watchlist");
+        return { ok: true, messageKo: `${args.ticker} 관심 기업을 해제했습니다.` };
+      });
     },
   }),
 
   ingestCongressData: defineAction({
     description:
       "Receives bills and committee meetings collected through the custom.congress-gov Secure Vault connector as a base64 JSON file, derives each bill's legislative stage from its full action list, stores bills, hearing calendar entries, and records the provider outcome. Contains no credentials.",
-    request: z.object({ payloadBase64: z.string().min(2).max(16_000_000) }),
-    response: z.object({ result: providerRunSchema }),
+    request: z.object({ payloadBase64: z.string().min(2).max(16_000_000), payloadSha256: payloadSha256Schema, idempotencyKey: idempotencyKeySchema }),
+    response: z.object({ result: providerRunSchema, duplicate: z.boolean().optional() }),
     async handler(ctx, args) {
+    return withIngestGuard(ctx, "ingestCongressData", args, async () => {
       const db = ctx.db<typeof schema>();
       const endpoint = "https://api.congress.gov/v3/bill (custom.congress-gov 커넥터)";
       const statusRows = await db
@@ -3736,7 +3335,7 @@ export const Actions = {
         await finishLatestOperationRun(ctx, ["politics"], false, {
           summary: "Congress.gov 수집 실패 (기존 법안 유지)", error,
         });
-        ctx.invalidateQueries();
+        invalidate(ctx, "policy", "calendar", "operations");
         return {
           result: {
             provider: "congress", ok: false, skipped: false, httpStatus,
@@ -3920,7 +3519,7 @@ export const Actions = {
       await finishLatestOperationRun(ctx, ["politics"], true, {
         summary: `Congress.gov 법안 ${billCount}건 저장`, updated: billCount,
       });
-      ctx.invalidateQueries();
+      invalidate(ctx, "policy", "calendar", "operations");
       return {
         result: {
           provider: "congress", ok: true, skipped: false,
@@ -3930,7 +3529,8 @@ export const Actions = {
             : null,
         } as ProviderRunResult,
       };
-    },
+    });
+  },
   }),
 
   getBills: defineAction({
@@ -4050,11 +3650,14 @@ export const Actions = {
       "Receives ALFRED vintage history collected through the custom.fred connector (output_type=1 real-time periods) as a base64 JSON file and stores every vintage of every period, so first-release and revised values stay distinguishable.",
     request: z.object({
       payloadBase64: z.string().min(2).max(64_000_000),
+      payloadSha256: payloadSha256Schema,
+      idempotencyKey: idempotencyKeySchema,
       backfillJob: z.string().max(40).nullable().optional(),
       chunkLabel: z.string().max(80).nullable().optional(),
     }),
-    response: z.object({ result: providerRunSchema }),
+    response: z.object({ result: providerRunSchema, duplicate: z.boolean().optional() }),
     async handler(ctx, args) {
+    return withIngestGuard(ctx, "ingestVintages", args, async () => {
       const db = ctx.db<typeof schema>();
       const endpoint = "https://api.stlouisfed.org/fred/series/observations?output_type=1 (ALFRED 빈티지, custom.fred 커넥터)";
       const startedAt = new Date();
@@ -4142,7 +3745,7 @@ export const Actions = {
           counts: { vintageRows: total },
         });
       }
-      ctx.invalidateQueries();
+      invalidate(ctx, "vintages", "operations", "dashboard");
       return {
         result: {
           provider: "fred", ok: total > 0, skipped: false,
@@ -4151,7 +3754,8 @@ export const Actions = {
           message: parsed.data.failures.length ? `일부 실패: ${parsed.data.failures.join(", ")}` : null,
         } as ProviderRunResult,
       };
-    },
+    });
+  },
   }),
 
 
@@ -4227,9 +3831,10 @@ export const Actions = {
   ingestReleaseCalendar: defineAction({
     description:
       "Receives FRED release-calendar dates collected through the custom.fred connector and stores them as calendar events with each agency's standard Eastern release time.",
-    request: z.object({ payloadBase64: z.string().min(2).max(4_000_000) }),
-    response: z.object({ result: providerRunSchema }),
+    request: z.object({ payloadBase64: z.string().min(2).max(4_000_000), payloadSha256: payloadSha256Schema, idempotencyKey: idempotencyKeySchema }),
+    response: z.object({ result: providerRunSchema, duplicate: z.boolean().optional() }),
     async handler(ctx, args) {
+    return withIngestGuard(ctx, "ingestReleaseCalendar", args, async () => {
       const startedAt = new Date();
       let payload: unknown;
       try {
@@ -4293,7 +3898,7 @@ export const Actions = {
         error: null,
         startedAt,
       });
-      ctx.invalidateQueries();
+      invalidate(ctx, "calendar", "operations", "dashboard");
       return {
         result: {
           provider: "calendar", ok: true, skipped: false,
@@ -4301,7 +3906,8 @@ export const Actions = {
           message: parsed.data.failures.length ? `일부 실패: ${parsed.data.failures.join(", ")}` : null,
         } as ProviderRunResult,
       };
-    },
+    });
+  },
   }),
 
   ingestCalendarEvents: defineAction({
@@ -4346,7 +3952,7 @@ export const Actions = {
         error: null,
         startedAt: new Date(),
       });
-      ctx.invalidateQueries();
+      invalidate(ctx, "calendar", "operations");
       return result;
     },
   }),
@@ -4359,6 +3965,11 @@ export const Actions = {
       futureDays: z.number().int().min(1).max(180).default(60),
     }),
     response: z.object({
+      // Server assembly timing (2026-12-24 weight measurement: this
+      // read took ~2.1s for 645 rows; summariesMs isolates the
+      // indicator-summary share so the fix stays measurable).
+      timingMs: z.number(),
+      summariesMs: z.number(),
       items: z.array(
         z.object({
           id: z.string(),
@@ -4383,12 +3994,17 @@ export const Actions = {
       ),
     }),
     async handler(ctx, args) {
+      const started = performance.now();
       const db = ctx.db<typeof schema>();
       const from = new Date(Date.now() - args.pastDays * 24 * 3600 * 1000).toISOString().slice(0, 10);
       const to = new Date(Date.now() + args.futureDays * 24 * 3600 * 1000).toISOString().slice(0, 10);
-      const allRows = (await db.select().from(schema.calendarEvents))
-        .filter((r) => r.eventDate >= from && r.eventDate <= to)
-        .sort((a, b) => `${a.eventDate} ${a.eventTimeEt ?? ""}`.localeCompare(`${b.eventDate} ${b.eventTimeEt ?? ""}`));
+      // SQL window filter: loading the whole calendar table (plus
+      // every indicator summary) left the home panel stuck loading.
+      const allRows = await db.select().from(schema.calendarEvents)
+        .where(and(gte(schema.calendarEvents.eventDate, from),
+          lte(schema.calendarEvents.eventDate, to)))
+        .orderBy(schema.calendarEvents.eventDate, schema.calendarEvents.eventTimeEt)
+        .limit(2000);
       // The same release can arrive twice (FRED release calendar and the
       // BLS agent task). Keep the row carrying a reference period.
       const deduped = new Map<string, (typeof allRows)[number]>();
@@ -4403,11 +4019,18 @@ export const Actions = {
       const rows = [...deduped.values()].sort((a, b) =>
         `${a.eventDate} ${a.eventTimeEt ?? ""}`.localeCompare(`${b.eventDate} ${b.eventTimeEt ?? ""}`),
       );
-      const summaries = await loadIndicatorSummaries(ctx);
+      const relatedIds = new Set(rows.map((r) => r.relatedSeries)
+        .filter((v): v is string => Boolean(v)));
+      const summariesStarted = performance.now();
+      const summaries = relatedIds.size > 0
+        ? await loadIndicatorSummaries(ctx, relatedIds, 2) : [];
+      const summariesMs = Math.round(performance.now() - summariesStarted);
       const byId = new Map(summaries.map((s) => [s.id, s]));
       const fmt = (value: number | null, unit: string) =>
         value === null ? null : `${value.toLocaleString("en-US", { maximumFractionDigits: 3 })} ${unit}`;
       return {
+        timingMs: Math.round(performance.now() - started),
+        summariesMs,
         items: rows.slice(0, 300).map((r) => {
           const ind = r.relatedSeries ? byId.get(r.relatedSeries) : undefined;
           return {
@@ -4440,6 +4063,51 @@ export const Actions = {
   }),
 
 
+  getActionCatalog: defineAction({
+    description:
+      "Returns the P1-1 classification of every published action (read/write/collect/ingest/research) with risk flags and the protection enforced for each (confirm procedure, idempotency key, checksum).",
+    request: z.object({}),
+    response: z.object({
+      total: z.number(),
+      counts: z.array(z.object({
+        category: z.string(), labelKo: z.string(), count: z.number(),
+      })),
+      entries: z.array(z.object({
+        name: z.string(),
+        category: z.string(),
+        categoryLabelKo: z.string(),
+        risk: z.string().nullable(),
+        protectionKo: z.string(),
+      })),
+      noteKo: z.string(),
+    }),
+    async handler() {
+      const entries = Object.entries(ACTION_CATALOG)
+        .map(([name, entry]) => ({
+          name,
+          category: entry.category,
+          categoryLabelKo: CATEGORY_LABELS_KO[entry.category],
+          risk: entry.risk ?? null,
+          protectionKo: protectionKo(entry),
+        }))
+        .sort((a, b) =>
+          a.categoryLabelKo.localeCompare(b.categoryLabelKo) || a.name.localeCompare(b.name));
+      const counts = (Object.keys(CATEGORY_LABELS_KO) as (keyof typeof CATEGORY_LABELS_KO)[])
+        .map((category) => ({
+          category,
+          labelKo: CATEGORY_LABELS_KO[category],
+          count: entries.filter((e) => e.category === category).length,
+        }));
+      return {
+        total: entries.length,
+        counts,
+        entries,
+        noteKo:
+          "파괴적 삭제는 confirm 없이는 실행되지 않고, 고비용 수집과 base64 주입은 멱등성 키로 중복 실행을 거부합니다. 주입 파일은 SHA-256 체크섬을 함께 보내면 전송 손상을 검증합니다.",
+      };
+    },
+  }),
+
   getOperations: defineAction({
     description:
       "Operations monitoring from real execution records: scheduled job registration and pause state, recent/next runs, success rates, new/updated counts, provider call volume, agent-task starts (Muse usage itself is not measurable here and is reported as such), data freshness, recent errors, pilot progress and quality-evaluation metrics against the approved targets.",
@@ -4460,6 +4128,13 @@ export const Actions = {
         lastUpdated: z.number().nullable(), nextEligibleKo: z.string(),
         runs7d: z.number(), successRate7d: z.number().nullable(),
         inserted7d: z.number(), updated7d: z.number(),
+        slaMinutes: z.number().nullable(), lastSuccessAt: z.string().nullable(),
+        slaAgeMinutes: z.number().nullable(), slaBreached: z.boolean(),
+        slaDetailKo: z.string(),
+        leaseOwner: z.string().nullable(), leaseExpiresAt: z.string().nullable(),
+        heartbeatAt: z.string().nullable(),
+        leaseState: z.enum(["none", "active", "expired"]),
+        deadRun: z.boolean(),
       })),
       recentRuns: z.array(z.object({
         id: z.number(), jobKey: z.string(), trigger: z.string(), status: z.string(),
@@ -4492,6 +4167,30 @@ export const Actions = {
         narrative: z.string().nullable(), snapshotJson: z.string(),
       }).nullable(),
       secEmailReady: z.boolean(),
+      // Actual-store persistence (regression bundle): whether the
+      // P1-3 snapshot cache and P1-4 server-canonical shell state
+      // really landed in this store, not just in a sandbox.
+      persistence: z.object({
+        snapshots: z.array(z.object({
+          cacheKey: z.string(), labelKo: z.string(), exists: z.boolean(),
+          computedAt: z.string().nullable(), payloadBytes: z.number().nullable(),
+          fingerprintMatches: z.boolean(),
+        })),
+        shellState: z.object({
+          exists: z.boolean(), version: z.number().nullable(),
+          updatedAt: z.string().nullable(), screen: z.string().nullable(),
+        }),
+      }),
+      freeData: z.object({
+        leaseState: z.enum(["none", "active", "expired"]),
+        heartbeatAt: z.string().nullable(),
+        lastRunAt: z.string().nullable(), lastStatus: z.string().nullable(),
+        lastSummary: z.string().nullable(), lastSuccessAt: z.string().nullable(),
+        sources: z.array(z.object({
+          source: z.string(), labelKo: z.string(),
+          lastSuccessAt: z.string().nullable(), gateUntil: z.string().nullable(),
+        })),
+      }),
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
@@ -4500,7 +4199,13 @@ export const Actions = {
       const [states, runs, logs, providers, summaries, quotes, bills, filings, weeklyRows] =
         await Promise.all([
           db.select().from(schema.operationJobState),
-          db.select().from(schema.operationRuns).orderBy(desc(schema.operationRuns.id)).limit(500),
+          // Recent 500 plus each job's latest run: infrequent jobs
+          // (weekly) fall out of a plain recent-500 window and then
+          // look like they never succeeded.
+          db.select().from(schema.operationRuns)
+            .where(sql`id IN (SELECT max(id) FROM operation_runs GROUP BY job_key)
+              OR id > (SELECT coalesce(max(id), 0) - 500 FROM operation_runs)`)
+            .orderBy(desc(schema.operationRuns.id)),
           db.select().from(schema.providerLogs)
             .where(sql`${schema.providerLogs.calledAt} >= ${Date.now() - 7 * 24 * 3600_000}`),
           loadProviderStatuses(ctx),
@@ -4545,6 +4250,19 @@ export const Actions = {
         const last = own[0];
         const own7d = own.filter((r) => r.startedAt.getTime() >= weekAgo);
         const done7d = own7d.filter((r) => r.status === "succeeded" || r.status === "failed");
+        const lastSuccess = own.find((r) => r.status === "succeeded" && r.finishedAt);
+        const canonicalSuccess = canonicalLastSuccess(lastSuccess?.finishedAt,
+          state?.lastSuccessAt, def.key === "weekly" ? weeklyRows[0]?.generatedAt : null);
+        const sla = evaluateSla({
+          jobKey: def.key,
+          lastSuccessAt: canonicalSuccess,
+          enabled: state?.enabled ?? def.key !== "sec",
+          autoPaused: state?.autoPaused ?? false,
+          consecutiveFailures: state?.consecutiveFailures ?? 0,
+          pausedUntil: state?.pausedUntil ?? null,
+          now: new Date(),
+          marketOpen: market.open,
+        });
         return {
           key: def.key, labelKo: def.labelKo, cadenceKo: def.cadenceKo,
           scheduleKo: def.scheduleKo, callsKo: def.callsKo,
@@ -4566,6 +4284,20 @@ export const Actions = {
             : null,
           inserted7d: own7d.reduce((s, r) => s + (r.inserted ?? 0), 0),
           updated7d: own7d.reduce((s, r) => s + (r.updated ?? 0), 0),
+          slaMinutes: sla?.slaMinutes ?? null,
+          lastSuccessAt: canonicalSuccess?.toISOString() ?? null,
+          slaAgeMinutes: sla?.ageMinutes ?? null,
+          slaBreached: sla?.breached ?? false,
+          slaDetailKo: sla?.detailKo ?? "SLA 평가 제외 (비활성 또는 평가 시간 아님)",
+          leaseOwner: state?.leaseOwner ?? null,
+          leaseExpiresAt: state?.leaseExpiresAt?.toISOString() ?? null,
+          heartbeatAt: state?.heartbeatAt?.toISOString() ?? null,
+          leaseState: leaseStateOf(state, Date.now()),
+          // Running row + heartbeat older than the job timeout = the
+          // execution died; the next gate closes and resumes it.
+          deadRun: last?.status === "running"
+            && Date.now() - (state?.heartbeatAt?.getTime() ?? last.startedAt.getTime())
+              >= JOB_TIMEOUT_MS[def.key],
         };
       });
 
@@ -4705,6 +4437,34 @@ export const Actions = {
           narrative: weekly.narrative, snapshotJson: weekly.snapshotJson,
         } : null,
         secEmailReady,
+        persistence: await loadPersistenceStatus(ctx),
+        // Free-data collector state from operation_job_state (P0-3):
+        // lease/heartbeat for the daily run plus per-source gate
+        // timestamps, visible next to the ten scheduled jobs.
+        freeData: (() => {
+          const fdState = states.find((s) => s.jobKey === "free-data");
+          const fdLast = runs.find((r) => r.jobKey === "free-data");
+          return {
+            leaseState: leaseStateOf(fdState, Date.now()),
+            heartbeatAt: fdState?.heartbeatAt?.toISOString() ?? null,
+            lastRunAt: fdLast?.startedAt.toISOString() ?? null,
+            lastStatus: fdLast?.status ?? null,
+            lastSummary: fdLast?.summary ?? null,
+            lastSuccessAt: fdState?.lastSuccessAt?.toISOString() ?? null,
+            sources: FREE_DATA_SOURCES.map((source) => {
+              const row = states.find((s) => s.jobKey === `freedata:${source}`);
+              const lastSuccessAt = row?.lastSuccessAt ?? null;
+              return {
+                source,
+                labelKo: FREE_DATA_SOURCE_LABELS[source] ?? source,
+                lastSuccessAt: lastSuccessAt?.toISOString() ?? null,
+                gateUntil: lastSuccessAt
+                  ? new Date(lastSuccessAt.getTime() + 6 * 3600_000).toISOString()
+                  : null,
+              };
+            }),
+          };
+        })(),
       };
     },
   }),
@@ -4730,7 +4490,7 @@ export const Actions = {
         ...(args.enabled ? { autoPaused: false, consecutiveFailures: 0, pausedUntil: null } : {}),
         updatedAt: new Date(),
       }).where(eq(schema.operationJobState.jobKey, args.jobKey));
-      ctx.invalidateQueries();
+      invalidate(ctx, "operations", "alerts");
       return { ok: true, message: args.enabled ? "작업을 재개했습니다." : "작업을 일시 중지했습니다. 정기 확인은 계속되지만 수집은 실행되지 않습니다." };
     },
   }),
@@ -4745,7 +4505,19 @@ export const Actions = {
     async handler(ctx, args) {
       await ensurePilotStarted(ctx);
       const result = await runJobByKey(ctx, args.jobKey, "manual", true);
-      ctx.invalidateQueries();
+      // Invalidate only the domains this job can change (P0-2).
+      switch (args.jobKey) {
+        case "quotes": invalidate(ctx, "quotes", "operations"); break;
+        case "news": invalidate(ctx, "news", "operations"); break;
+        case "fed-rss":
+        case "politics": invalidate(ctx, "policy", "operations", "dashboard"); break;
+        case "calendar": invalidate(ctx, "calendar", "operations"); break;
+        case "quality-audit": invalidate(ctx, "operations", "alerts", "coverage"); break;
+        case "fred": invalidate(ctx, "indicators", "operations"); break;
+        case "releases": invalidate(ctx, "indicators", "calendar", "operations"); break;
+        case "sec": invalidate(ctx, "sec", "financials", "operations"); break;
+        case "weekly": invalidate(ctx, "research", "indicators", "operations"); break;
+      }
       return { result };
     },
   }),
@@ -4758,7 +4530,7 @@ export const Actions = {
     async handler(ctx) {
       await ensurePilotStarted(ctx);
       const result = await runQuotesJob(ctx, "auto");
-      ctx.invalidateQueries();
+      invalidate(ctx, "quotes", "operations");
       return { result };
     },
   }),
@@ -4771,7 +4543,7 @@ export const Actions = {
     async handler(ctx) {
       await ensurePilotStarted(ctx);
       const result = await runNewsJob(ctx, "auto");
-      ctx.invalidateQueries();
+      invalidate(ctx, "news", "operations");
       return { result };
     },
   }),
@@ -4789,7 +4561,7 @@ export const Actions = {
       results.push(await runCalendarJob(ctx, "auto"));
       results.push(await runQualityAuditJob(ctx, "auto"));
       results.push(await runSecJob(ctx, "auto"));
-      ctx.invalidateQueries();
+      invalidate(ctx, "policy", "calendar", "sec", "operations", "dashboard", "alerts");
       return { results };
     },
   }),
@@ -4822,7 +4594,7 @@ export const Actions = {
           }));
         }
       }
-      ctx.invalidateQueries();
+      invalidate(ctx, "indicators", "calendar", "news", "operations");
       return { results };
     },
   }),
@@ -4835,7 +4607,7 @@ export const Actions = {
     async handler(ctx) {
       await ensurePilotStarted(ctx);
       const result = await runWeeklyJob(ctx, "weekly");
-      ctx.invalidateQueries();
+      invalidate(ctx, "research", "indicators", "operations");
       return { result };
     },
   }),
@@ -4856,10 +4628,18 @@ export const Actions = {
       await db.update(schema.weeklyReports).set({
         narrative: args.narrative, updatedAt: new Date(),
       }).where(eq(schema.weeklyReports.weekKey, args.weekKey));
-      await finishLatestOperationRun(ctx, ["weekly"], true, {
-        summary: "주간 종합 분석 완료", updated: 1,
-      });
-      ctx.invalidateQueries();
+      // The weekly run already finished at snapshot creation; the
+      // narrative arrival only annotates that record.
+      const latestWeekly = await db.select().from(schema.operationRuns)
+        .where(eq(schema.operationRuns.jobKey, "weekly"))
+        .orderBy(desc(schema.operationRuns.id)).limit(1);
+      if (latestWeekly[0]) {
+        await db.update(schema.operationRuns).set({
+          summary: "주간 종합 분석 완료 (스냅샷·서술 저장)",
+          updated: 1,
+        }).where(eq(schema.operationRuns.id, latestWeekly[0].id));
+      }
+      invalidate(ctx, "research", "indicators", "operations");
       return { ok: true };
     },
   }),

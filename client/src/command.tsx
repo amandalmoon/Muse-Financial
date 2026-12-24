@@ -43,14 +43,18 @@ const FUNCTIONS: { codes: string[]; screen: string; label: string }[] = [
   { codes: ["CONNECT", "관계"], screen: "connect", label: "경제 관계 탐색" },
   { codes: ["ARCH", "아카이브", "검색"], screen: "archive", label: "뉴스 검색 · 저장 기사" },
   { codes: ["SRC", "출처", "운영"], screen: "sources", label: "출처 · 설정 · 운영 상태" },
-  { codes: ["OPT", "최적화", "4단계"], screen: "sources", label: "4단계 시스템 최적화 · 진단 · 병목 · 로드맵" },
+  { codes: ["OPT", "옵션", "파생"], screen: "terminal:derivatives", label: "파생 (옵션) · 블랙–숄즈 · 그릭스 · IV · 페이오프" },
+  { codes: ["BOND", "채권", "듀레이션"], screen: "terminal:yield", label: "채권 계산기 · 가격 · 듀레이션 · 볼록성" },
   { codes: ["ALERT", "알림"], screen: "alerts", label: "알림 · 가격 급변 · 중요 뉴스 · 발표 예고" },
   { codes: ["SCR", "스크리너"], screen: "terminal:screener", label: "스크리너 · 상위 500종목 조건 검색" },
   { codes: ["CHART", "차트비교"], screen: "terminal:overlay", label: "차트 비교 · 지수화 · 이동평균 · 낙폭 · 지표 겹치기" },
-  { codes: ["PORT", "포트폴리오"], screen: "terminal:portfolio", label: "포트폴리오 · 비중 · 기여도 · 상관" },
+  { codes: ["PORT", "포트폴리오"], screen: "terminal:portfolio", label: "포트폴리오 · 보유 수량·평단 · 평가손익 · 기여도" },
   { codes: ["YC", "곡선", "신용"], screen: "terminal:yield", label: "수익률 곡선 · 신용 스프레드 백분위" },
   { codes: ["PRAC", "실무", "종목분석"], screen: "terminal:practitioner", label: "종목 실무분석 · 베타 · VaR · TTM 밸류에이션 · 컴프스" },
   { codes: ["FACTOR", "팩터", "시장폭", "브레드스"], screen: "terminal:marketPractitioner", label: "시장 실무분석 · 시장 폭 · 팩터 · 상관 · 선도금리" },
+  { codes: ["WS", "WORKSPACE", "워크스페이스", "총수익", "원장"], screen: "roadmap", label: "워크스페이스 · 총수익률 · 거래 원장 · 정책/유동성 · 격리 큐" },
+  { codes: ["SECSTREAM", "공시스트림"], screen: "roadmap", label: "SEC 전종목 공시 스트림 (워크스페이스)" },
+  { codes: ["QUAR", "격리", "검토큐"], screen: "roadmap", label: "격리·주의 검토 큐 (워크스페이스)" },
 ];
 
 // Company-screen suffixes. The company screen already holds the chart,
@@ -93,13 +97,23 @@ export function CommandBar({
   const [recent, setRecent] = useState<RecentCommand[]>(loadRecent);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // Constituent list for ticker completion; fetched only once the
-  // command line is first used, then shared with the companies screen.
+  // Ticker completion candidates from server search (P1-3): one
+  // 50-row page matching the typed token, instead of downloading
+  // every listed-equity member when the command line first opens.
+  const searchToken = value.trim().split(/\s+/)[0] ?? "";
+  const [debouncedToken, setDebouncedToken] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedToken(searchToken), 200);
+    return () => clearTimeout(timer);
+  }, [searchToken]);
   const coverage = useQuery({
-    queryKey: ["financialCoverage"],
-    queryFn: () => api.getFinancialCoverage({}),
-    enabled: open,
+    queryKey: ["financialCoverage", "command", debouncedToken],
+    queryFn: () => api.getFinancialCoverage({
+      query: debouncedToken, limit: 50, offset: 0, symbol: "",
+    }),
+    enabled: open && debouncedToken !== "",
     staleTime: 5 * 60_000,
+    placeholderData: (previous) => previous,
   });
   const members = useMemo(() => coverage.data?.members ?? [], [coverage.data]);
 
@@ -266,7 +280,7 @@ export function CommandBar({
   return (
     <div className="relative z-40 mt-3">
       <div className="flex items-stretch border border-[var(--terminal-border)] bg-[var(--terminal-bg)] text-[var(--terminal-text)]">
-        <span aria-hidden="true" className="flex items-center pl-3 font-mono text-sm font-bold text-[var(--bronze)]">
+        <span aria-hidden="true" className="flex items-center pl-3 font-mono text-sm font-bold text-[var(--terminal-accent)]">
           &gt;
         </span>
         <input
@@ -300,7 +314,7 @@ export function CommandBar({
           role="combobox"
           aria-controls="command-suggestions"
           aria-activedescendant={showList && suggestions[active] ? `cmd-${suggestions[active].key}` : undefined}
-          placeholder="명령 입력 — NVDA FA · DGS10 · 시장 · CAL · ?"
+          placeholder="명령 입력 — NVDA · DGS10 · ?"
           autoComplete="off"
           autoCapitalize="characters"
           spellCheck={false}
@@ -314,7 +328,7 @@ export function CommandBar({
           aria-label="명령 실행"
           onMouseDown={(e) => e.preventDefault()}
           onClick={submit}
-          className="shrink-0 bg-[var(--bronze)] px-4 text-sm font-black text-[#fdf8ec]"
+          className="shrink-0 bg-[var(--terminal-accent)] px-4 text-sm font-black text-[var(--on-terminal-accent)]"
         >
           실행
         </button>

@@ -9,9 +9,10 @@ import { api } from "./api";
 import { fmtNumber, fmtSigned } from "./lib";
 import { Chip, EmptyState, GateBadge, SectionTitle, SeriesChart, VerificationBadge } from "./components";
 import {
-  MarketImpact, correlationImpact, drawdownImpact, has, indicatorImpact,
-  volatilityImpact,
+MarketImpact, correlationImpact, drawdownImpact, has, indicatorImpact,
+volatilityImpact,
 } from "./impact";
+import { useRecessionBands } from "./recession";
 
 const RANGES: { label: string; years: number | null }[] = [
   { label: "1주", years: 7 / 365 },
@@ -77,6 +78,7 @@ export function HistoricalStatsPanel({
       }),
   });
   const data = query.data;
+  const recessionBands = useRecessionBands(id !== "fred:USREC");
   return (
     <section aria-label="역사적 비교">
       <SectionTitle
@@ -168,7 +170,7 @@ export function HistoricalStatsPanel({
             <p className="mt-3 border border-[var(--warn)] bg-[var(--warn-bg)] px-3 py-2 text-sm">{data.insufficientReason}</p>
           )}
           <div className="mt-3">
-            <SeriesChart title={data.titleKo} unit={data.unit} points={data.points} />
+            <SeriesChart title={data.titleKo} unit={data.unit} points={data.points} bands={recessionBands} />
             <p className="mt-1 text-[11px] text-[var(--dim)]">{data.pointsNote}</p>
           </div>
           <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
@@ -856,6 +858,7 @@ export function CoveragePanel({ setNotice }: { setNotice: (message: string) => v
       api.runBackfill({
         scope: scope as "all" | "fred" | "bea" | "bls" | "treasury" | "prices" | "sec" | "vintages" | "events" | "audit" | "v12" | "resume",
         force: false,
+        idempotencyKey: crypto.randomUUID(),
       }),
     onSuccess: (result) => {
       setNotice(result.message);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -32,19 +32,42 @@ NewsCard,
 SectionTitle,
 VerificationBadge,
 } from "./components";
-import {
-AutoRefreshPlanPanel,
-SectorReturnsTable,
-VintagePanel,
-} from "./v1panels";
-import { OperationsPanel } from "./operations";
-import { OptimizationPanel } from "./optimization";
 import { FinancialMonitorShell } from "./design";
+import { ScreenErrorBoundary } from "./error-boundary";
 import type { ResearchReportId } from "./research";
-import { CoveragePanel, HistoricalStatsPanel, RegimePanel } from "./history";
 import { MarketImpact, has, marketRowImpact, sPct } from "./impact";
+import { COLLECTION_KEYS, NEWS_KEYS, fetchDashboard, invalidateKeys } from "./query-scope";
+import { useRecessionBands } from "./recession";
 
 const FIELDS = actionFields<typeof Actions>();
+
+// 2026-12-24 lightening: operations/history/v1 panels are not on the
+// home first paint, so their module evaluation is deferred to first
+// open (single-file bundle: evaluation, not download, is deferred).
+const OperationsPanel = lazy(() =>
+  import("./operations").then((m) => ({ default: m.OperationsPanel })),
+);
+const CoveragePanel = lazy(() =>
+  import("./history").then((m) => ({ default: m.CoveragePanel })),
+);
+const HistoricalStatsPanel = lazy(() =>
+  import("./history").then((m) => ({ default: m.HistoricalStatsPanel })),
+);
+const RegimePanel = lazy(() =>
+  import("./history").then((m) => ({ default: m.RegimePanel })),
+);
+const AutoRefreshPlanPanel = lazy(() =>
+  import("./v1panels").then((m) => ({ default: m.AutoRefreshPlanPanel })),
+);
+const SectorReturnsTable = lazy(() =>
+  import("./v1panels").then((m) => ({ default: m.SectorReturnsTable })),
+);
+const VintagePanel = lazy(() =>
+  import("./v1panels").then((m) => ({ default: m.VintagePanel })),
+);
+const panelFallback = (
+  <p className="py-6 text-sm text-[var(--dim)]">패널을 불러오는 중입니다…</p>
+);
 
 export function App() {
   const queryClient = useQueryClient();
@@ -57,13 +80,24 @@ export function App() {
   // 5-minute quote / hourly news collections appear without a reload.
   const dashboard = useQuery({
     queryKey: ["dashboard"],
-    queryFn: () => api.getDashboard({}),
+    queryFn: fetchDashboard,
     refetchInterval: 60_000,
+    // Explicit: no polling while the page is hidden (also the
+    // library default; pinned so a default change cannot revive
+    // background load). The interval resumes on return.
+    refetchIntervalInBackground: false,
+    // The 60s interval drives freshness; staleTime only stops
+    // remount/focus from refetching the full payload in between.
+    staleTime: 30_000,
   });
-  const invalidate = () => queryClient.invalidateQueries();
+  // Scoped invalidation (P0-2): a read/bookmark toggle refetches only
+  // news-bearing queries; a full collection refresh refetches
+  // collected-data screens but not research/terminal/portfolio state.
+  const invalidateCollection = () => invalidateKeys(queryClient, COLLECTION_KEYS);
+  const invalidateNews = () => invalidateKeys(queryClient, NEWS_KEYS);
 
   const refreshAll = useMutation({
-    mutationFn: () => api.refreshAllData({ force: true }),
+    mutationFn: () => api.refreshAllData({ force: true, idempotencyKey: crypto.randomUUID() }),
     onSuccess: (result) => {
       const failed = result.results.filter((r) => !r.ok);
       setNotice(
@@ -73,26 +107,49 @@ export function App() {
       );
     },
     onError: () => setNotice("전체 새로고침 요청이 실패했습니다. 저장된 데이터는 그대로입니다."),
-    onSettled: invalidate,
+    onSettled: invalidateCollection,
   });
 
   const refreshNews = useMutation({
     mutationFn: () => api.runOperationJob({ jobKey: "news" }),
     onSuccess: (result) => setNotice(result.result.message),
     onError: () => setNotice("뉴스 수집 작업을 시작하지 못했습니다."),
-    onSettled: invalidate,
+    onSettled: invalidateNews,
   });
 
   const bootstrap = useMutation({
-    mutationFn: () => api.refreshAllData({ force: false, initial: true }),
-    onSettled: invalidate,
+    mutationFn: () => api.refreshAllData({ force: false, initial: true, idempotencyKey: crypto.randomUUID() }),
+    onSettled: invalidateCollection,
   });
 
   const setNewsState = useMutation({
     mutationFn: (args: { eventId: number; read?: boolean; bookmarked?: boolean }) =>
       api.setNewsState(args),
-    onSettled: invalidate,
+    onSettled: invalidateNews,
   });
+
+  // Home calendar panel: start its read in parallel with the
+  // dashboard instead of after the shell mounts, so the panel does
+  // not sit on its loading line while the dashboard payload lands
+  // (2026-12-24 panel audit). Same query key HomeScreen reads.
+  // Canonical shell state (last screen) starts in parallel too:
+  // restoration must be decided before the shell's first paint.
+  // When it waited for the shell to mount, the main screen painted
+  // first and was swapped for the restored screen seconds later,
+  // with no click (2026-12-25 report).
+  useEffect(() => {
+    void queryClient.prefetchQuery({
+      queryKey: ["calendar", "home"],
+      queryFn: () => api.getCalendar({ pastDays: 0, futureDays: 30 }),
+      staleTime: 5 * 60_000,
+    });
+    void queryClient.prefetchQuery({
+      queryKey: ["shellState"],
+      queryFn: () => api.getShellState({}),
+      staleTime: Infinity,
+      retry: 1,
+    });
+  }, [queryClient]);
 
   const data = dashboard.data;
 
@@ -120,6 +177,20 @@ export function App() {
 
   const busy = refreshAll.isPending || bootstrap.isPending;
 
+  // The whole shell waits on getDashboard; if that read is slow (large
+  // stored dataset, collection jobs writing at the same time) the page
+  // must still show a clear loading state with a way to retry instead
+  // of looking blank.
+  const [dashboardSlow, setDashboardSlow] = useState(false);
+  useEffect(() => {
+    if (!dashboard.isPending) {
+      setDashboardSlow(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setDashboardSlow(true), 8_000);
+    return () => window.clearTimeout(timer);
+  }, [dashboard.isPending]);
+
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
@@ -129,13 +200,91 @@ export function App() {
             {notice}
           </p>
         )}
-        {dashboard.isPending && <p className="py-12 text-sm text-[var(--dim)]">저장된 금융 정보를 불러오는 중입니다…</p>}
-        {dashboard.error && (
+        {dashboard.isPending && (
+          <div className="py-8" role="status" aria-live="polite">
+            {/* Shell skeleton first: masthead, menu frame and content
+                placeholders render immediately; only the data area
+                waits on getDashboard. */}
+            <p className="headline text-3xl font-bold">
+              Financial <span className="text-[var(--bronze)]">Monitor</span>
+            </p>
+            <div aria-hidden className="mt-5 flex flex-wrap gap-2 border-y border-[var(--border)] py-3">
+              {["READ 읽기", "EXPLORE 분석하기", "CONNECT 관계 탐색"].map((label) => (
+                <span
+                  key={label}
+                  className="border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[13px] font-bold text-[var(--dim)]"
+                >
+                  {label}
+                </span>
+              ))}
+            </div>
+            <div aria-hidden className="mt-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {[0, 1, 2, 3].map((i) => (
+                <div key={i} className="border border-[var(--border)] bg-[var(--surface)] px-4 py-5">
+                  <div className="h-3 w-2/3 bg-[var(--surface-alt)]" />
+                  <div className="mt-3 h-6 w-1/2 bg-[var(--surface-alt)]" />
+                  <div className="mt-3 h-3 w-3/4 bg-[var(--surface-alt)]" />
+                </div>
+              ))}
+            </div>
+            <div aria-hidden className="mt-8 space-y-3">
+              <div className="h-5 w-3/4 bg-[var(--surface-alt)]" />
+              <div className="h-4 w-full bg-[var(--surface-alt)]" />
+              <div className="h-4 w-5/6 bg-[var(--surface-alt)]" />
+              <div className="h-4 w-2/3 bg-[var(--surface-alt)]" />
+            </div>
+            <p className="mt-6 text-sm text-[var(--dim)]">저장된 금융 정보를 불러오는 중입니다…</p>
+            {dashboardSlow && (
+              <>
+                <p className="mt-2 max-w-xl text-sm leading-relaxed text-[var(--dim)]">
+                  평소보다 오래 걸리고 있습니다. 수집 작업이 동시에 실행 중이면 첫 화면이
+                  늦어질 수 있습니다. 잠시 기다리거나 다시 불러오세요.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    // refetch() during a hung pending request just
+                    // returns the same promise; cancel first so the
+                    // retry is a real new request.
+                    void queryClient
+                      .cancelQueries({ queryKey: ["dashboard"] })
+                      .then(() => dashboard.refetch());
+                  }}
+                  className="mt-3 border border-[var(--border-strong)] bg-[var(--surface)] px-4 py-2 text-sm font-bold"
+                >
+                  다시 불러오기
+                </button>
+              </>
+            )}
+          </div>
+        )}
+        {dashboard.error && !data && (
           <div className="mt-4 rounded-[var(--radius)] bg-[var(--bad-bg)] px-4 py-3 text-sm text-[var(--bad)]" role="alert">
-            저장된 정보를 불러오지 못했습니다. 잠시 후 다시 열어보세요.
+            <p>저장된 정보를 불러오지 못했습니다. 저장된 데이터는 그대로입니다.</p>
+            <button
+              type="button"
+              onClick={() => void dashboard.refetch()}
+              className="mt-2 border border-[var(--bad)] bg-[var(--surface)] px-4 py-2 text-sm font-bold text-[var(--bad)]"
+            >
+              다시 불러오기
+            </button>
           </div>
         )}
         {data && (
+          <ScreenErrorBoundary
+            recoverLabel="처음 화면으로 돌아가기"
+            onRecover={() => {
+              try {
+                localStorage.removeItem("fm-workspace");
+                // P1-4: also drop the hash route so recovery cannot
+                // loop back into the crashed screen; the shell then
+                // saves home as the canonical state.
+                window.history.replaceState(null, "", "#/home");
+              } catch {
+                // Restored-workspace memory is a convenience only.
+              }
+            }}
+          >
           <FinancialMonitorShell
             data={data}
             onOpenNews={openNews}
@@ -148,7 +297,7 @@ export function App() {
             renderArchive={() => <ArchiveView onOpenNews={openNews} onToggleBookmark={toggleBookmark} />}
             renderSources={() => <SourcesView data={data} setNotice={setNotice} />}
             renderMarketsExtras={() => (
-              <>
+              <Suspense fallback={panelFallback}>
                 <SectorReturnsTable sectors={data.quotes.filter((q) => q.groupName === "sector")} />
                 <EarningsPanel />
                 <AnalysisRisk />
@@ -161,10 +310,10 @@ export function App() {
                     { kind: "price", id: "QQQ", label: "QQQ 일봉" },
                   ]}
                 />
-              </>
+              </Suspense>
             )}
             renderIndicatorsExtras={(indicatorId) => (
-              <>
+              <Suspense fallback={panelFallback}>
                 <HistoricalStatsPanel
                   kind="indicator"
                   id={indicatorId ?? "bea:GDP_GROWTH_Q"}
@@ -176,19 +325,24 @@ export function App() {
                   ]}
                 />
                 <AnalysisEconomy />
-              </>
+              </Suspense>
             )}
-            renderRegimesExtras={() => <RegimePanel />}
+            renderRegimesExtras={() => (
+              <Suspense fallback={panelFallback}><RegimePanel /></Suspense>
+            )}
             renderCompaniesExtras={(ticker) => (
+              <Suspense fallback={panelFallback}>
               <HistoricalStatsPanel
                 kind="price"
                 id={ticker}
                 correlateOptions={[{ kind: "price", id: "SPY", label: "SPY 일봉" }]}
               />
+              </Suspense>
             )}
             researchReportId={researchReportId}
             onResearchReportIdChange={setResearchReportId}
           />
+          </ScreenErrorBoundary>
         )}
       </main>
 
@@ -281,6 +435,7 @@ function TimeSeriesPanel({
   defaultMode = "level",
   levelLabel = "절대 수준",
   modeNote,
+  showRecessionBands = true,
 }: {
   title: string;
   unit: string;
@@ -293,7 +448,9 @@ function TimeSeriesPanel({
   defaultMode?: ModeKey;
   levelLabel?: string;
   modeNote?: string;
+  showRecessionBands?: boolean;
 }) {
+  const recessionBands = useRecessionBands(showRecessionBands);
   const [range, setRange] = useState<RangeKey>("1y");
   const [mode, setMode] = useState<ModeKey>(defaultMode);
   const [advancedOpen, setAdvancedOpen] = useState(
@@ -308,7 +465,7 @@ function TimeSeriesPanel({
   });
   const compare = compareId ? compareQuery.data : undefined;
 
-  const { rows, series, alignNote, unitLabel } = useMemo(() => {
+  const { rows, series, alignNote, unitLabel, leftUnitLabel, rightUnitLabel } = useMemo(() => {
     const months = RANGE_MONTHS[range];
     const allDates = points.map((p) => p.date).sort();
     const latest = allDates[allDates.length - 1];
@@ -325,23 +482,47 @@ function TimeSeriesPanel({
       return `${targetYear}-${String(targetMonth).padStart(2, "0")}-${String(targetDay).padStart(2, "0")}`;
     })();
     const inRange = (list: TsPoint[]) => (cutoff ? list.filter((p) => p.date >= cutoff) : list);
+    const primaryRaw = inRange(transformPoints(points, mode, frequency));
+    const compareFreq = compare?.summary.frequency ?? frequency;
+    const compareRaw = compare
+      ? inRange(transformPoints(compare.points, mode, compareFreq))
+      : [];
+    /* 기간 시작 대비 %는 공통 기준일로 리베이스한다: 각 지표의 첫
+       관측을 따로 0%로 맞추면 시작일이 다른 지표끼리 서로 다른
+       기간의 변화를 비교하게 된다. 공통 기준일은 두 지표 모두
+       관측이 있는 가장 이른 날짜 이후의 첫 관측이다. */
+    const firstObserved = (list: TsPoint[]) =>
+      list.find((p) => p.value !== null && p.value !== 0)?.date ?? null;
+    const commonBaseDate =
+      mode === "rangePct" && compare
+        ? [firstObserved(primaryRaw), firstObserved(compareRaw)]
+            .filter((d): d is string => Boolean(d))
+            .sort()
+            .pop() ?? null
+        : null;
     const rebase = (list: TsPoint[]) => {
       if (mode !== "rangePct") return list;
-      const first = list.find((p) => p.value !== null && p.value !== 0);
+      const first = list.find(
+        (p) =>
+          p.value !== null &&
+          p.value !== 0 &&
+          (commonBaseDate === null || p.date >= commonBaseDate),
+      );
       if (!first || first.value === null) return list;
       const base = first.value;
-      return list.map((p) => ({
-        ...p,
-        value: p.value === null ? null : ((p.value - base) / Math.abs(base)) * 100,
-      }));
+      return list
+        .filter((p) => commonBaseDate === null || p.date >= commonBaseDate)
+        .map((p) => ({
+          ...p,
+          value: p.value === null ? null : ((p.value - base) / Math.abs(base)) * 100,
+        }));
     };
-    const primary = rebase(inRange(transformPoints(points, mode, frequency)));
-    const compareFreq = compare?.summary.frequency ?? frequency;
+    const primary = rebase(primaryRaw);
     const alignFreq =
       (FREQ_RANK[compareFreq] ?? 0) > (FREQ_RANK[frequency] ?? 0) ? compareFreq : frequency;
     const primaryBuckets = bucketize(primary, alignFreq);
     const compareBuckets = compare
-      ? bucketize(rebase(inRange(transformPoints(compare.points, mode, compareFreq))), alignFreq)
+      ? bucketize(rebase(compareRaw), alignFreq)
       : new Map<string, number | null>();
     const keys = [...new Set([...primaryBuckets.keys(), ...compareBuckets.keys()])].sort();
     const chartRows = keys.map((key) => ({
@@ -352,7 +533,14 @@ function TimeSeriesPanel({
     }));
     const sameUnit = !compare || compare.summary.unit === unit || mode !== "level";
     const chartSeries = [
-      { key: "primary", label: title, color: "var(--series-1)", axis: "left" as const },
+      {
+        key: "primary",
+        label: title,
+        color: "var(--series-1)",
+        axis: "left" as const,
+        unit: mode === "level" ? unit : undefined,
+        signed: mode !== "level" && mode !== "periodDiff",
+      },
       ...(compare
         ? [
             {
@@ -360,15 +548,21 @@ function TimeSeriesPanel({
               label: `${compare.summary.titleKo} (${compare.summary.seriesId})`,
               color: "var(--series-2)",
               axis: sameUnit ? ("left" as const) : ("right" as const),
+              unit: mode === "level" ? compare.summary.unit : undefined,
+              signed: mode !== "level" && mode !== "periodDiff",
             },
           ]
         : []),
     ];
-    const note = compare
-      ? compareFreq === frequency
-        ? `정렬 기준: 같은 ${FREQ_LABEL[frequency]} 관측기간끼리 맞췄습니다. 결측 구간은 선을 잇지 않습니다.`
-        : `정렬 기준: 관측 빈도가 달라 낮은 빈도(${FREQ_LABEL[alignFreq]})로 맞췄고, 각 기간의 마지막 관측값을 사용했습니다(보간 없음).${sameUnit ? "" : " 단위가 달라 오른쪽 축을 사용합니다."}`
-      : `관측 빈도 ${FREQ_LABEL[frequency] ?? frequency}. 결측 구간은 선을 잇지 않습니다.`;
+    const note =
+      (compare
+        ? compareFreq === frequency
+          ? `정렬 기준: 같은 ${FREQ_LABEL[frequency]} 관측기간끼리 맞췄습니다. 결측 구간은 선을 잇지 않습니다.`
+          : `정렬 기준: 관측 빈도가 달라 낮은 빈도(${FREQ_LABEL[alignFreq]})로 맞췄고, 각 기간의 마지막 관측값을 사용했습니다(보간 없음).${sameUnit ? "" : " 단위가 달라 오른쪽 축을 사용합니다."}`
+        : `관측 빈도 ${FREQ_LABEL[frequency] ?? frequency}. 결측 구간은 선을 잇지 않습니다.`) +
+      (commonBaseDate
+        ? ` 기간 시작 대비 %의 기준일은 두 지표 공통 시작일 ${commonBaseDate} 이후 각 지표의 첫 관측이며, 그 이전 구간은 그리지 않습니다.`
+        : "");
     const label =
       mode === "level"
         ? compare && !sameUnit
@@ -377,7 +571,14 @@ function TimeSeriesPanel({
         : mode === "periodDiff"
           ? `${unit} 차이`
           : "%";
-    return { rows: chartRows, series: chartSeries, alignNote: note, unitLabel: label };
+    return {
+      rows: chartRows,
+      series: chartSeries,
+      alignNote: note,
+      unitLabel: label,
+      leftUnitLabel: mode === "level" ? unit : label,
+      rightUnitLabel: compare && !sameUnit ? compare.summary.unit : undefined,
+    };
   }, [points, range, mode, frequency, compare, title, unit]);
 
   const ranges: [RangeKey, string][] = [
@@ -474,7 +675,15 @@ function TimeSeriesPanel({
       </div>
       </details>
       {modeNote && <p className="mb-2 text-[11px] leading-relaxed text-[var(--dim)]">{modeNote}</p>}
-      <MultiSeriesChart title={title} unitLabel={unitLabel} rows={rows} series={series} />
+      <MultiSeriesChart
+        title={title}
+        unitLabel={unitLabel}
+        rows={rows}
+        series={series}
+        bands={recessionBands}
+        leftUnitLabel={leftUnitLabel}
+        rightUnitLabel={rightUnitLabel}
+      />
       <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
         {alignNote}
         {mode === "yoyPct" && frequency === "daily" ? " 일별 전년 대비는 252거래일 전 관측값 기준입니다." : ""}
@@ -536,6 +745,7 @@ function IndicatorChartPanel({
       sourceLabel={`${summary.provider.toUpperCase()} 원본`}
       compareOptions={compareOptions?.filter((i) => i.id !== indicatorId)}
       downloadName={summary.seriesId}
+      showRecessionBands={summary.seriesId !== "USREC"}
       defaultMode={isPriceIndex ? "yoyPct" : "level"}
       levelLabel={isPriceIndex ? "가격지수 수준" : "절대 수준"}
       modeNote={
@@ -1398,7 +1608,7 @@ function SourcesView({ data, setNotice }: { data: Dashboard; setNotice: (message
   // Stage 4: provider refresh invalidates only the datasets it can
   // change on this screen plus the dashboard, not every mounted query.
   const invalidate = () => {
-    for (const key of ["sources", "sec-state", "operations", "system-optimization", "dashboard", "coverage"]) {
+    for (const key of ["sources", "sec-state", "operations", "dashboard", "coverage"]) {
       void queryClient.invalidateQueries({ queryKey: [key] });
     }
   };
@@ -1432,10 +1642,11 @@ function SourcesView({ data, setNotice }: { data: Dashboard; setNotice: (message
   };
   return (
     <>
-      <OptimizationPanel />
-      <OperationsPanel setNotice={setNotice} />
-      <CoveragePanel setNotice={setNotice} />
-      <VintagePanel setNotice={setNotice} />
+      <Suspense fallback={panelFallback}>
+        <OperationsPanel setNotice={setNotice} />
+        <CoveragePanel setNotice={setNotice} />
+        <VintagePanel setNotice={setNotice} />
+      </Suspense>
       <SectionTitle
         right={<span className="text-xs text-[var(--dim)]">건수는 제공처별 단위가 달라 서로 합산하지 않음</span>}
       >
@@ -1513,7 +1724,7 @@ function SourcesView({ data, setNotice }: { data: Dashboard; setNotice: (message
 
       <details className="mt-3 border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
         <summary className="text-sm font-bold">자동 갱신 구조와 호출량 계획</summary>
-        <AutoRefreshPlanPanel />
+        <Suspense fallback={panelFallback}><AutoRefreshPlanPanel /></Suspense>
       </details>
       <details className="mt-3 border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
         <summary className="text-sm font-bold">데이터 품질 검증 · 전체 시리즈 목록</summary>
@@ -1615,7 +1826,7 @@ function ContactEmailForm({ initialEmail, setNotice }: { initialEmail: string; s
     mutationFn: (value: string) => api.setContactEmail({ email: value }),
     onSuccess: () => setNotice("SEC 선언용 연락 이메일을 저장했습니다. 다음 SEC 호출부터 적용됩니다."),
     onError: () => setError("저장하지 못했습니다. 이메일 형식을 확인하세요."),
-    onSettled: () => queryClient.invalidateQueries(),
+    onSettled: () => invalidateKeys(queryClient, ["sources", "sec-state", "secState"]),
   });
   const submit = (event: FormEvent) => {
     event.preventDefault();

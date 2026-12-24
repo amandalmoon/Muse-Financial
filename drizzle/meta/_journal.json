@@ -155,6 +155,125 @@
       "when": 1797585637467,
       "tag": "0022_list_and_daily_bar_loading_optimization",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1797812142244,
+      "tag": "0023_company_financials_normalization",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1797843630709,
+      "tag": "0024_p0_p1_detail_roadmap",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1797860011410,
+      "tag": "0025_free_official_data_expansion",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1797968527454,
+      "tag": "0026_job_lease_heartbeat_freedata_gate",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1798007431166,
+      "tag": "0027_p0_4_source_history_unique_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1798008876010,
+      "tag": "0028_p1_1_idempotency_records",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1798012684529,
+      "tag": "0029_p1_2_fk_check_constraints",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1798050146782,
+      "tag": "0030_p1_3_analysis_snapshot_cache",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1798083141347,
+      "tag": "0031_p2_2b_security_master",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1798083880920,
+      "tag": "0032_p2_2c_grade_universe_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1798092347386,
+      "tag": "0033_p2_2d_consensus_security_link",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1798093233879,
+      "tag": "0034_p2_2e_cusip_ftd_observations",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1798094615726,
+      "tag": "0035_p2_4_observability_recovery",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1798095585032,
+      "tag": "0036_ops_verification_runs",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1798100509992,
+      "tag": "0037_ops_verification_restore_drill_trigger",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "6",
+      "when": 1798103120233,
+      "tag": "0038_stage3_linkage_deepening",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "6",
+      "when": 1798105198938,
+      "tag": "0039_stage4_attribute_history_accumulation",
+      "breakpoints": true
     }
   ]
 }

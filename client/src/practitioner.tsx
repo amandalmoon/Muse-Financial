@@ -11,15 +11,17 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
-
-const FIELDS = actionFields<typeof Actions>();
 import { fmtNumber, fmtSigned } from "./lib";
 import { Chip, EmptyState, GateBadge, MultiSeriesChart, SectionTitle } from "./components";
+import { FORMULAS, Formula } from "./formula";
+import { bsGreeks, dcfPerShare } from "@space/server/finance-math";
 import {
-  MarketImpact, betaImpact, characteristicImpact, correlationImpact,
-  drawdownImpact, factorImpact, fundamentalImpact, has, marketRowImpact,
-  sPct, volatilityImpact, type ImpactItem,
+MarketImpact, betaImpact, characteristicImpact, correlationImpact,
+drawdownImpact, factorImpact, fundamentalImpact, has, marketRowImpact,
+sPct, volatilityImpact, type ImpactItem,
 } from "./impact";
+
+const FIELDS = actionFields<typeof Actions>();
 
 type Stock = ApiResponse<typeof api, "getPractitionerStock">;
 type Market = ApiResponse<typeof api, "getPractitionerMarket">;
@@ -110,9 +112,9 @@ function RiskTables({ d }: { d: Stock }) {
           <thead>
             <tr className="border-y border-[var(--border-strong)] text-[12px] text-[var(--dim)]">
               <th className="px-2 py-1.5 text-left font-bold">기간</th>
-              <th className={thCls}>연율 수익률</th><th className={thCls}>변동성</th>
+              <th className={thCls}>연율 수익률 (기하)</th><th className={thCls}>변동성</th>
               <th className={thCls}>샤프</th><th className={thCls}>소르티노</th>
-              <th className={thCls}>칼마</th><th className={thCls}>최대 낙폭</th>
+              <th className={thCls}>칼마 (3년만)</th><th className={thCls}>최대 낙폭</th>
               <th className={thCls}>상승일 비율</th><th className={thCls}>표본</th>
             </tr>
           </thead>
@@ -173,8 +175,9 @@ function RiskTables({ d }: { d: Stock }) {
         </table>
       </div>
       <p className="mt-2 text-[12px] leading-relaxed text-[var(--dim)]">
-        VaR/CVaR은 역사적 시뮬레이션(일별 손실 분포의 백분위·꼬리 평균)입니다. 알파는 무위험수익률 차감 후
-        시장모형 절편의 연율 환산, 포착률은 벤치마크 상승일·하락일 평균 수익률의 비율입니다.
+        VaR/CVaR은 역사적 시뮬레이션(일별 손실 분포의 백분위·꼬리 평균)입니다. 연율 수익률은 기하(복리) 연율,
+        알파는 무위험수익률 차감 후 시장모형 절편의 산술 연율 환산(일별 절편×252), 포착률은 벤치마크 상승일·하락일
+        기하 연율 수익률의 비율입니다. 칼마는 3년 창(756거래일)에서만 계산합니다.
       </p>
       {(() => {
         const w = d.riskWindows[2] ?? d.riskWindows[d.riskWindows.length - 1];
@@ -377,6 +380,7 @@ function Fundamentals({ d }: { d: Stock }) {
           격리값은 원계산값과 사유를 그대로 보이되 백분위·중앙값·comps에서 제외하고, 주의값은 comps에서만 제외합니다.
         </span>
       </p>
+      <Formula {...FORMULAS.dupontRoic} />
       {groups.map(([group, rows]) => (
         <div key={group} className="mt-4">
           <h3 className="text-sm font-black">{group}</h3>
@@ -390,7 +394,7 @@ function Fundamentals({ d }: { d: Stock }) {
                   <th className="px-2 py-1.5 text-left font-bold">섹터 백분위</th>
                   <th className={thCls}>표본</th>
                   <th className="px-2 py-1.5 text-left font-bold">시장 영향 해석</th>
-                  <th className="hidden px-2 py-1.5 text-left font-bold lg:table-cell">산식</th>
+                  <th className="px-2 py-1.5 text-left font-bold">산식</th>
                 </tr>
               </thead>
               <tbody>
@@ -442,7 +446,7 @@ function Fundamentals({ d }: { d: Stock }) {
                     <td className="min-w-64 px-2 py-1.5 text-[12px] leading-relaxed text-[var(--dim)]">
                       {fundamentalImpact(f)}
                     </td>
-                    <td className="hidden px-2 py-1.5 text-[12px] text-[var(--dim)] lg:table-cell">{f.formulaKo}</td>
+                    <td className="min-w-44 px-2 py-1.5 text-[12px] text-[var(--dim)]">{f.formulaKo}</td>
                   </tr>
                 ))}
               </tbody>
@@ -598,19 +602,12 @@ function CompsAndProfile({ d }: { d: Stock }) {
 
 // ------------------------------------------------------------ calculators
 
-function normCdf(x: number): number {
-  const t = 1 / (1 + 0.2316419 * Math.abs(x));
-  const poly = t * (0.319381530 + t * (-0.356563782 + t * (1.781477937
-    + t * (-1.821255978 + t * 1.330274429))));
-  const p = 1 - Math.exp(-x * x / 2) / Math.sqrt(2 * Math.PI) * poly;
-  return x >= 0 ? p : 1 - p;
-}
-const normPdf = (x: number): number => Math.exp(-x * x / 2) / Math.sqrt(2 * Math.PI);
-
 function Calculators({ d }: { d: Stock }) {
   const ci = d.calculatorInputs;
-  const impliedShares = d.marketCap !== null && d.close !== null && d.close > 0
-    ? d.marketCap / d.close : null;
+  const impliedShares = ci.dilutedShares !== null && ci.dilutedShares > 0
+    ? ci.dilutedShares
+    : d.marketCap !== null && d.close !== null && d.close > 0
+      ? d.marketCap / d.close : null;
   const [growth, setGrowth] = useState("10");
   const [discount, setDiscount] = useState("9");
   const [terminal, setTerminal] = useState("3");
@@ -625,29 +622,22 @@ function Calculators({ d }: { d: Stock }) {
   const [divYield, setDivYield] = useState("0");
   const [optType, setOptType] = useState<"call" | "put">("call");
 
-  const dcf = (g: number, r: number, tg: number): number | null => {
-    if (ci.fcfTtm === null || ci.fcfTtm <= 0 || ci.netDebt === null
-      || impliedShares === null || r <= tg) return null;
-    let pv = 0;
-    let fcf = ci.fcfTtm;
-    for (let i = 1; i <= dcfYears; i++) {
-      fcf *= 1 + g / 100;
-      pv += fcf / (1 + r / 100) ** i;
-    }
-    const tv = (fcf * (1 + tg / 100)) / ((r - tg) / 100);
-    pv += tv / (1 + r / 100) ** dcfYears;
-    return (pv - ci.netDebt) / impliedShares;
-  };
+  const dcf = (g: number, r: number, tg: number): number | null =>
+    dcfPerShare({
+      fcffTtm: ci.fcffTtm, netDebt: ci.netDebt,
+      minorityInterest: ci.minorityInterest, dilutedShares: impliedShares,
+      growthPct: g, discountPct: r, terminalGrowthPct: tg, years: dcfYears,
+    });
   const g = parseNum(growth); const r = parseNum(discount); const tg = parseNum(terminal);
   const dcfValue = g !== null && r !== null && tg !== null ? dcf(g, r, tg) : null;
-  const dcfError = ci.fcfTtm === null || ci.fcfTtm <= 0
-    ? "TTM FCF가 없거나 음수라 이 단순 DCF를 적용할 수 없습니다."
+  const dcfError = ci.fcffTtm === null || ci.fcffTtm <= 0
+    ? "TTM FCFF(FCF+세후 이자비용)가 없거나 음수라 이 단순 DCF를 적용할 수 없습니다. 이자비용·실효세율을 확인할 수 없으면 FCFF를 만들지 않습니다."
     : ci.netDebt === null || impliedShares === null
-      ? "순차입금 또는 시가총액이 없어 주당 가치를 계산할 수 없습니다."
+      ? "순차입금 또는 주식수가 없어 주당 가치를 계산할 수 없습니다."
       : g === null || r === null || tg === null
         ? "성장률·할인율·영구성장률을 모두 입력하세요."
-        : r <= tg
-          ? "할인율은 영구성장률보다 커야 합니다."
+        : r <= tg || r <= 0 || g <= -100
+          ? "할인율은 영구성장률보다 크고 양수여야 하며, 성장률은 -100%보다 커야 합니다."
           : "";
 
   const acct = parseNum(account); const risk = parseNum(riskPct);
@@ -670,33 +660,16 @@ function Calculators({ d }: { d: Stock }) {
   const vol = parseNum(optVol); const q = parseNum(divYield);
   const bs = (() => {
     if (d.close === null || d.close <= 0 || k === null || k <= 0
-      || dte === null || dte <= 0 || vol === null || vol <= 0 || q === null) return null;
-    const S = d.close; const T = dte / 365; const sigma = vol / 100;
-    const rate = (d.riskFreePct ?? 0) / 100; const qq = q / 100;
-    const d1 = (Math.log(S / k) + (rate - qq + sigma * sigma / 2) * T)
-      / (sigma * Math.sqrt(T));
-    const d2 = d1 - sigma * Math.sqrt(T);
-    const call = S * Math.exp(-qq * T) * normCdf(d1)
-      - k * Math.exp(-rate * T) * normCdf(d2);
-    const put = k * Math.exp(-rate * T) * normCdf(-d2)
-      - S * Math.exp(-qq * T) * normCdf(-d1);
-    const deltaCall = Math.exp(-qq * T) * normCdf(d1);
-    return {
-      price: optType === "call" ? call : put,
-      delta: optType === "call" ? deltaCall : deltaCall - Math.exp(-qq * T),
-      gamma: Math.exp(-qq * T) * normPdf(d1) / (S * sigma * Math.sqrt(T)),
-      vegaPerPp: S * Math.exp(-qq * T) * normPdf(d1) * Math.sqrt(T) / 100,
-      thetaPerDay: (-(S * Math.exp(-qq * T) * normPdf(d1) * sigma) / (2 * Math.sqrt(T))
-        + (optType === "call"
-          ? qq * S * Math.exp(-qq * T) * normCdf(d1) - rate * k * Math.exp(-rate * T) * normCdf(d2)
-          : -qq * S * Math.exp(-qq * T) * normCdf(-d1) + rate * k * Math.exp(-rate * T) * normCdf(-d2))) / 365,
-      rhoPerPp: (optType === "call"
-        ? k * T * Math.exp(-rate * T) * normCdf(d2)
-        : -k * T * Math.exp(-rate * T) * normCdf(-d2)) / 100,
-    };
+      || dte === null || dte <= 0 || dte > 3650
+      || vol === null || vol <= 0 || vol > 500
+      || q === null || q < -20 || q > 50) return null;
+    return bsGreeks(optType, {
+      S: d.close, K: k, T: dte / 365, vol: vol / 100,
+      rate: (d.riskFreePct ?? 0) / 100, q: q / 100,
+    });
   })();
   const bsError = bs === null
-    ? "행사가·만기 일수·변동성은 양수로, 배당수익률은 숫자로 입력하세요."
+    ? "행사가는 양수, 만기 일수는 1~3650일, 변동성은 0 초과 500% 이하, 배당수익률은 -20~50%로 입력하세요."
     : "";
 
   return (
@@ -706,14 +679,16 @@ function Calculators({ d }: { d: Stock }) {
       </SectionTitle>
 
       <div className="border border-[var(--border)] bg-[var(--surface)] px-3 py-3">
-        <h3 className="text-sm font-black">DCF 민감도 (TTM FCF 기준)</h3>
+        <h3 className="text-sm font-black">DCF 민감도 (TTM FCFF 기준)</h3>
         <p className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">
-          입력: TTM FCF {money(ci.fcfTtm)} · 순차입금 {money(ci.netDebt)} · 현재 EV {money(ci.enterpriseValue)} ·
-          내재 주식수 {impliedShares === null ? "—" : `${fmtNumber(impliedShares / 1e9, 2)}B주 (시가총액÷주가)`}.
-          FCF가 일정 성장률로 자란다고 가정한 단순 모형이라, 성장·마진·재투자 가정을 직접 바꿔 봐야 합니다.
+          입력: TTM FCFF {money(ci.fcffTtm)} (FCF {money(ci.fcfTtm)}+세후 이자비용) · 순차입금 {money(ci.netDebt)} ·
+          비지배지분 {money(ci.minorityInterest)} · 현재 EV {money(ci.enterpriseValue)} ·
+          주식수 {impliedShares === null ? "—" : `${fmtNumber(impliedShares / 1e9, 2)}B주 (${ci.dilutedShares !== null ? "희석 가중평균" : "시가총액÷주가 대체"})`}.
+          FCFF를 WACC로 할인해 기업가치를 구하고 순차입금·비지배지분을 빼는 정의입니다.
+          FCFF가 일정 성장률로 자란다고 가정한 단순 모형이라, 성장·마진·재투자 가정을 직접 바꿔 봐야 합니다.
         </p>
         <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <NumInput label="FCF 성장률 (%/년)" value={growth} onChange={setGrowth} />
+          <NumInput label="FCFF 성장률 (%/년)" value={growth} onChange={setGrowth} />
           <NumInput label="할인율 WACC (%)" value={discount} onChange={setDiscount} />
           <NumInput label="영구성장률 (%)" value={terminal} onChange={setTerminal} />
           <div>
@@ -725,6 +700,7 @@ function Calculators({ d }: { d: Stock }) {
             </div>
           </div>
         </div>
+        <Formula {...FORMULAS.dcf} />
         {dcfError ? (
           <p role="alert" className="mt-3 bg-[var(--warn-bg)] px-3 py-2 text-[13px] font-semibold text-[var(--warn)]">{dcfError}</p>
         ) : (
@@ -862,6 +838,9 @@ function Calculators({ d }: { d: Stock }) {
           <NumInput label="변동성 (%/년)" value={optVol} onChange={setOptVol} />
           <NumInput label="배당수익률 (%)" value={divYield} onChange={setDivYield} />
         </div>
+        <Formula {...FORMULAS.blackScholesD} />
+        <Formula {...FORMULAS.blackScholesPrice} />
+        <Formula {...FORMULAS.greeks} />
         {bsError ? (
           <p role="alert" className="mt-3 bg-[var(--warn-bg)] px-3 py-2 text-[13px] font-semibold text-[var(--warn)]">{bsError}</p>
         ) : bs && (
@@ -924,6 +903,7 @@ export function PractitionerStock() {
     mutationFn: async () => api.collectFinancialsBatch({
       maxCompanies: 25, maxBatches: 1, maxSeconds: 120,
       onlyMissing: false, refreshAll: true,
+      idempotencyKey: crypto.randomUUID(),
     }),
     onSuccess: (res) => {
       setCollectNotice(res.message
@@ -1063,16 +1043,23 @@ export function PractitionerStock() {
               rows={d.rollingRows.map((r) => ({ period: r.date, ...r }))}
               series={[
                 { key: "beta63", label: "베타 63일", color: "", axis: "left" },
-                { key: "vol63Pct", label: "변동성 63일 %", color: "", axis: "right", dashed: true },
+                { key: "vol63Pct", label: "변동성 63일", color: "", axis: "right", dashed: true, unit: "%", signed: false },
               ]}
               height={190}
+              leftUnitLabel="베타 (배)"
+              rightUnitLabel="변동성 연율 %"
+              referenceLines={[{ value: 1, label: "베타 1 (시장과 동일)" }]}
             />
             <MultiSeriesChart
               title="RSI 14"
-              unitLabel="지수"
+              unitLabel="지수 (0~100)"
               rows={d.rollingRows.map((r) => ({ period: r.date, rsi14: r.rsi14 }))}
               series={[{ key: "rsi14", label: "RSI 14", color: "", axis: "left" }]}
               height={190}
+              referenceLines={[
+                { value: 70, label: "70 과매수 경계" },
+                { value: 30, label: "30 과매도 경계" },
+              ]}
             />
           </div>
           <RiskTables d={d} />
@@ -1279,11 +1266,18 @@ export function PractitionerMarket() {
     <div>
       <p className="text-sm leading-relaxed text-[var(--dim)]">
         현재 구성종목 {b.sample}개 기준 시장 폭, 월별 특성 팩터, 자산 간 상관, 선도금리·신용·물가 모멘텀을
-        저장 데이터로 계산합니다. 기준일 {d.asOf ?? "—"}. 생존편향과 배당 제외 한계는 아래에 명시합니다.
+        저장 데이터로 계산합니다. 기준일 {d.asOf ?? "—"} ·
+        계산 기준시점 {new Date(d.snapshot.computedAt).toLocaleString("ko-KR")}
+        {d.snapshot.fromCache
+          ? " (스냅샷 캐시, 수집으로 입력이 바뀌면 재계산)"
+          : d.snapshot.persisted
+            ? " (방금 계산해 스냅샷에 저장)"
+            : " (스냅샷 저장 실패 — 값은 방금 계산, 다음 열기에서 재계산)"}.
+        생존편향과 배당 제외 한계는 아래에 명시합니다.
       </p>
       <button type="button" onClick={() => void query.refetch()} disabled={query.isFetching}
         className="mt-3 border border-[var(--border-strong)] px-4 py-2 text-sm font-black disabled:opacity-50">
-        {query.isFetching ? "다시 계산 중…" : "시장 실무분석 다시 계산"}
+        {query.isFetching ? "새로고침 중…" : "시장 실무분석 새로고침"}
       </button>
 
       <SectionTitle right={<span className="text-xs text-[var(--dim)]">상승 {b.advancers} · 하락 {b.decliners} · 보합 {b.unchanged}</span>}>
@@ -1305,20 +1299,24 @@ export function PractitionerMarket() {
           unitLabel="%"
           rows={b.points.map((p) => ({ period: p.date, ...p }))}
           series={[
-            { key: "pctAbove50", label: "50일선 위 %", color: "", axis: "left" },
-            { key: "pctAbove200", label: "200일선 위 %", color: "", axis: "left", dashed: true },
+            { key: "pctAbove50", label: "50일선 위 %", color: "", axis: "left", signed: false },
+            { key: "pctAbove200", label: "200일선 위 %", color: "", axis: "left", dashed: true, signed: false },
           ]}
           height={210}
+          referenceLines={[{ value: 50, label: "50% (과반)" }]}
         />
         <MultiSeriesChart
           title="맥클렐런 오실레이터 · TRIN 10일"
-          unitLabel="지수"
+          unitLabel="지수 / 배"
           rows={b.points.map((p) => ({ period: p.date, ...p }))}
           series={[
             { key: "mcclellan", label: "맥클렐런", color: "", axis: "left" },
-            { key: "trin10d", label: "TRIN 10일 평균", color: "", axis: "right", dashed: true },
+            { key: "trin10d", label: "TRIN 10일 평균", color: "", axis: "right", dashed: true, unit: "배" },
           ]}
           height={210}
+          leftUnitLabel="맥클렐런 지수"
+          rightUnitLabel="TRIN (배)"
+          referenceLines={[{ value: 1, label: "TRIN 1 (중립)", axis: "right" }]}
         />
       </div>
       <div className="mt-3">
@@ -1328,6 +1326,7 @@ export function PractitionerMarket() {
           rows={b.points.map((p) => ({ period: p.date, advDeclRatio10d: p.advDeclRatio10d }))}
           series={[{ key: "advDeclRatio10d", label: "10일 상승/하락", color: "", axis: "left" }]}
           height={160}
+          referenceLines={[{ value: 1, label: "1배 (상승=하락)" }]}
         />
       </div>
 
@@ -1388,10 +1387,10 @@ export function PractitionerMarket() {
           <thead>
             <tr className="border-y border-[var(--border-strong)] text-[12px] text-[var(--dim)]">
               <th className="px-2 py-1.5 text-left font-bold">팩터</th>
-              <th className={thCls}>롱숏 연율</th><th className={thCls}>롱숏 변동성</th>
+              <th className={thCls}>롱숏 연율 (기하)</th><th className={thCls}>롱숏 변동성</th>
               <th className={thCls}>샤프</th><th className={thCls}>최대 낙폭</th>
-              <th className={thCls}>양(+) 비율</th><th className={thCls}>상위 20% 연율</th>
-              <th className={thCls}>유니버스 연율</th><th className={thCls}>월 회전율</th>
+              <th className={thCls}>양(+) 비율</th><th className={thCls}>상위 20% 연율 (기하)</th>
+              <th className={thCls}>유니버스 연율 (기하)</th><th className={thCls}>월 회전율</th>
               <th className={thCls}>기간</th>
             </tr>
           </thead>
@@ -1433,11 +1432,13 @@ export function PractitionerMarket() {
               unitLabel="지수"
               rows={factor.points.map((p) => ({ period: p.date, ...p }))}
               series={[
-                { key: "longShort", label: "롱숏 (상위−하위)", color: "", axis: "left" },
+                { key: "longShort", label: "롱숏 (상위−하위)", shortLabel: "롱숏", color: "", axis: "left" },
                 { key: "topQuintile", label: "상위 20%", color: "", axis: "left", dashed: true },
-                { key: "universe", label: "유니버스 동일가중", color: "", axis: "left", dashed: true },
+                { key: "universe", label: "유니버스 동일가중", shortLabel: "유니버스", color: "", axis: "left", dashed: true },
               ]}
               height={260}
+              endLabels
+              referenceLines={[{ value: 100, label: "기준 100" }]}
             />
           </div>
           <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1479,6 +1480,24 @@ export function PractitionerMarket() {
       }>
         자산 간 상관 (일별 변화)
       </SectionTitle>
+      <p className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--dim)]">
+        <span
+          className="inline-flex items-center gap-1.5"
+          role="img"
+          aria-label="색상 범례: 고정 척도, 상관계수 마이너스 1에서 플러스 1까지, 진할수록 절댓값이 큼"
+        >
+          <span className="tnum font-mono">−1</span>
+          <span
+            aria-hidden
+            className="inline-block h-2.5 w-28 border border-[var(--border)]"
+            style={{
+              background: `linear-gradient(90deg, ${corrStyle(-1).backgroundColor}, transparent, ${corrStyle(1).backgroundColor})`,
+            }}
+          />
+          <span className="tnum font-mono">+1</span>
+        </span>
+        <span>색 농도 = 상관계수 절댓값 (고정 척도 −1~+1, 날짜가 달라도 같은 농도 = 같은 상관)</span>
+      </p>
       <div className="overflow-x-auto">
         <table className="w-full min-w-[820px] border-collapse text-[12px]">
           <thead>
