@@ -2013,3 +2013,87 @@ export const newsTickerTagReviews = sqliteTable("news_ticker_tag_reviews", {
   check("news_ticker_tag_reviews_decision_check",
     sql`${table.decision} IN ('confirmed', 'rejected')`),
 ]);
+
+// --- Forecast record/evaluation loop (2026-12-25, migration 0041) ---
+// The operating prediction ledger, outside the frozen research layer.
+// A forecast is fixed at issuance (reference value = latest stored
+// value at that moment, probability, horizon, basis) and never edited;
+// evaluation later fills the realized value from stored bars or
+// observations and scores it (Brier / log loss / hit) against the
+// naive base-rate probability frozen at issuance. Misses carry a
+// review (failure cause, alternative explanation, lesson) so failure
+// memory accumulates as records, not narrative. System forecasts come
+// from transparent deterministic rules over stored data; manual ones
+// are judgment forecasts recorded before their horizon.
+export const forecastRecords = sqliteTable("forecast_records", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  origin: text("origin").notNull(), // system | manual
+  ruleId: text("rule_id"), // system rule id, null for manual
+  targetKind: text("target_kind").notNull(), // symbol | series
+  targetKey: text("target_key").notNull(), // SPY | fred:DGS10
+  targetLabel: text("target_label").notNull(),
+  unit: text("unit").notNull(),
+  issuedAt: integer("issued_at", { mode: "timestamp_ms" }).notNull(),
+  referenceDate: text("reference_date").notNull(), // date of reference value
+  referenceValue: real("reference_value").notNull(),
+  horizonDays: integer("horizon_days").notNull(),
+  horizonDate: text("horizon_date").notNull(),
+  probabilityUp: real("probability_up").notNull(), // P(value at horizon > reference)
+  naiveProbabilityUp: real("naive_probability_up").notNull(), // base rate at issuance
+  // Bayesian uncertainty frozen at issuance (migration 0042).
+  // Null on records issued before the layer existed — never
+  // backfilled, because the interval must be what was knowable
+  // at issuance, not recomputed with later data.
+  naiveCiLow: real("naive_ci_low"), // base-rate posterior 90% CI
+  naiveCiHigh: real("naive_ci_high"),
+  predQ10: real("pred_q10"), // posterior predictive quantiles of
+  predQ50: real("pred_q50"), // the horizon value (80% interval)
+  predQ90: real("pred_q90"),
+  predProbUp: real("pred_prob_up"), // predictive P(up), unconditional
+  predWindows: integer("pred_windows"), // non-overlapping windows used
+  intervalHit: integer("interval_hit", { mode: "boolean" }), // actual in [q10,q90]
+  intervalScore: real("interval_score"), // Winkler score, alpha=0.2
+  predictedValue: real("predicted_value"), // optional point forecast
+  basis: text("basis").notNull(),
+  invalidation: text("invalidation"),
+  status: text("status").notNull().default("open"), // open | evaluated
+  actualDate: text("actual_date"),
+  actualValue: real("actual_value"),
+  outcomeUp: integer("outcome_up", { mode: "boolean" }),
+  hit: integer("hit", { mode: "boolean" }),
+  brier: real("brier"),
+  naiveBrier: real("naive_brier"),
+  logLoss: real("log_loss"),
+  pointError: real("point_error"), // actual - predicted, when point given
+  evaluatedAt: integer("evaluated_at", { mode: "timestamp_ms" }),
+  reviewStatus: text("review_status"), // pending | reviewed (evaluated only)
+  failureCause: text("failure_cause"),
+  alternativeExplanation: text("alternative_explanation"),
+  lesson: text("lesson"),
+  reviewedAt: integer("reviewed_at", { mode: "timestamp_ms" }),
+}, (table) => [
+  uniqueIndex("forecast_records_system_unique_idx")
+    .on(table.ruleId, table.targetKey, table.referenceDate),
+  index("forecast_records_status_horizon_idx").on(table.status, table.horizonDate),
+  index("forecast_records_issued_idx").on(table.issuedAt),
+  check("forecast_records_origin_check", sql`${table.origin} IN ('system', 'manual')`),
+  check("forecast_records_target_kind_check", sql`${table.targetKind} IN ('symbol', 'series')`),
+  check("forecast_records_status_check", sql`${table.status} IN ('open', 'evaluated')`),
+  check("forecast_records_probability_check",
+    sql`${table.probabilityUp} > 0 AND ${table.probabilityUp} < 1 AND ${table.naiveProbabilityUp} > 0 AND ${table.naiveProbabilityUp} < 1`),
+  check("forecast_records_horizon_check",
+    sql`${table.horizonDays} >= 1 AND ${table.horizonDate} > ${table.referenceDate}`),
+  check("forecast_records_review_check",
+    sql`${table.reviewStatus} IS NULL OR ${table.reviewStatus} IN ('pending', 'reviewed')`),
+]);
+
+// Single-row loop heartbeat: when the loop last ran and what it did,
+// so "running" is a stored fact, not a claim.
+export const forecastLoopState = sqliteTable("forecast_loop_state", {
+  id: integer("id").primaryKey(),
+  lastRunAt: integer("last_run_at", { mode: "timestamp_ms" }),
+  lastGenerated: integer("last_generated").notNull().default(0),
+  lastEvaluated: integer("last_evaluated").notNull().default(0),
+  lastNote: text("last_note"),
+  totalRuns: integer("total_runs").notNull().default(0),
+});

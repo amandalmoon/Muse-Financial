@@ -36,7 +36,7 @@ import { FinancialMonitorShell } from "./design";
 import { ScreenErrorBoundary } from "./error-boundary";
 import type { ResearchReportId } from "./research";
 import { MarketImpact, has, marketRowImpact, sPct } from "./impact";
-import { COLLECTION_KEYS, NEWS_KEYS, fetchDashboard, invalidateKeys } from "./query-scope";
+import { COLLECTION_KEYS, NEWS_KEYS, fetchAlerts, fetchDashboard, fetchDashboardLite, invalidateKeys } from "./query-scope";
 import { useRecessionBands } from "./recession";
 
 const FIELDS = actionFields<typeof Actions>();
@@ -78,9 +78,26 @@ export function App() {
 
   // Stage 2: re-read stored data every minute while the page is open so
   // 5-minute quote / hourly news collections appear without a reload.
+  // Stage 3: lite payload first (phone first paint), full payload
+  // deferred behind it; polling/version token on the full query.
+  const dashboardLite = useQuery({
+    queryKey: ["dashboard-lite"],
+    queryFn: fetchDashboardLite,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1_000 * 2 ** attempt, 8_000),
+    staleTime: 30_000,
+  });
   const dashboard = useQuery({
     queryKey: ["dashboard"],
     queryFn: fetchDashboard,
+    enabled: dashboardLite.data !== undefined,
+    // The whole shell waits on this read. A transient failure (a
+    // collection job holding the store, a slow first assembly for a
+    // shared viewer) must retry with backoff instead of landing on
+    // the load-error banner on the first attempt (2026-12-25
+    // shared-viewer report).
+    retry: 3,
+    retryDelay: (attempt) => Math.min(1_000 * 2 ** attempt, 8_000),
     refetchInterval: 60_000,
     // Explicit: no polling while the page is hidden (also the
     // library default; pinned so a default change cannot revive
@@ -138,11 +155,10 @@ export function App() {
   // first and was swapped for the restored screen seconds later,
   // with no click (2026-12-25 report).
   useEffect(() => {
-    void queryClient.prefetchQuery({
-      queryKey: ["calendar", "home"],
-      queryFn: () => api.getCalendar({ pastDays: 0, futureDays: 30 }),
-      staleTime: 5 * 60_000,
-    });
+    // Shell state only in parallel: restoration must be decided
+    // before first paint. Calendar/alerts are deferred until the
+    // lite dashboard lands (stage 3: fewer concurrent first-load
+    // reads competing on a phone connection).
     void queryClient.prefetchQuery({
       queryKey: ["shellState"],
       queryFn: () => api.getShellState({}),
@@ -150,8 +166,22 @@ export function App() {
       retry: 1,
     });
   }, [queryClient]);
+  const liteLanded = dashboardLite.data !== undefined;
+  useEffect(() => {
+    if (!liteLanded) return;
+    void queryClient.prefetchQuery({
+      queryKey: ["calendar", "home"],
+      queryFn: () => api.getCalendar({ pastDays: 0, futureDays: 30 }),
+      staleTime: 5 * 60_000,
+    });
+    void queryClient.prefetchQuery({
+      queryKey: ["alerts"],
+      queryFn: fetchAlerts,
+      staleTime: 30_000,
+    });
+  }, [queryClient, liteLanded]);
 
-  const data = dashboard.data;
+  const data = dashboard.data ?? dashboardLite.data;
 
   // First ever open with nothing stored: populate once from real sources.
   // Later opens render stored rows as-is so persistence is visible.
@@ -183,13 +213,13 @@ export function App() {
   // of looking blank.
   const [dashboardSlow, setDashboardSlow] = useState(false);
   useEffect(() => {
-    if (!dashboard.isPending) {
+    if (!dashboardLite.isPending) {
       setDashboardSlow(false);
       return;
     }
     const timer = window.setTimeout(() => setDashboardSlow(true), 8_000);
     return () => window.clearTimeout(timer);
-  }, [dashboard.isPending]);
+  }, [dashboardLite.isPending]);
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
@@ -200,7 +230,7 @@ export function App() {
             {notice}
           </p>
         )}
-        {dashboard.isPending && (
+        {dashboardLite.isPending && !data && (
           <div className="py-8" role="status" aria-live="polite">
             {/* Shell skeleton first: masthead, menu frame and content
                 placeholders render immediately; only the data area
@@ -248,7 +278,7 @@ export function App() {
                     // retry is a real new request.
                     void queryClient
                       .cancelQueries({ queryKey: ["dashboard"] })
-                      .then(() => dashboard.refetch());
+                      .then(() => dashboardLite.refetch());
                   }}
                   className="mt-3 border border-[var(--border-strong)] bg-[var(--surface)] px-4 py-2 text-sm font-bold"
                 >
@@ -258,12 +288,15 @@ export function App() {
             )}
           </div>
         )}
-        {dashboard.error && !data && (
+        {dashboardLite.error && !data && (
           <div className="mt-4 rounded-[var(--radius)] bg-[var(--bad-bg)] px-4 py-3 text-sm text-[var(--bad)]" role="alert">
             <p>저장된 정보를 불러오지 못했습니다. 저장된 데이터는 그대로입니다.</p>
+            {dashboardLite.error.message && (
+              <p className="mt-1 text-xs leading-relaxed opacity-80">{dashboardLite.error.message}</p>
+            )}
             <button
               type="button"
-              onClick={() => void dashboard.refetch()}
+              onClick={() => void dashboardLite.refetch()}
               className="mt-2 border border-[var(--bad)] bg-[var(--surface)] px-4 py-2 text-sm font-bold text-[var(--bad)]"
             >
               다시 불러오기
@@ -1201,7 +1234,7 @@ function ArchiveView({
         query,
         sort,
         bookmarkedOnly,
-        limit: 60,
+        limit: 50,
         offset: 0,
       }),
   });
@@ -1220,6 +1253,9 @@ function ArchiveView({
       >
         과거 뉴스 검색·저장 기사
       </SectionTitle>
+      {news.data?.snapshot && (
+        <p className="mb-2 text-[12px] leading-relaxed text-[var(--dim)]">{news.data.snapshot.freshnessKo}</p>
+      )}
       <div className="flex flex-wrap gap-2">
         <input
           {...FIELDS.getNews.query}

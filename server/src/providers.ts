@@ -1,25 +1,14 @@
-// Data providers for the Financial Intelligence Space.
-//
-// Every provider is an independent collector with the same contract:
-// fetch from the official source, structure, store, and report
-// {endpoint, httpStatus, itemCount}. The runner (runProvider) wraps each
-// collector with logging, attempt/success timestamps, retry with
-// exponential backoff, an in-flight guard, and a short cache window.
-// A failed run never deletes stored rows — the last good data stays and
-// the failure is recorded in provider_logs / provider_status.
+// Data providers: independent collectors, one contract (fetch official
+// source, structure, store, report evidence). runProvider wraps each
+// with logging, circuit breaker, in-flight guard and cache window; a
+// failed run never deletes stored rows.
 
 import type { Ctx } from "@hatch/space-sdk";
 import { desc, eq, inArray, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
-import {
-classifyGrade,
-classifySecurityType,
-derivedMarketCap,
-gradePriority,
-isEquityType,
-medianDollarVolume60,
-} from "./grades";
+import { classifyGrade, classifySecurityType, derivedMarketCap,
+gradePriority, isEquityType, medianDollarVolume60 } from "./grades";
 import { loadFacts } from "./financials-store";
 import { recordGradeUniverseHistory } from "./grade-history";
 import { recordAttributeHistory } from "./attribute-history";
@@ -31,6 +20,7 @@ import {
 import { INSTRUMENTS, type InstrumentDef } from "./catalog/instruments";
 import { RELEASE_CALENDAR, VINTAGE_SERIES } from "./catalog/calendar";
 import { easternToUtcIso } from "./market-calendar";
+import { loadProviderCircuit } from "./circuit-breaker";
 export { easternToUtcIso };
 export {
   BEA_SERIES_LINES, INSTRUMENTS, PROVIDER_META, RELEASE_CALENDAR,
@@ -2914,7 +2904,7 @@ export async function recordProviderOutcome(
 export async function runProvider(
   ctx: Ctx,
   provider: ProviderId,
-  options: { force?: boolean; mockFailure?: boolean } = {},
+  options: { force?: boolean; mockFailure?: boolean; manualProbe?: boolean } = {},
 ): Promise<ProviderRunResult> {
   const existing = inFlight.get(provider);
   if (existing) return existing;
@@ -2937,6 +2927,17 @@ export async function runProvider(
           error: null,
           message: null,
         };
+      }
+    }
+    // Stage 4 circuit breaker: a source with 3+ consecutive failures
+    // is not called until its backoff passes (half-open probe after).
+    // Skipping is not a failure: stored data stays, screens show last
+    // success + delay. A manual refresh is the operator's probe.
+    if (!options.manualProbe && !options.mockFailure) {
+      const circuit = await loadProviderCircuit(ctx, provider);
+      if (circuit.state === "open") {
+        return { provider, ok: true, skipped: true, httpStatus: null,
+          itemCount: null, error: null, message: circuit.detailKo };
       }
     }
     const startedAt = new Date();

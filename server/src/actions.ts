@@ -19,7 +19,7 @@ z,
 type ActionsModule,
 type Ctx,
 } from "@hatch/space-sdk";
-import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
 BEA_SERIES_LINES,
 INSTRUMENTS,
@@ -61,11 +61,13 @@ import { createObservabilityActions } from "./observability";
 import { createOpsVerificationActions } from "./ops-verification";
 import { createCompletenessActions } from "./completeness";
 import { createEmptyLoopActions } from "./empty-loops";
+import { createForecastLoopActions } from "./forecast-loop";
 import { createPriceChartActions } from "./price-chart";
 import { buildConnectorTaskMessage, buildScheduleTaskMessage, type ConnectorJob } from "./connector-tasks";
 import { claimJobLease, claimStandalonePartOrBlock, extendJobLeaseToRun, finishOwnedOperationRun, heartbeatJob, leaseStateOf, recordRunPart, registerRunParts, verifyRunCallback } from "./job-lease";
-import { dashboardDataVersion } from "./data-version";
-import { DASHBOARD_SNAPSHOT_KEY, getOrComputeSnapshot } from "./snapshot-cache";
+import { dashboardDataVersion, operationsDataVersion } from "./data-version";
+import { DASHBOARD_SNAPSHOT_KEY, getOrComputeSnapshot, snapshotMeta, snapshotMetaSchema } from "./snapshot-cache";
+import { buildBillsDefault, buildCalendar, buildNewsDefault, buildPolicyDefault, readSnapshotModel, warmReadModels, type WarmScope } from "./read-models";
 import { addDays, isTradingDay, marketState, nextSunday18KstIso, nextTradingOpenIso, zonedParts } from "./market-calendar";
 import {
   NEWS_CATEGORIES, VERIFICATION_LEVELS, ann3m, backOf, dashboardPayloadSchema,
@@ -92,7 +94,7 @@ import { createAlertActions } from "./alerts";
 import { canonicalLastSuccess, evaluateSla } from "./job-sla"; // canonical last-success
 import { createTerminalActions } from "./terminal";
 import { createShellStateActions } from "./shell-state";
-import { createPersistenceActions, loadPersistenceStatus } from "./persistence-status";
+import { createPersistenceActions, loadPersistenceStatus, warmAllSnapshots } from "./persistence-status";
 import { createRoadmapActions } from "./roadmap";
 import { FREE_DATA_SOURCES, FREE_DATA_SOURCE_LABELS, createFreeDataActions } from "./freedata";
 import { recordConsensusRequested, selectConsensusRotation } from "./linkage";
@@ -524,6 +526,11 @@ async function finishOperationRun(
 // happens to be latest, so a delayed legacy callback cannot close
 // a newer execution. Ownership for data writes is verified by the
 // caller (verifyRunCallback) before this point.
+const WARM_SCOPE_BY_JOB: Partial<Record<JobKey, WarmScope>> = {
+  news: "news", fred: "indicators", releases: "indicators",
+  politics: "policy", "fed-rss": "policy", calendar: "calendar",
+  quotes: "quotes", sec: "operations", "quality-audit": "operations",
+};
 async function finishIngestRun(
   ctx: Ctx, key: JobKey, ok: boolean,
   opts: {
@@ -536,14 +543,17 @@ async function finishIngestRun(
     await recordRunPart(ctx, opts.runId, key, opts.partKey, ok, {
       ...opts, cleanError: cleanErrorText,
     });
-    return;
-  }
-  if (opts.runId !== undefined) {
+  } else if (opts.runId !== undefined) {
     await finishOperationRun(ctx, opts.runId, key, ok, opts);
-    return;
+  } else {
+    const runId = await startOperationRun(ctx, key, "ingest", { apiCalls: opts.apiCalls ?? null });
+    await finishOperationRun(ctx, runId, key, ok, opts);
   }
-  const runId = await startOperationRun(ctx, key, "ingest", { apiCalls: opts.apiCalls ?? null });
-  await finishOperationRun(ctx, runId, key, ok, opts);
+  // Stage 2: materialize the read models this ingest touched, in the
+  // collection pipeline — never on a screen open. Warming failures
+  // keep the stale last-good payload serving with its basis time.
+  const scope = ok ? WARM_SCOPE_BY_JOB[key] : undefined;
+  if (scope) await warmReadModels(ctx, scope).catch(() => []);
 }
 const runIdSchema = z.number().int().positive().optional();
 // Null when the callback may write data: either it carries no runId
@@ -636,6 +646,14 @@ async function ensurePilotStarted(ctx: Ctx): Promise<string> {
   const now = new Date().toISOString();
   await writeSettingValue(ctx, "operations_pilot_started_at", now);
   return now;
+}
+// Stage 1 read purity: getOperations must not write the pilot start
+// row; scheduled/manual job entry points record it via
+// ensurePilotStarted. Until then the read reports the current time
+// as an unrecorded start (elapsed ~0), never a fabricated past.
+async function readPilotStarted(ctx: Ctx): Promise<string> {
+  return (await readSettingValue(ctx, "operations_pilot_started_at"))
+    ?? new Date().toISOString();
 }
 
 // --- Job runners ---
@@ -1418,7 +1436,99 @@ function formatIssueDetail(error: { issues: { path: PropertyKey[]; code: string 
 // version token and carries per-response server segment timing.
 const dashboardResponse = z.union([
   z.object({ unchanged: z.literal(true), version: z.string() }),
-  dashboardPayloadSchema.extend({ timing: dashboardTimingSchema }),
+  dashboardPayloadSchema.extend({
+    timing: dashboardTimingSchema,
+    snapshot: snapshotMetaSchema,
+    detail: z.enum(["lite", "full"]),
+  }),
+]);
+
+// Operations poll response (stage 3): version-token gated like the
+// dashboard/alerts polls; unchanged answers are a few dozen bytes.
+const operationsResponse = z.union([
+  z.object({ unchanged: z.literal(true), version: z.string() }),
+  z.object({
+      pilot: z.object({
+        startedAt: z.string(), elapsedHours: z.number(), tradingDaysElapsed: z.number(),
+        phaseKo: z.string(),
+      }),
+      market: z.object({ labelKo: z.string(), open: z.boolean(), etDate: z.string() }),
+      jobs: z.array(z.object({
+        key: z.string(), labelKo: z.string(), cadenceKo: z.string(), scheduleKo: z.string(),
+        callsKo: z.string(), enabled: z.boolean(), autoPaused: z.boolean(),
+        consecutiveFailures: z.number(), pausedUntil: z.string().nullable(),
+        lastCheckedAt: z.string().nullable(), lastRunAt: z.string().nullable(),
+        lastStatus: z.string().nullable(), lastSummary: z.string().nullable(),
+        lastError: z.string().nullable(), lastInserted: z.number().nullable(),
+        lastUpdated: z.number().nullable(), nextEligibleKo: z.string(),
+        runs7d: z.number(), successRate7d: z.number().nullable(),
+        inserted7d: z.number(), updated7d: z.number(),
+        slaMinutes: z.number().nullable(), lastSuccessAt: z.string().nullable(),
+        slaAgeMinutes: z.number().nullable(), slaBreached: z.boolean(),
+        slaDetailKo: z.string(),
+        leaseOwner: z.string().nullable(), leaseExpiresAt: z.string().nullable(),
+        heartbeatAt: z.string().nullable(),
+        leaseState: z.enum(["none", "active", "expired"]),
+        deadRun: z.boolean(),
+      })),
+      recentRuns: z.array(z.object({
+        id: z.number(), jobKey: z.string(), trigger: z.string(), status: z.string(),
+        startedAt: z.string(), finishedAt: z.string().nullable(), summary: z.string().nullable(),
+        inserted: z.number().nullable(), updated: z.number().nullable(),
+        excluded: z.number().nullable(), apiCalls: z.number().nullable(),
+        agentTasks: z.number(), error: z.string().nullable(),
+      })),
+      providerCalls: z.array(z.object({
+        provider: z.string(), labelKo: z.string(), runs24h: z.number(), runs7d: z.number(),
+        apiCalls24h: z.number(), apiCalls7d: z.number(), callsPerRunKo: z.string(),
+        failures7d: z.number(), lastSuccessAt: z.string().nullable(),
+        lastAttemptAt: z.string().nullable(), lastError: z.string().nullable(),
+        observationKo: z.string(),
+      })),
+      usage: z.object({
+        agentTasks24h: z.number(), agentTasks7d: z.number(),
+        apiCalls24h: z.number(), apiCalls7d: z.number(), unknownCallRuns7d: z.number(),
+        museUsageKo: z.string(),
+      }),
+      evaluation: z.array(z.object({
+        label: z.string(), targetKo: z.string(), currentKo: z.string(),
+        status: z.string(), evidence: z.string(),
+      })),
+      auditChecks: z.array(z.object({
+        label: z.string(), ok: z.boolean().nullable(), evidence: z.string(),
+      })),
+      weeklyReport: z.object({
+        weekKey: z.string(), title: z.string(), generatedAt: z.string(),
+        narrative: z.string().nullable(), snapshotJson: z.string(),
+      }).nullable(),
+      secEmailReady: z.boolean(),
+      // Actual-store persistence (regression bundle): whether the
+      // P1-3 snapshot cache and P1-4 server-canonical shell state
+      // really landed in this store, not just in a sandbox.
+      persistence: z.object({
+        snapshots: z.array(z.object({
+          cacheKey: z.string(), labelKo: z.string(), exists: z.boolean(),
+          computedAt: z.string().nullable(), payloadBytes: z.number().nullable(),
+          fingerprintMatches: z.boolean(),
+          ageMinutes: z.number().nullable(), slaMinutes: z.number(),
+          slaBreached: z.boolean(),
+        })),
+        shellState: z.object({
+          exists: z.boolean(), version: z.number().nullable(),
+          updatedAt: z.string().nullable(), screen: z.string().nullable(),
+        }),
+      }),
+      freeData: z.object({
+        leaseState: z.enum(["none", "active", "expired"]),
+        heartbeatAt: z.string().nullable(),
+        lastRunAt: z.string().nullable(), lastStatus: z.string().nullable(),
+        lastSummary: z.string().nullable(), lastSuccessAt: z.string().nullable(),
+        sources: z.array(z.object({
+          source: z.string(), labelKo: z.string(),
+          lastSuccessAt: z.string().nullable(), gateUntil: z.string().nullable(),
+        })),
+      }),
+    }).extend({ unchanged: z.literal(false), version: z.string() }),
 ]);
 
 export const Actions = {
@@ -1454,6 +1564,7 @@ export const Actions = {
   ...createOpsVerificationActions({ readContactEmail: (ctx) => readContactEmail(ctx), defaultContactEmail: DEFAULT_CONTACT_EMAIL }),
   ...createCompletenessActions(), // stage-1 completeness matrix
   ...createEmptyLoopActions(), // stage-5 empty-loop status
+  ...createForecastLoopActions(), // forecast record/evaluation loop
   ...createPriceChartActions(), // stage-1 price chart
   ...createPractitionerActions(),
   ...createPractitionerMarketActions(),
@@ -1607,15 +1718,14 @@ export const Actions = {
   }),
   getDashboard: defineAction({
     description:
-      "Returns the home dashboard: latest verified news, indicator summaries with downsampled sparklines, market quotes with server-computed period returns, recent policy events, and provider connection status. Reads stored data only; the assembled payload is snapshot-cached under its version token and the response carries server segment timing (timing.fromSnapshot says whether the stored payload was served). Pass the previous response's version as ifVersion to get { unchanged: true, version } instead of the full payload when nothing has changed.",
-    request: z.object({ ifVersion: z.string().max(200).optional() }),
+      "Returns the home dashboard: latest verified news, indicator summaries with downsampled sparklines, market quotes with server-computed period returns, recent policy events, and provider connection status. Read-only: serves the materialized snapshot (stale last-good with basis time when inputs changed since materialization; regeneration happens in the collection pipeline). detail=lite returns the first-paint subset (top news, no indicator sparklines, fewer policy rows) for phone first load; the client then fetches detail=full deferred. Pass the previous response's version as ifVersion to get { unchanged: true, version } instead of the full payload when nothing has changed.",
+    request: z.object({
+      ifVersion: z.string().max(200).optional(),
+      detail: z.enum(["lite", "full"]).default("full"),
+    }),
     response: dashboardResponse,
     async handler(ctx, args): Promise<z.infer<typeof dashboardResponse>> {
       const started = performance.now();
-      // Version first: if data changes during the load below, the
-      // payload is newer than the token and the next poll refetches —
-      // the safe direction. The token doubles as the snapshot
-      // fingerprint: equal token means identical payload.
       const version = await dashboardDataVersion(ctx);
       const versionMs = Math.round(performance.now() - started);
       if (args.ifVersion !== undefined && args.ifVersion === version) {
@@ -1635,8 +1745,18 @@ export const Actions = {
           ms: Math.max(0, Math.round(performance.now() - started) - versionMs),
         }];
       }
+      const payload = args.detail === "lite"
+        ? {
+            ...snap.payload,
+            news: snap.payload.news.slice(0, 10),
+            indicators: snap.payload.indicators.map((i) => ({ ...i, spark: [] })),
+            policy: snap.payload.policy.slice(0, 5),
+          }
+        : snap.payload;
       return {
-        ...snap.payload,
+        ...payload,
+        detail: args.detail,
+        snapshot: snapshotMeta(DASHBOARD_SNAPSHOT_KEY, snap),
         timing: {
           versionMs,
           totalMs: Math.round(performance.now() - started),
@@ -1650,7 +1770,7 @@ export const Actions = {
 
   getNews: defineAction({
     description:
-      "Lists stored verified news events with category/search/bookmark filters and explicit sorting by last update, event time, first publication, or importance, for the Archive and field views.",
+      "Lists stored verified news events with category/search/bookmark filters and explicit sorting by last update, event time, first publication, or importance, for the Archive and field views. The default view (all categories, updated sort, first page) serves the materialized news-default snapshot with its freshness basis; filtered/searched variants query stored rows directly. Read-only either way.",
     request: z.object({
       category: z.enum([...NEWS_CATEGORIES, "all"]).default("all"),
       query: z.string().trim().max(120).default(""),
@@ -1659,23 +1779,29 @@ export const Actions = {
       limit: z.number().int().min(1).max(100).default(50),
       offset: z.number().int().min(0).default(0),
     }),
-    response: z.object({ items: z.array(newsListItemSchema), total: z.number() }),
+    response: z.object({
+      items: z.array(newsListItemSchema), total: z.number(),
+      snapshot: snapshotMetaSchema.nullable(),
+    }),
     async handler(ctx, args) {
+      const isDefault = args.category === "all" && args.query === ""
+        && (args.sort === "updated" || args.sort === "latest")
+        && !args.bookmarkedOnly && args.offset === 0 && args.limit <= 50;
+      if (isDefault) {
+        const { payload, snapshot } = await readSnapshotModel(
+          ctx, "news-default:v1", () => buildNewsDefault(ctx));
+        return { items: payload.items.slice(0, args.limit), total: payload.total, snapshot };
+      }
       const db = ctx.db<typeof schema>();
-      let rows = await db
-        .select()
-        .from(schema.newsEvents)
-        .orderBy(desc(schema.newsEvents.updatedAt))
-        .limit(500);
+      let rows = await db.select().from(schema.newsEvents)
+        .orderBy(desc(schema.newsEvents.updatedAt)).limit(500);
       if (args.category !== "all") rows = rows.filter((r) => r.category === args.category);
       if (args.query) {
         const q = args.query.toLowerCase();
-        rows = rows.filter(
-          (r) =>
-            r.titleKo.toLowerCase().includes(q) ||
-            r.summaryKo.toLowerCase().includes(q) ||
-            (r.whyItMatters ?? "").toLowerCase().includes(q),
-        );
+        rows = rows.filter((r) =>
+          r.titleKo.toLowerCase().includes(q)
+          || r.summaryKo.toLowerCase().includes(q)
+          || (r.whyItMatters ?? "").toLowerCase().includes(q));
       }
       const items = await loadNewsItems(ctx, rows);
       const filtered = args.bookmarkedOnly ? items.filter((i) => i.bookmarked) : items;
@@ -1684,8 +1810,6 @@ export const Actions = {
           return b.importance - a.importance || b.updatedAt.localeCompare(a.updatedAt);
         }
         if (args.sort === "event") {
-          // Events without a known event time go last; they are never
-          // silently treated as if the update time were the event time.
           if (!a.eventTime && !b.eventTime) return b.updatedAt.localeCompare(a.updatedAt);
           if (!a.eventTime) return 1;
           if (!b.eventTime) return -1;
@@ -1694,15 +1818,13 @@ export const Actions = {
         if (args.sort === "firstSeen") {
           return b.firstSeenAt.localeCompare(a.firstSeenAt) || b.updatedAt.localeCompare(a.updatedAt);
         }
-        // "latest" is retained as an alias for the explicit updatedAt sort.
-        // Ties use first publication, then id, so the order is deterministic.
-        return (
-          b.updatedAt.localeCompare(a.updatedAt) ||
-          b.firstSeenAt.localeCompare(a.firstSeenAt) ||
-          b.id - a.id
-        );
+        return b.updatedAt.localeCompare(a.updatedAt)
+          || b.firstSeenAt.localeCompare(a.firstSeenAt) || b.id - a.id;
       });
-      return { items: sorted.slice(args.offset, args.offset + args.limit), total: sorted.length };
+      return {
+        items: sorted.slice(args.offset, args.offset + args.limit),
+        total: sorted.length, snapshot: null,
+      };
     },
   }),
 
@@ -1910,18 +2032,24 @@ export const Actions = {
 
   getPolicy: defineAction({
     description:
-      "Lists stored official policy events (executive orders, federal rules, Fed releases, FOMC dates, bills) newest first, optionally filtered by kind.",
+      "Lists stored official policy events (executive orders, federal rules, Fed releases, FOMC dates, bills) newest first, optionally filtered by kind. kind=all serves the materialized policy snapshot with its freshness basis; filtered kinds query stored rows directly. Read-only.",
     request: z.object({ kind: z.string().max(40).default("all") }),
-    response: z.object({ items: z.array(policyEventSchema) }),
+    response: z.object({
+      items: z.array(policyEventSchema), snapshot: snapshotMetaSchema.nullable(),
+    }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.policyEvents)
+      if (args.kind === "all") {
+        const { payload, snapshot } = await readSnapshotModel(
+          ctx, "policy:v1", () => buildPolicyDefault(ctx));
+        return { items: payload.items, snapshot };
+      }
+      const rows = await ctx.db<typeof schema>().select().from(schema.policyEvents)
         .orderBy(desc(schema.policyEvents.publishedAt), desc(schema.policyEvents.id))
         .limit(300);
-      const filtered = args.kind === "all" ? rows : rows.filter((r) => r.kind === args.kind);
-      return { items: filtered.slice(0, 120).map(toPolicyEvent) };
+      return {
+        items: rows.filter((r) => r.kind === args.kind).slice(0, 120).map(toPolicyEvent),
+        snapshot: null,
+      };
     },
   }),
 
@@ -2008,7 +2136,7 @@ export const Actions = {
         }
         // On success the ingest callback records this run's part.
       } else if (args.provider === "calendar") {
-        result = await runProvider(ctx, "calendar", { force: args.force });
+        result = await runProvider(ctx, "calendar", { force: args.force, manualProbe: true });
         await finishIngestRun(ctx, "calendar", result.ok, {
           runId, partKey: "official",
           summary: result.ok ? `공식 일정 ${result.itemCount ?? 0}건 저장` : "캘린더 수동 수집 실패",
@@ -2037,7 +2165,7 @@ export const Actions = {
           };
         }
       } else {
-        result = await runProvider(ctx, args.provider, { force: args.force });
+        result = await runProvider(ctx, args.provider, { force: args.force, manualProbe: true });
         await finishOperationRun(ctx, runId, jobKey, result.ok, {
           summary: result.ok ? `${args.provider} 수동 수집 ${result.itemCount ?? 0}건 저장` : `${args.provider} 수동 수집 실패`,
           updated: result.itemCount, error: result.error,
@@ -3556,7 +3684,7 @@ export const Actions = {
 
   getBills: defineAction({
     description:
-      "Lists stored Congress.gov bills with sponsor, committees, policy area, latest action and derived legislative stage, plus related Federal Register documents and politics news matched by bill number and title keywords.",
+      "Lists stored Congress.gov bills with sponsor, committees, policy area, latest action and derived legislative stage, plus related Federal Register documents and politics news matched by bill number and title keywords. Serves the materialized bills snapshot (stale last-good with basis time when inputs changed); stage/query filters run over the snapshot items. Read-only.",
     request: z.object({
       stage: z.string().max(30).default("all"),
       query: z.string().max(120).default(""),
@@ -3586,83 +3714,21 @@ export const Actions = {
         }),
       ),
       total: z.number(),
+      snapshot: snapshotMetaSchema.nullable(),
     }),
     async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const [rows, policyRows, newsRows] = await Promise.all([
-        db.select().from(schema.bills).orderBy(desc(schema.bills.latestActionDate)).limit(120),
-        db
-          .select()
-          .from(schema.policyEvents)
-          .where(eq(schema.policyEvents.provider, "fedreg"))
-          .orderBy(desc(schema.policyEvents.publishedAt))
-          .limit(120),
-        db
-          .select({ id: schema.newsEvents.id, titleKo: schema.newsEvents.titleKo, summaryKo: schema.newsEvents.summaryKo })
-          .from(schema.newsEvents)
-          .orderBy(desc(schema.newsEvents.updatedAt))
-          .limit(120),
-      ]);
+      // Default view serves the materialized bills snapshot;
+      // stage/query filters run over its items (same 120-row window
+      // the direct query used) so filtering stays read-only and the
+      // freshness basis is always shown.
+      const { payload, snapshot } = await readSnapshotModel(
+        ctx, "bills:v1", () => buildBillsDefault(ctx));
       const q = args.query.trim().toLowerCase();
-      const filtered = rows.filter(
-        (r) =>
-          (args.stage === "all" || r.stage === args.stage) &&
-          (q === "" ||
-            `${r.type} ${r.number} ${r.title} ${r.sponsorName ?? ""} ${r.policyArea ?? ""}`
-              .toLowerCase()
-              .includes(q)),
-      );
-      const items = filtered.slice(0, 60).map((r) => {
-        const keywords = new Set(
-          r.title.toLowerCase().replace(/[^a-z\s]/g, " ").split(/\s+/).filter((w) => w.length >= 5),
-        );
-        const billRef = `${r.type === "HR" ? "h.r." : r.type === "S" ? "s." : r.type.toLowerCase()} ${r.number}`;
-        const relatedPolicy = policyRows
-          .filter((p) => {
-            const hay = p.title.toLowerCase();
-            return hay.includes(billRef) || [...keywords].filter((w) => hay.includes(w)).length >= 3;
-          })
-          .slice(0, 3)
-          .map((p) => ({ title: p.title, url: p.url, kind: p.kind }));
-        const relatedNews = newsRows
-          .filter((n) => {
-            const hay = `${n.titleKo} ${n.summaryKo}`.toLowerCase();
-            return hay.includes(billRef) || hay.includes(`${r.type.toLowerCase()} ${r.number}`);
-          })
-          .slice(0, 3)
-          .map((n) => ({ id: n.id, titleKo: n.titleKo }));
-        const parseJson = <T,>(json: string | null, fallback: T): T => {
-          try {
-            return json ? (JSON.parse(json) as T) : fallback;
-          } catch {
-            return fallback;
-          }
-        };
-        return {
-          id: r.id,
-          label: `${r.type} ${r.number}`,
-          title: r.title,
-          introducedDate: r.introducedDate,
-          originChamber: r.originChamber,
-          sponsorName: r.sponsorName,
-          sponsorParty: r.sponsorParty,
-          sponsorState: r.sponsorState,
-          committees: parseJson<{ name: string | null; chamber: string | null }[]>(r.committeesJson, []),
-          policyArea: r.policyArea,
-          cosponsorsCount: r.cosponsorsCount,
-          latestActionDate: r.latestActionDate,
-          latestActionText: r.latestActionText,
-          stage: r.stage,
-          stageLabel: BILL_STAGE_LABELS[r.stage as keyof typeof BILL_STAGE_LABELS] ?? r.stage,
-          actions: parseJson<{ actionDate: string | null; text: string | null }[]>(r.actionsJson, [])
-            .slice(0, 12)
-            .map((a) => ({ actionDate: a.actionDate ?? null, text: a.text ?? null })),
-          url: r.url,
-          relatedPolicy,
-          relatedNews,
-        };
-      });
-      return { items, total: filtered.length };
+      const filtered = payload.items.filter((item) =>
+        (args.stage === "all" || item.stage === args.stage)
+        && (q === "" || `${item.label} ${item.title} ${item.sponsorName ?? ""} ${item.policyArea ?? ""}`
+          .toLowerCase().includes(q)));
+      return { items: filtered.slice(0, 60), total: filtered.length, snapshot };
     },
   }),
 
@@ -4001,7 +4067,7 @@ export const Actions = {
 
   getCalendar: defineAction({
     description:
-      "Returns stored calendar events (official indicator releases, FOMC, auctions, hearings, earnings, deadlines) around today with Eastern and UTC times, confirmation state, reschedule notes, and latest/previous actual values from stored series. Consensus is null when no verified source provides it.",
+      "Returns stored calendar events (official indicator releases, FOMC, auctions, hearings, earnings, deadlines) around today with Eastern and UTC times, confirmation state, reschedule notes, and latest/previous actual values from stored series. Consensus is null when no verified source provides it. The home (0/30) and default (14/60) windows serve materialized snapshots with freshness basis; other windows build read-only. Read-only.",
     request: z.object({
       pastDays: z.number().int().min(0).max(60).default(14),
       futureDays: z.number().int().min(1).max(180).default(60),
@@ -4012,6 +4078,7 @@ export const Actions = {
       // indicator-summary share so the fix stays measurable).
       timingMs: z.number(),
       summariesMs: z.number(),
+      snapshot: snapshotMetaSchema.nullable(),
       items: z.array(
         z.object({
           id: z.string(),
@@ -4037,69 +4104,24 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const started = performance.now();
-      const db = ctx.db<typeof schema>();
-      const from = new Date(Date.now() - args.pastDays * 24 * 3600 * 1000).toISOString().slice(0, 10);
-      const to = new Date(Date.now() + args.futureDays * 24 * 3600 * 1000).toISOString().slice(0, 10);
-      // SQL window filter: loading the whole calendar table (plus
-      // every indicator summary) left the home panel stuck loading.
-      const allRows = await db.select().from(schema.calendarEvents)
-        .where(and(gte(schema.calendarEvents.eventDate, from),
-          lte(schema.calendarEvents.eventDate, to)))
-        .orderBy(schema.calendarEvents.eventDate, schema.calendarEvents.eventTimeEt)
-        .limit(2000);
-      // The same release can arrive twice (FRED release calendar and the
-      // BLS agent task). Keep the row carrying a reference period.
-      const deduped = new Map<string, (typeof allRows)[number]>();
-      for (const row of allRows) {
-        const key =
-          row.kind === "indicator" && row.relatedSeries
-            ? `${row.eventDate}|${row.relatedSeries}`
-            : row.id;
-        const prior = deduped.get(key);
-        if (!prior || (!prior.referencePeriod && row.referencePeriod)) deduped.set(key, row);
+      // Materialized windows: home (0/30) and default (14/60) serve
+      // the snapshot; other windows build read-only from stored rows.
+      const key = args.pastDays === 0 && args.futureDays === 30
+        ? "calendar-home:v1" as const
+        : args.pastDays === 14 && args.futureDays === 60
+          ? "calendar:v1" as const : null;
+      if (key) {
+        const { payload, snapshot } = await readSnapshotModel(
+          ctx, key, () => buildCalendar(ctx, args.pastDays, args.futureDays));
+        return {
+          timingMs: Math.round(performance.now() - started),
+          summariesMs: 0, items: payload.items, snapshot,
+        };
       }
-      const rows = [...deduped.values()].sort((a, b) =>
-        `${a.eventDate} ${a.eventTimeEt ?? ""}`.localeCompare(`${b.eventDate} ${b.eventTimeEt ?? ""}`),
-      );
-      const relatedIds = new Set(rows.map((r) => r.relatedSeries)
-        .filter((v): v is string => Boolean(v)));
-      const summariesStarted = performance.now();
-      const summaries = relatedIds.size > 0
-        ? await loadIndicatorSummaries(ctx, relatedIds, 2) : [];
-      const summariesMs = Math.round(performance.now() - summariesStarted);
-      const byId = new Map(summaries.map((s) => [s.id, s]));
-      const fmt = (value: number | null, unit: string) =>
-        value === null ? null : `${value.toLocaleString("en-US", { maximumFractionDigits: 3 })} ${unit}`;
+      const { items } = await buildCalendar(ctx, args.pastDays, args.futureDays);
       return {
         timingMs: Math.round(performance.now() - started),
-        summariesMs,
-        items: rows.slice(0, 300).map((r) => {
-          const ind = r.relatedSeries ? byId.get(r.relatedSeries) : undefined;
-          return {
-            id: r.id,
-            source: r.source,
-            kind: r.kind,
-            titleKo: r.titleKo,
-            titleEn: r.titleEn,
-            eventDate: r.eventDate,
-            eventTimeEt: r.eventTimeEt,
-            startsAtUtc: r.startsAtUtc,
-            referencePeriod: r.referencePeriod,
-            confirmed: r.confirmed,
-            sourceUrl: r.sourceUrl,
-            relatedSeries: r.relatedSeries,
-            consensusValue: r.consensusValue,
-            consensusNote: r.consensusNote,
-            previousDate: r.previousDate,
-            changeNote: r.changeNote,
-            actualLabel:
-              ind && ind.latestValue !== null
-                ? `최근 실제치 ${fmt(ind.latestValue, ind.unit)} (기준 ${ind.latestPeriod})`
-                : null,
-            previousLabel:
-              ind && ind.prevValue !== null ? `이전치 ${fmt(ind.prevValue, ind.unit)}` : null,
-          };
-        }),
+        summariesMs: 0, items, snapshot: null,
       };
     },
   }),
@@ -4151,91 +4173,16 @@ export const Actions = {
 
   getOperations: defineAction({
     description:
-      "Operations monitoring from real execution records: scheduled job registration and pause state, recent/next runs, success rates, new/updated counts, provider call volume, agent-task starts (Muse usage itself is not measurable here and is reported as such), data freshness, recent errors, pilot progress and quality-evaluation metrics against the approved targets.",
-    request: z.object({}),
-    response: z.object({
-      pilot: z.object({
-        startedAt: z.string(), elapsedHours: z.number(), tradingDaysElapsed: z.number(),
-        phaseKo: z.string(),
-      }),
-      market: z.object({ labelKo: z.string(), open: z.boolean(), etDate: z.string() }),
-      jobs: z.array(z.object({
-        key: z.string(), labelKo: z.string(), cadenceKo: z.string(), scheduleKo: z.string(),
-        callsKo: z.string(), enabled: z.boolean(), autoPaused: z.boolean(),
-        consecutiveFailures: z.number(), pausedUntil: z.string().nullable(),
-        lastCheckedAt: z.string().nullable(), lastRunAt: z.string().nullable(),
-        lastStatus: z.string().nullable(), lastSummary: z.string().nullable(),
-        lastError: z.string().nullable(), lastInserted: z.number().nullable(),
-        lastUpdated: z.number().nullable(), nextEligibleKo: z.string(),
-        runs7d: z.number(), successRate7d: z.number().nullable(),
-        inserted7d: z.number(), updated7d: z.number(),
-        slaMinutes: z.number().nullable(), lastSuccessAt: z.string().nullable(),
-        slaAgeMinutes: z.number().nullable(), slaBreached: z.boolean(),
-        slaDetailKo: z.string(),
-        leaseOwner: z.string().nullable(), leaseExpiresAt: z.string().nullable(),
-        heartbeatAt: z.string().nullable(),
-        leaseState: z.enum(["none", "active", "expired"]),
-        deadRun: z.boolean(),
-      })),
-      recentRuns: z.array(z.object({
-        id: z.number(), jobKey: z.string(), trigger: z.string(), status: z.string(),
-        startedAt: z.string(), finishedAt: z.string().nullable(), summary: z.string().nullable(),
-        inserted: z.number().nullable(), updated: z.number().nullable(),
-        excluded: z.number().nullable(), apiCalls: z.number().nullable(),
-        agentTasks: z.number(), error: z.string().nullable(),
-      })),
-      providerCalls: z.array(z.object({
-        provider: z.string(), labelKo: z.string(), runs24h: z.number(), runs7d: z.number(),
-        apiCalls24h: z.number(), apiCalls7d: z.number(), callsPerRunKo: z.string(),
-        failures7d: z.number(), lastSuccessAt: z.string().nullable(),
-        lastAttemptAt: z.string().nullable(), lastError: z.string().nullable(),
-        observationKo: z.string(),
-      })),
-      usage: z.object({
-        agentTasks24h: z.number(), agentTasks7d: z.number(),
-        apiCalls24h: z.number(), apiCalls7d: z.number(), unknownCallRuns7d: z.number(),
-        museUsageKo: z.string(),
-      }),
-      evaluation: z.array(z.object({
-        label: z.string(), targetKo: z.string(), currentKo: z.string(),
-        status: z.string(), evidence: z.string(),
-      })),
-      auditChecks: z.array(z.object({
-        label: z.string(), ok: z.boolean().nullable(), evidence: z.string(),
-      })),
-      weeklyReport: z.object({
-        weekKey: z.string(), title: z.string(), generatedAt: z.string(),
-        narrative: z.string().nullable(), snapshotJson: z.string(),
-      }).nullable(),
-      secEmailReady: z.boolean(),
-      // Actual-store persistence (regression bundle): whether the
-      // P1-3 snapshot cache and P1-4 server-canonical shell state
-      // really landed in this store, not just in a sandbox.
-      persistence: z.object({
-        snapshots: z.array(z.object({
-          cacheKey: z.string(), labelKo: z.string(), exists: z.boolean(),
-          computedAt: z.string().nullable(), payloadBytes: z.number().nullable(),
-          fingerprintMatches: z.boolean(),
-        })),
-        shellState: z.object({
-          exists: z.boolean(), version: z.number().nullable(),
-          updatedAt: z.string().nullable(), screen: z.string().nullable(),
-        }),
-      }),
-      freeData: z.object({
-        leaseState: z.enum(["none", "active", "expired"]),
-        heartbeatAt: z.string().nullable(),
-        lastRunAt: z.string().nullable(), lastStatus: z.string().nullable(),
-        lastSummary: z.string().nullable(), lastSuccessAt: z.string().nullable(),
-        sources: z.array(z.object({
-          source: z.string(), labelKo: z.string(),
-          lastSuccessAt: z.string().nullable(), gateUntil: z.string().nullable(),
-        })),
-      }),
-    }),
-    async handler(ctx) {
+      "Operations monitoring from real execution records (read-only; pass ifVersion from the previous response for a tiny unchanged poll answer): scheduled job registration and pause state, recent/next runs, success rates, new/updated counts, provider call volume, agent-task starts (Muse usage itself is not measurable here and is reported as such), data freshness, recent errors, pilot progress and quality-evaluation metrics against the approved targets.",
+    request: z.object({ ifVersion: z.string().max(200).optional() }),
+    response: operationsResponse,
+    async handler(ctx, args): Promise<z.infer<typeof operationsResponse>> {
+      const version = await operationsDataVersion(ctx);
+      if (args.ifVersion !== undefined && args.ifVersion === version) {
+        return { unchanged: true, version };
+      }
       const db = ctx.db<typeof schema>();
-      const pilotStartedAt = await ensurePilotStarted(ctx);
+      const pilotStartedAt = await readPilotStarted(ctx);
       const market = marketState();
       const [states, runs, logs, providers, summaries, quotes, bills, filings, weeklyRows] =
         await Promise.all([
@@ -4456,6 +4403,7 @@ export const Actions = {
 
       const weekly = weeklyRows[0];
       return {
+        unchanged: false, version,
         pilot: {
           startedAt: pilotStartedAt, elapsedHours,
           tradingDaysElapsed,
@@ -4602,6 +4550,10 @@ export const Actions = {
       results.push(await runCalendarJob(ctx, "auto"));
       results.push(await runQualityAuditJob(ctx, "auto"));
       results.push(await runSecJob(ctx, "auto"));
+      // Stage 2: snapshot regeneration is a regular pipeline stage
+      // of the 30-minute ops gate (dashboard/screener/practitioner +
+      // read models), so stale last-good serving is bounded.
+      await warmAllSnapshots(ctx).catch(() => undefined);
       invalidate(ctx, "policy", "calendar", "sec", "operations", "dashboard", "alerts");
       return { results };
     },
@@ -4635,6 +4587,7 @@ export const Actions = {
           }));
         }
       }
+      await warmReadModels(ctx, "indicators").catch(() => []);
       invalidate(ctx, "indicators", "calendar", "news", "operations");
       return { results };
     },

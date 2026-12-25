@@ -181,7 +181,7 @@ function Screener({ onOpenCompany }: { onOpenCompany: (ticker: string) => void }
       <p className="text-sm leading-relaxed text-[var(--dim)]">
         구성종목 {coverage.members}개 중 가격 보유 {coverage.withPrices}개, 재무 비율 보유 {coverage.withRatios}개
         {coverage.latestDate ? ` · 가격 기준일 ${coverage.latestDate}` : ""}
-        {` · 지표 계산 기준시점 ${new Date(screener.data.snapshot.computedAt).toLocaleString("ko-KR")}${screener.data.snapshot.fromCache ? " (스냅샷 캐시, 입력 변경 시 재계산)" : screener.data.snapshot.persisted ? " (방금 계산해 스냅샷에 저장)" : " (스냅샷 저장 실패 — 값은 방금 계산, 다음 열기에서 재계산)"}`}.
+        {` · 지표 계산 기준시점 ${new Date(screener.data.snapshot.computedAt).toLocaleString("ko-KR")}${screener.data.snapshot.stale ? " (입력이 바뀌어 마지막 정상본 표시 중, 수집 후 재계산 예정)" : screener.data.snapshot.fromCache ? " (최신 스냅샷)" : " (저장된 스냅샷이 없어 지금 계산, 다음 수집 후 물질화)"}`}.
         조건에 값이 없는 종목은 제외됩니다.
         등급은 시가총액·60일 거래대금으로 판정하며, 등급별 재무 집계는 핵심급·확장급에서 보유율 80% 이상일 때만 합니다.
       </p>

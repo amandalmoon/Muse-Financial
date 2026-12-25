@@ -143,3 +143,32 @@ export async function alertsDataVersion(ctx: Ctx, marketLabel: string): Promise<
   const bucket = Math.floor(Date.now() / 120_000);
   return `${base}.${bucket}.${marketLabel}`;
 }
+
+/**
+ * Token over the tables getOperations reads (job state/runs, provider
+ * status/logs, snapshots, shell state, weekly report). Stage 3:
+ * the operations 60-second poll sends its last token and an
+ * unchanged store answers { unchanged: true } instead of resending
+ * the full operations payload every minute. A 2-minute bucket keeps
+ * wall-clock-derived ages/next-eligible text from freezing.
+ */
+export async function operationsDataVersion(ctx: Ctx): Promise<string> {
+  const base = await fingerprint(ctx, sql`
+    SELECT ${RUNS_FP} || '|' || ${JOB_STATE_FP} || '|' ||
+      (SELECT count(*) || ':' || coalesce(max(last_attempt_at), 0)
+         || ':' || coalesce(max(last_success_at), 0) || ':' || coalesce(sum(item_count), 0)
+       FROM provider_status) || '|' ||
+      (SELECT coalesce(max(id), 0) FROM provider_logs) || '|' ||
+      (SELECT count(*) || ':' || coalesce(max(computed_at), 0) FROM analysis_snapshots) || '|' ||
+      coalesce((SELECT value FROM settings WHERE key = 'shell_state_v1'), '') || '|' ||
+      coalesce((SELECT value FROM settings WHERE key = 'operations_pilot_started_at'), '') || '|' ||
+      (SELECT coalesce(max(id), 0) FROM weekly_reports) || '|' ||
+      (SELECT count(*) FROM bills) || '|' ||
+      (SELECT coalesce(max(acceptance_datetime), '') FROM filings) || '|' ||
+      ${NEWS_FP} || '|' || ${QUOTES_FP} || '|' ||
+      (SELECT count(*) || ':' || coalesce(max(updated_at), 0) FROM calendar_events)
+    AS v
+  `);
+  const bucket = Math.floor(Date.now() / 120_000);
+  return `${base}.${bucket}`;
+}

@@ -23,6 +23,7 @@ import { invalidate } from "./invalidate";
 import { alertsDataVersion } from "./data-version";
 import { gradePolicy, loadGradeSnapshot, type Grade } from "./universe";
 import { canonicalLastSuccess, evaluateSla, JOB_SLA } from "./job-sla";
+import { SNAPSHOT_DEFS } from "./snapshot-cache";
 
 export interface MarketStateLike {
   open: boolean;
@@ -397,6 +398,31 @@ export function createAlertActions(deps: { marketState: () => MarketStateLike })
           newsId: null,
           gradeLabelKo: null,
           thresholdPct: null,
+        });
+      }
+    }
+
+    // Stage 5: snapshot age beyond its re-materialization SLA.
+    // The screen keeps serving the last good payload with its basis
+    // time; this alert is how the operator learns warming is overdue
+    // instead of discovering staleness on the screen.
+    {
+      const snapRows = await db.select().from(schema.analysisSnapshots);
+      for (const def of SNAPSHOT_DEFS) {
+        const row = snapRows.find((r) => r.cacheKey === def.cacheKey);
+        const ageMinutes = row
+          ? Math.round((now.getTime() - row.computedAt.getTime()) / 60_000) : null;
+        if (ageMinutes !== null && ageMinutes <= def.slaMinutes) continue;
+        alerts.push({
+          id: `snapshot-sla:${def.cacheKey}:${row?.computedAt.toISOString() ?? "missing"}`,
+          kind: "sla",
+          titleKo: `${def.labelKo} 스냅샷 ${row ? "나이 SLA 초과" : "미물질화"}`,
+          detailKo: row
+            ? `기준시점 ${row.computedAt.toISOString()} · 나이 ${ageMinutes}분 > SLA ${def.slaMinutes}분. 화면은 마지막 정상본을 기준시점과 함께 표시 중입니다. 운영 화면에서 워밍 상태를 확인하세요.`
+            : `저장된 스냅샷이 없어 화면이 읽기 전용 계산으로 표시 중입니다. 다음 수집·워밍에서 물질화됩니다.`,
+          atIso: row?.computedAt.toISOString() ?? null,
+          seen: false, symbol: null, newsId: null,
+          gradeLabelKo: null, thresholdPct: null,
         });
       }
     }

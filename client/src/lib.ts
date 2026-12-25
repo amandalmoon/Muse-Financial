@@ -225,6 +225,11 @@ export function isStale(ind: Indicator): boolean {
 }
 
 export function providerState(p: ProviderStatus): { label: string; tone: "ok" | "bad" | "dim" | "warn" } {
+  // Stage 4: an open circuit is a delay notice (last success +
+  // retry time), never a loading error — stored data keeps serving.
+  if (p.circuitState === "open") {
+    return { label: `수집 일시 중단 (연속 실패 ${p.consecutiveFailures}회) · 마지막 성공 ${p.lastSuccessAt ? relativeTime(p.lastSuccessAt) : "없음"} · 재시도 ${p.circuitRetryAt ? fmtKst(p.circuitRetryAt) : ""} 이후`, tone: "warn" };
+  }
   if (p.needsKey && !p.keyConfigured) return { label: "미연결 (키 필요)", tone: "dim" };
   if (!p.lastAttemptAt) {
     return p.connector

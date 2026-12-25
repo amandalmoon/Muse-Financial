@@ -22,7 +22,7 @@ import { buildClient } from "@hatch/space-sdk/build";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const gateScripts = process.env.FM_SKIP_BUILD_GATE === "1"
   ? []
-  : ["scripts/check.mjs", "scripts/formula-check.ts", "scripts/routing-check.ts"];
+  : ["scripts/check.mjs", "scripts/formula-check.ts", "scripts/routing-check.ts", "scripts/forecast-check.ts"];
 for (const script of gateScripts) {
   const result = spawnSync(process.execPath, [join(root, script)], {
     stdio: "inherit",

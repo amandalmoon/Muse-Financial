@@ -8,6 +8,7 @@ import * as schema from "./schema";
 import {
   PROVIDER_META, SERIES_CATALOG, isRecord, seriesPk, type ProviderId,
 } from "./providers";
+import { circuitStatus } from "./circuit-breaker";
 
 
 export const filingSchema = z.object({
@@ -470,12 +471,29 @@ export const providerStatusSchema = z.object({
   lastHttpStatus: z.number().nullable(),
   lastError: z.string().nullable(),
   itemCount: z.number().nullable(),
+  // Stage 4 circuit breaker state derived from the call log; a
+  // failing source shows last success + delay, never a load error.
+  circuitState: z.enum(["closed", "open", "half-open"]),
+  consecutiveFailures: z.number(),
+  circuitRetryAt: z.string().nullable(),
+  circuitDetailKo: z.string(),
 });
 
 export async function loadProviderStatuses(ctx: Ctx): Promise<z.infer<typeof providerStatusSchema>[]> {
   const db = ctx.db<typeof schema>();
-  const rows = await db.select().from(schema.providerStatus);
+  const [rows, logRows] = await Promise.all([
+    db.select().from(schema.providerStatus),
+    db.select({ provider: schema.providerLogs.provider, ok: schema.providerLogs.ok,
+      calledAt: schema.providerLogs.calledAt, id: schema.providerLogs.id })
+      .from(schema.providerLogs).orderBy(desc(schema.providerLogs.id)).limit(600),
+  ]);
   const byProvider = new Map(rows.map((r) => [r.provider, r]));
+  const logsByProvider = new Map<string, { ok: boolean; atMs: number }[]>();
+  for (const log of logRows) {
+    const list = logsByProvider.get(log.provider) ?? [];
+    if (list.length < 12) list.push({ ok: log.ok, atMs: log.calledAt.getTime() });
+    logsByProvider.set(log.provider, list);
+  }
   const result: z.infer<typeof providerStatusSchema>[] = [];
   for (const provider of Object.keys(PROVIDER_META) as ProviderId[]) {
     const meta = PROVIDER_META[provider];
@@ -493,6 +511,15 @@ export async function loadProviderStatuses(ctx: Ctx): Promise<z.infer<typeof pro
       lastHttpStatus: row?.lastHttpStatus ?? null,
       lastError: row?.lastError ?? null,
       itemCount: row?.itemCount ?? null,
+      ...(() => {
+        const circuit = circuitStatus(logsByProvider.get(provider) ?? []);
+        return {
+          circuitState: circuit.state,
+          consecutiveFailures: circuit.consecutiveFailures,
+          circuitRetryAt: circuit.retryAt,
+          circuitDetailKo: circuit.detailKo,
+        };
+      })(),
     });
   }
   return result;

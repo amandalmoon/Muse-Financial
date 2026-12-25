@@ -1743,6 +1743,7 @@ export function createPractitionerMarketActions() {
           computedAt: z.string(),
           fromCache: z.boolean(),
           persisted: z.boolean(),
+          stale: z.boolean(),
         }),
       }),
       async handler(ctx) {
@@ -2510,7 +2511,7 @@ longShortHitRatePct: lsStats.hitRatePct,
         );
         return {
           ...snap.payload,
-          snapshot: { computedAt: snap.computedAt, fromCache: snap.fromCache, persisted: snap.persisted },
+          snapshot: { computedAt: snap.computedAt, fromCache: snap.fromCache, persisted: snap.persisted, stale: snap.stale },
         };
       },
     }),

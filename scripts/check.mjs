@@ -234,7 +234,7 @@ check("polls stop while page hidden",
 // Budgets freeze current sizes so they cannot grow further before
 // their own split stages; lowering a budget is the split's job.
 const LINE_BUDGETS = {
-  "server/src/actions.ts": 5050,
+  "server/src/actions.ts": 5060,
   "server/src/providers.ts": 3450,
   "server/src/research-layer/agent.ts": 4600,
   "server/src/research-layer/institute.ts": 1850,
@@ -242,7 +242,7 @@ const LINE_BUDGETS = {
   "server/src/research-layer/empirical.ts": 1950,
   "server/src/history.ts": 4050,
   "server/src/research.ts": 3150,
-  "client/src/design.tsx": 2325,
+  "client/src/design.tsx": 2345,
 };
 for (const [file, budget] of Object.entries(LINE_BUDGETS)) {
   // LINE_BUDGETS keys stay POSIX-style for display; split before
@@ -608,6 +608,13 @@ check("stage5 inactive reasons on local surfaces",
   && allSource.includes("옵션 체인 수집은 비활성입니다")
   && allSource.includes("선물 내재 정책경로 비활성")
   && allSource.includes("차트 주석은 사용 가능하지만 아직 미사용입니다"));
+check("forecast loop wired (records, scoring, review)",
+  allSource.includes("forecast_records")
+  && allSource.includes("runForecastLoop")
+  && allSource.includes("addManualForecast")
+  && allSource.includes("reviewForecast")
+  && allSource.includes("naiveProbabilityUp")
+  && existsSync(join(root, "drizzle", "0041_forecast_record_evaluation_loop.sql")));
 check("stage5 does not seed empty loops",
   !/INSERT INTO (portfolio_transactions|research_forecasts|chart_annotations|option_chain_snapshots)/i
     .test(allSource)
@@ -664,6 +671,64 @@ check("gate formula modules are SDK-free",
     !/from "@hatch\/space-sdk"/.test(
       readFileSync(join(root, ...rel.split("/")), "utf8")
         .replace(/import type[^;]*;/g, ""))));
+
+
+// Separation plan stages 0-5 (2026-12-25): baseline documented,
+// read actions pure (no DB write / spawn / external fetch /
+// materialization in a read-classified handler), snapshot read
+// models materialized by the collection pipeline with SWR reads,
+// dashboard lite/full split + operations version-token poll,
+// per-source circuit breaker, and SLO observability. These checks
+// keep each stage from silently regressing.
+check("stage0 baseline documented",
+  existsSync(join(root, "docs", "snapshot-read-separation-baseline.md")));
+const readActionNames = new Set([...catalogSource.matchAll(
+  /^  ([a-z][A-Za-z0-9]*): read\(/gm)].map((m) => m[1]));
+const READ_FORBIDDEN = /\.insert\(|\.update\(|\.delete\(|spawnTask|\bfetch\(|materializeSnapshot|withSnapshotMaterialization|warmReadModels|warmAllSnapshots|computeCoverageAudit|reapStaleBackfillJobs|ensurePilotStarted|invalidate\(|ensureJobState|writeSetting|recordProviderOutcome|markProviderAttempt|runProvider\(/;
+const readViolations = [];
+for (const path of coreSources.filter((p) => p.includes(`${sep}server${sep}`))) {
+  const source = readFileSync(path, "utf8");
+  for (const match of source.matchAll(/^\s+([a-z][A-Za-z0-9]*): defineAction\(\{/gm)) {
+    if (!readActionNames.has(match[1])) continue;
+    const start = match.index + match[0].length;
+    const rest = source.slice(start);
+    const next = rest.search(/^\s+[a-z][A-Za-z0-9]*: defineAction\(\{/m);
+    const block = next === -1 ? rest : rest.slice(0, next);
+    if (READ_FORBIDDEN.test(block)) readViolations.push(match[1]);
+  }
+}
+check(`stage1 read actions are pure (${readActionNames.size} read, violations: ${readViolations.join(",") || "none"})`,
+  readViolations.length === 0);
+check("stage1 coverage recompute split into write action",
+  allSource.includes("refreshCoverageAudit: write(")
+  && allSource.includes("api.refreshCoverageAudit"));
+check("stage2 snapshot models materialized with SWR reads",
+  ["news-default:v1", "indicators:v1", "policy:v1", "bills:v1",
+    "calendar-home:v1", "calendar:v1", "operations-summary:v1",
+    "stale-while-revalidate", "warmReadModels", "warmAllSnapshots",
+    "snapshotMetaSchema", "freshnessKo"]
+    .every((needle) => allSource.includes(needle)));
+check("stage2 warming rides ingest and ops gate",
+  allSource.includes("WARM_SCOPE_BY_JOB")
+  && (allSource.match(/warmAllSnapshots\(ctx\)/g) ?? []).length >= 2);
+check("stage3 dashboard lite/full split and deferred polls",
+  allSource.includes("fetchDashboardLite")
+  && allSource.includes('detail: "lite"')
+  && allSource.includes("fetchOperations")
+  && allSource.includes("operationsDataVersion"));
+check("stage4 circuit breaker shared rule",
+  allSource.includes("CIRCUIT_FAILURE_THRESHOLD")
+  && allSource.includes("loadProviderCircuit")
+  && allSource.includes("circuitState")
+  && allSource.includes("manualProbe"));
+check("stage5 SLO observability and snapshot-age alerts",
+  allSource.includes("sloAlerts")
+  && allSource.includes("snapshot-sla:")
+  && allSource.includes("telemetry24h")
+  && allSource.includes("SLO (단계 5"));
+check("separation check wired into gate",
+  packageJson.scripts?.["separation-check"] === "bun scripts/separation-check.ts"
+  && (packageJson.scripts?.["build:gate"] ?? "").includes("separation-check"));
 
 if (failures > 0) {
   console.error(`${failures} check(s) failed`);

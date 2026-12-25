@@ -1268,11 +1268,11 @@ export function PractitionerMarket() {
         현재 구성종목 {b.sample}개 기준 시장 폭, 월별 특성 팩터, 자산 간 상관, 선도금리·신용·물가 모멘텀을
         저장 데이터로 계산합니다. 기준일 {d.asOf ?? "—"} ·
         계산 기준시점 {new Date(d.snapshot.computedAt).toLocaleString("ko-KR")}
-        {d.snapshot.fromCache
-          ? " (스냅샷 캐시, 수집으로 입력이 바뀌면 재계산)"
-          : d.snapshot.persisted
-            ? " (방금 계산해 스냅샷에 저장)"
-            : " (스냅샷 저장 실패 — 값은 방금 계산, 다음 열기에서 재계산)"}.
+        {d.snapshot.stale
+          ? " (입력이 바뀌어 마지막 정상본 표시 중, 수집 후 재계산 예정)"
+          : d.snapshot.fromCache
+            ? " (최신 스냅샷)"
+            : " (저장된 스냅샷이 없어 지금 계산, 다음 수집 후 물질화)"}.
         생존편향과 배당 제외 한계는 아래에 명시합니다.
       </p>
       <button type="button" onClick={() => void query.refetch()} disabled={query.isFetching}

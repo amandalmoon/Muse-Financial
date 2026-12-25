@@ -14,8 +14,9 @@
 import { defineAction, z, type Ctx } from "@hatch/space-sdk";
 import {
   DASHBOARD_SNAPSHOT_KEY, getOrComputeSnapshot, loadSnapshotStatus,
-  type SnapshotStatus,
+  withSnapshotMaterialization, type SnapshotStatus,
 } from "./snapshot-cache";
+import { warmReadModels } from "./read-models";
 import { dashboardDataVersion } from "./data-version";
 import { loadDashboardPayload } from "./dashboard-data";
 import { loadStoredShellState } from "./shell-state";
@@ -55,13 +56,62 @@ const snapshotStatusSchema = z.object({
   computedAt: z.string().nullable(),
   payloadBytes: z.number().nullable(),
   fingerprintMatches: z.boolean(),
+  ageMinutes: z.number().nullable(),
+  slaMinutes: z.number(),
+  slaBreached: z.boolean(),
 });
+
+/**
+ * Materialize every snapshot read model (stage 2): dashboard,
+ * screener and practitioner-market through their handlers inside
+ * the materialization context, plus the read-models builders.
+ * Called by warmAnalysisSnapshots and by the scheduled ops gate so
+ * regeneration is a regular collection-pipeline stage, never a
+ * screen-open cost. Per-model failures are isolated.
+ */
+export async function warmAllSnapshots(ctx: Ctx): Promise<{
+  ok: boolean;
+  results: { cacheKey: string; ok: boolean; persisted: boolean; error: string | null }[];
+}> {
+  const results: { cacheKey: string; ok: boolean; persisted: boolean; error: string | null }[] = [];
+  const attempt = async (cacheKey: string, run: () => Promise<{ persisted: boolean }>) => {
+    try {
+      const r = await run();
+      results.push({ cacheKey, ok: true, persisted: r.persisted, error: null });
+    } catch (error) {
+      results.push({ cacheKey, ok: false, persisted: false,
+        error: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200) });
+    }
+  };
+  await withSnapshotMaterialization(ctx, async () => {
+    const version = await dashboardDataVersion(ctx);
+    await attempt(DASHBOARD_SNAPSHOT_KEY, () => getOrComputeSnapshot(
+      ctx, DASHBOARD_SNAPSHOT_KEY, version,
+      async () => (await loadDashboardPayload(ctx, version)).payload));
+    await attempt("screener:v1", async () => {
+      const r = await createTerminalActions().getScreener.handler(ctx, {
+        sector: "", grade: "", minCapB: null, ret1yMin: null, ret1yMax: null,
+        volMax: null, opMarginMin: null, roeMin: null, debtRatioMax: null,
+        above200Only: false, dtcMin: null, sortKey: "marketCap",
+        sortAsc: false, limit: 1, offset: 0,
+      });
+      return r.snapshot;
+    });
+    await attempt("practitioner-market:v1", async () => {
+      const r = await createPractitionerMarketActions()
+        .getPractitionerMarket.handler(ctx, {});
+      return r.snapshot;
+    });
+  });
+  results.push(...await warmReadModels(ctx, "all"));
+  return { ok: results.every((r) => r.ok && r.persisted), results };
+}
 
 export function createPersistenceActions() {
   return {
     warmAnalysisSnapshots: defineAction({
       description:
-        "Runs the three snapshot-cached computations (home dashboard payload, screener per-stock metrics, practitioner-market breadth/factors) once from stored data so their payloads are actually stored in analysis_snapshots, then reports the real stored state of the snapshots and of the server-canonical shell state. Re-running is harmless: unchanged inputs hit the cache. Does not create shell state (that is the first real navigation save, so the client's localStorage migration is not defeated).",
+        "Materializes every snapshot read model (dashboard, news default, indicators, policy, bills, calendar windows, operations summary, screener, practitioner-market) from stored data into analysis_snapshots, then reports the real stored state with age/SLA per snapshot. This is the write path for snapshots; read actions never write. Re-running is harmless: unchanged inputs hit the stored payload. Does not create shell state.",
       request: z.object({}),
       response: z.object({
         ok: z.boolean(),
@@ -75,28 +125,15 @@ export function createPersistenceActions() {
         noteKo: z.string(),
       }),
       async handler(ctx) {
-        const dashboardVersion = await dashboardDataVersion(ctx);
-        const dashboard = await getOrComputeSnapshot(
-          ctx, DASHBOARD_SNAPSHOT_KEY, dashboardVersion,
-          async () => (await loadDashboardPayload(ctx, dashboardVersion)).payload,
-        );
-        const screener = await createTerminalActions().getScreener.handler(ctx, {
-          sector: "", grade: "", minCapB: null, ret1yMin: null, ret1yMax: null,
-          volMax: null, opMarginMin: null, roeMin: null, debtRatioMax: null,
-          above200Only: false, dtcMin: null, sortKey: "marketCap",
-          sortAsc: false, limit: 1, offset: 0,
-        });
-        const practitioner = await createPractitionerMarketActions()
-          .getPractitionerMarket.handler(ctx, {});
+        const warmed = await warmAllSnapshots(ctx);
         const status = await loadPersistenceStatus(ctx);
-        const persisted = dashboard.persisted && screener.snapshot.persisted
-          && practitioner.snapshot.persisted;
+        const failed = warmed.results.filter((r) => !r.ok || !r.persisted);
         return {
-          ok: persisted && status.snapshots.every((s) => s.exists),
+          ok: warmed.ok && status.snapshots.every((s) => s.exists),
           ...status,
-          noteKo: persisted
-            ? "스냅샷이 실제 저장소에 저장됐습니다. 입력이 바뀌면 다음 화면 열기에서 재계산됩니다."
-            : "스냅샷 저장에 실패했습니다. 계산값은 표시되지만 캐시는 비어 있어 매번 재계산됩니다.",
+          noteKo: failed.length === 0
+            ? "모든 읽기 모델 스냅샷이 실제 저장소에 물질화됐습니다. 화면 열기는 저장본만 읽고, 입력이 바뀌면 마지막 정상본+기준시점을 표시하다가 다음 수집 후 재계산됩니다."
+            : `일부 스냅샷 물질화에 실패했습니다 (${failed.map((f) => f.cacheKey).join(", ")}). 해당 화면은 마지막 정상본 또는 읽기 전용 계산으로 표시됩니다.`,
         };
       },
     }),

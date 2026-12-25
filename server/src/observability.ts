@@ -17,6 +17,8 @@ import * as schema from "./schema";
 import { sha256Hex } from "./idempotency";
 import { invalidate } from "./invalidate";
 import { appendVerificationRun } from "./ops-verification";
+import { isNonOwnerViewer } from "./viewer";
+import { loadSnapshotStatus } from "./snapshot-cache";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -142,6 +144,10 @@ export function createObservabilityActions() {
       request: z.object({ samples: z.array(telemetrySample).min(1).max(100) }),
       response: z.object({ ok: z.literal(true), recorded: z.number() }),
       async handler(ctx, args) {
+        // Shared viewers' page loads must not write owner logs
+        // (view access rejects the write; the client drops it
+        // silently either way, so answer as a clean no-op).
+        if (isNonOwnerViewer(ctx)) return { ok: true as const, recorded: 0 };
         const db = ctx.db<typeof schema>();
         const now = new Date();
         await db.insert(schema.actionTelemetry).values(
@@ -173,6 +179,7 @@ export function createObservabilityActions() {
       }),
       response: z.object({ ok: z.literal(true) }),
       async handler(ctx, args) {
+        if (isNonOwnerViewer(ctx)) return { ok: true as const };
         const db = ctx.db<typeof schema>();
         const fingerprint = await sha256Hex(
           `${args.kind}\n${args.message}\n${args.screen ?? ""}`,
@@ -201,7 +208,7 @@ export function createObservabilityActions() {
 
     getObservability: defineAction({
       description:
-        "Returns P2-4 observability state: per-action client latency aggregates (7 days), recent client error reports, log retention policy with current row counts and last prune, backup/restore procedure, and restore drill records. Reads only local storage.",
+        "Returns P2-4 observability state plus stage-5 SLO (snapshot age/SLA, collection delay, 24h action latency p95/error rate, client errors by screen, threshold alerts from measured rows only): per-action client latency aggregates (7 days), recent client error reports, log retention policy with current row counts and last prune, backup/restore procedure, and restore drill records. Reads only local storage.",
       request: z.object({}),
       response: z.object({
         telemetry: z.array(z.object({
@@ -223,6 +230,34 @@ export function createObservabilityActions() {
           id: z.number(), backupDate: z.string(), result: z.string(),
           note: z.string().nullable(), recordedAt: z.string(),
         })),
+        // Stage 5 SLO: snapshot age vs SLA, collection delay,
+        // action latency/error rate, client errors by screen, and
+        // threshold alerts derived only from measured rows.
+        slo: z.object({
+          snapshots: z.array(z.object({
+            cacheKey: z.string(), labelKo: z.string(), exists: z.boolean(),
+            computedAt: z.string().nullable(), ageMinutes: z.number().nullable(),
+            slaMinutes: z.number(), slaBreached: z.boolean(),
+            fingerprintMatches: z.boolean(),
+          })),
+          collection: z.array(z.object({
+            jobKey: z.string(), enabled: z.boolean(), autoPaused: z.boolean(),
+            consecutiveFailures: z.number(),
+            lastSuccessAt: z.string().nullable(),
+            successAgeMinutes: z.number().nullable(),
+          })),
+          telemetry24h: z.object({
+            samples: z.number(), errors: z.number(),
+            errorRatePct: z.number().nullable(), p95Ms: z.number().nullable(),
+          }),
+          clientErrors24h: z.array(z.object({
+            screen: z.string(), occurrences: z.number(),
+          })),
+          alerts: z.array(z.object({
+            kind: z.string(), labelKo: z.string(), detailKo: z.string(),
+          })),
+          baselineKo: z.string(),
+        }),
       }),
       async handler(ctx) {
         const db = ctx.db<typeof schema>();
@@ -255,6 +290,67 @@ export function createObservabilityActions() {
         }
         const drills = await db.select().from(schema.restoreDrills)
           .orderBy(desc(schema.restoreDrills.recordedAt)).limit(10);
+        const [snapshots, jobStates, telemetry24hRows, durations, errors24h] =
+          await Promise.all([
+            loadSnapshotStatus(ctx),
+            db.select().from(schema.operationJobState),
+            db.all<{ samples: number; errors: number }>(sql`
+              SELECT COUNT(*) AS samples,
+                coalesce(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS errors
+              FROM action_telemetry WHERE recorded_at >= ${Date.now() - DAY_MS}`),
+            db.all<{ duration_ms: number }>(sql`
+              SELECT duration_ms FROM action_telemetry
+              WHERE recorded_at >= ${Date.now() - DAY_MS}
+              ORDER BY duration_ms ASC LIMIT 5000`),
+            db.all<{ screen: string | null; occurrences: number }>(sql`
+              SELECT screen, SUM(occurrences) AS occurrences
+              FROM client_error_reports WHERE last_seen_at >= ${Date.now() - DAY_MS}
+              GROUP BY screen ORDER BY occurrences DESC LIMIT 10`),
+          ]);
+        const samples24h = Number(telemetry24hRows[0]?.samples ?? 0);
+        const errorsCount24h = Number(telemetry24hRows[0]?.errors ?? 0);
+        const p95Ms = durations.length
+          ? Number(durations[Math.min(durations.length - 1,
+              Math.floor(durations.length * 0.95))]?.duration_ms ?? 0)
+          : null;
+        const sloAlerts: { kind: string; labelKo: string; detailKo: string }[] = [];
+        for (const snap of snapshots) {
+          if (snap.slaBreached) {
+            sloAlerts.push({
+              kind: "snapshot-age", labelKo: snap.labelKo,
+              detailKo: snap.exists
+                ? `스냅샷 나이 ${snap.ageMinutes}분 > SLA ${snap.slaMinutes}분 (기준시점 ${snap.computedAt})`
+                : "스냅샷이 아직 물질화되지 않았습니다 (다음 수집·워밍에서 생성)",
+            });
+          } else if (!snap.fingerprintMatches) {
+            sloAlerts.push({
+              kind: "snapshot-stale", labelKo: snap.labelKo,
+              detailKo: `입력이 바뀌어 마지막 정상본 표시 중 (기준시점 ${snap.computedAt}, 나이 ${snap.ageMinutes}분)`,
+            });
+          }
+        }
+        for (const job of jobStates) {
+          if (job.autoPaused || job.consecutiveFailures >= 3) {
+            sloAlerts.push({
+              kind: "collection", labelKo: job.jobKey,
+              detailKo: `연속 실패 ${job.consecutiveFailures}회${job.autoPaused ? " · 자동 일시 중지" : ""} · 마지막 성공 ${job.lastSuccessAt?.toISOString() ?? "없음"}`,
+            });
+          }
+        }
+        if (samples24h >= 20 && errorsCount24h / samples24h > 0.05) {
+          sloAlerts.push({
+            kind: "telemetry-error-rate", labelKo: "액션 오류율",
+            detailKo: `최근 24시간 ${samples24h}표본 중 실패 ${errorsCount24h}건 (${(errorsCount24h / samples24h * 100).toFixed(1)}% > 5%)`,
+          });
+        }
+        const clientErrorTotal24h = errors24h.reduce(
+          (sum, row) => sum + Number(row.occurrences ?? 0), 0);
+        if (clientErrorTotal24h > 0) {
+          sloAlerts.push({
+            kind: "client-errors", labelKo: "클라이언트 오류",
+            detailKo: `최근 24시간 ${clientErrorTotal24h}회 보고 (화면별 집계는 아래 표)`,
+          });
+        }
         return {
           telemetry: telemetry.map((row) => ({
             action: row.action,
@@ -278,6 +374,35 @@ export function createObservabilityActions() {
             id: row.id, backupDate: row.backupDate, result: row.result,
             note: row.note, recordedAt: row.recordedAt.toISOString(),
           })),
+          slo: {
+            snapshots: snapshots.map((snap) => ({
+              cacheKey: snap.cacheKey, labelKo: snap.labelKo, exists: snap.exists,
+              computedAt: snap.computedAt, ageMinutes: snap.ageMinutes,
+              slaMinutes: snap.slaMinutes, slaBreached: snap.slaBreached,
+              fingerprintMatches: snap.fingerprintMatches,
+            })),
+            collection: jobStates.map((job) => ({
+              jobKey: job.jobKey, enabled: job.enabled,
+              autoPaused: job.autoPaused,
+              consecutiveFailures: job.consecutiveFailures,
+              lastSuccessAt: job.lastSuccessAt?.toISOString() ?? null,
+              successAgeMinutes: job.lastSuccessAt
+                ? Math.max(0, Math.round((Date.now() - job.lastSuccessAt.getTime()) / 60_000))
+                : null,
+            })).sort((a, b) => a.jobKey.localeCompare(b.jobKey)),
+            telemetry24h: {
+              samples: samples24h, errors: errorsCount24h,
+              errorRatePct: samples24h
+                ? Math.round(errorsCount24h / samples24h * 1000) / 10 : null,
+              p95Ms,
+            },
+            clientErrors24h: errors24h.map((row) => ({
+              screen: row.screen ?? "(화면 미상)",
+              occurrences: Number(row.occurrences ?? 0),
+            })),
+            alerts: sloAlerts,
+            baselineKo: "단계 0 기준선(2026-12-25): 번들 약 1.2MB, 대시보드 약 213KB, getDashboard 체감 평균 2,290ms/최대 8,435ms(58표본), 클라이언트 오류 0건. 배포 완료 조건은 기준선 대비 악화 없음입니다.",
+          },
         };
       },
     }),

@@ -46,6 +46,7 @@ const FUNCTIONS: { codes: string[]; screen: string; label: string }[] = [
   { codes: ["OPT", "옵션", "파생"], screen: "terminal:derivatives", label: "파생 (옵션) · 블랙–숄즈 · 그릭스 · IV · 페이오프" },
   { codes: ["BOND", "채권", "듀레이션"], screen: "terminal:yield", label: "채권 계산기 · 가격 · 듀레이션 · 볼록성" },
   { codes: ["ALERT", "알림"], screen: "alerts", label: "알림 · 가격 급변 · 중요 뉴스 · 발표 예고" },
+  { codes: ["FCST", "예측", "전망"], screen: "forecast", label: "예측 기록·평가 · 사전 고정 · 자동 채점 · 실패 기억" },
   { codes: ["SCR", "스크리너"], screen: "terminal:screener", label: "스크리너 · 상위 500종목 조건 검색" },
   { codes: ["CHART", "차트비교"], screen: "terminal:overlay", label: "차트 비교 · 지수화 · 이동평균 · 낙폭 · 지표 겹치기" },
   { codes: ["PORT", "포트폴리오"], screen: "terminal:portfolio", label: "포트폴리오 · 보유 수량·평단 · 평가손익 · 기여도" },

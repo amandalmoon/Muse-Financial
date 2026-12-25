@@ -17,11 +17,12 @@
 import { defineAction, z, type Ctx } from "@hatch/space-sdk";
 import { eq } from "drizzle-orm";
 import * as schema from "./schema";
+import { isNonOwnerViewer } from "./viewer";
 
 export const SHELL_SCREENS = [
   "home", "markets", "indicators", "regimes", "connect", "politics",
   "companies", "reports", "institute", "calendar", "terminal",
-  "roadmap", "freedata", "archive", "alerts", "sources",
+  "roadmap", "freedata", "forecast", "archive", "alerts", "sources",
 ] as const;
 export const SHELL_TERMINAL_TABS = [
   "screener", "overlay", "portfolio", "yield", "derivatives",
@@ -99,6 +100,17 @@ export function createShellStateActions() {
       response: z.object({ ok: z.boolean(), version: z.number(), updatedAt: z.string() }),
       async handler(ctx, args) {
         const stored = await loadStored(ctx);
+        // A shared viewer's navigation is theirs alone: never write
+        // it over the owner's canonical last screen (and view access
+        // would reject the write anyway). Report the stored version
+        // so the client cache stays consistent with the server.
+        if (isNonOwnerViewer(ctx)) {
+          return {
+            ok: true,
+            version: stored?.version ?? 0,
+            updatedAt: stored?.updatedAt ?? new Date().toISOString(),
+          };
+        }
         const version = (stored?.version ?? 0) + 1;
         const updatedAt = new Date().toISOString();
         const value = JSON.stringify({ ...args, version, updatedAt });

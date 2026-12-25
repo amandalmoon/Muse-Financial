@@ -9,6 +9,7 @@
 import { defineAction, z, type Ctx } from "@hatch/space-sdk";
 import { sql } from "drizzle-orm";
 import * as schema from "./schema";
+import { forecastLoopCounts } from "./forecast-loop";
 
 export type EmptyLoopStatus =
   | "active"
@@ -151,6 +152,8 @@ export async function loadEmptyLoopStatus(ctx: Ctx) {
   const optionSnapshots = n(options.snapshots);
   const annotationCount = n(annotations.annotations);
 
+  const loopCounts = await forecastLoopCounts(ctx);
+
   const loops: EmptyLoop[] = [
     loop({
       key: "portfolio-ledger",
@@ -171,35 +174,39 @@ export async function loadEmptyLoopStatus(ctx: Ctx) {
     }),
     loop({
       key: "forecast-failure-loop",
-      labelKo: "연구 예측·평가·실패 기억",
-      status: evaluatedForecasts > 0
+      labelKo: "예측 기록·평가·실패 기억",
+      // Operating loop (forecast_records, 2026-12-25): weekly system
+      // rule forecasts + manual judgment forecasts, automatic
+      // evaluation and scoring, miss reviews. The frozen research
+      // ledger counts ride along as preserved history, not as proof
+      // the loop runs.
+      status: loopCounts.evaluated > 0
         ? "active"
-        : forecastCount > 0
+        : loopCounts.total > 0
           ? "waiting_evaluation"
           : "waiting_input",
-      recordCount: forecastCount,
+      recordCount: loopCounts.total,
       evidenceKo:
-        `전망 ${ko(forecastCount)}건 (평가 완료 ${ko(evaluatedForecasts)}건`
-        + ` · 평가 대기 ${ko(pendingForecasts)}건 · 기한 경과 ${ko(dueForecasts)}건)`
-        + ` · 가설 ${ko(n(forecast.hypotheses))}건`
-        + ` (검증 중 ${ko(n(forecast.testing_hypotheses))}건`
-        + ` · 결론 기록 ${ko(n(forecast.concluded_hypotheses))}건`
-        + ` · 실패 원인 ${ko(n(forecast.failure_causes))}건)`
-        + ` · 경험 기록 ${ko(n(forecast.experience))}건`
-        + ` (실패 계열 ${ko(n(forecast.failure_experience))}건)`
-        + ` · 최신 전망 ${instantKo(forecast.latest_created_at)}`
-        + ` · 최신 평가 ${instantKo(forecast.latest_evaluated_at)}`,
-      reasonKo: evaluatedForecasts > 0
-        ? "실제값 평가가 기록돼 예측 오차를 계산할 수 있습니다. 자동 전망 생성이나 정기 평가는 연결하지 않았고, 기록은 수동입니다."
-        : forecastCount > 0
-          ? "전망은 고정됐지만 실제값 평가가 아직 없어 오차와 실패 원인을 확정할 수 없습니다."
-          : "동결 연구층의 전망 원장에 기록된 예측이 없습니다. 가설·경험 기록만으로 예측 평가 루프가 돈 것으로 세지 않습니다.",
-      activationKo: evaluatedForecasts > 0
-        ? "새 전망을 사전에 고정하고 기한 뒤 실제값과 실패 원인을 기록할 때만 루프가 이어집니다."
-        : forecastCount > 0
-          ? "기한이 지난 전망부터 실제값을 한 번 기록하고, 빗나간 경우 대안 설명과 실패 원인을 남기면 평가 루프가 닫힙니다."
-          : "검증 가능한 전망을 대상·기한·예측값·근거·데이터 빈티지와 함께 사전 기록해야 시작됩니다. 사후 전망은 만들지 않습니다.",
-      surfaceKo: "연구 아카이브 · 가설/전망 원장",
+        `운영 예측 ${ko(loopCounts.total)}건 (평가 완료 ${ko(loopCounts.evaluated)}건`
+        + ` · 열린 예측 ${ko(loopCounts.open)}건 · 검토 대기 ${ko(loopCounts.reviewPending)}건)`
+        + ` · 루프 실행 ${ko(loopCounts.totalRuns)}회 · 최신 실행 ${instantKo(loopCounts.lastRunAt)}`
+        + ` · 최신 발행 ${instantKo(loopCounts.latestIssuedAt)}`
+        + ` · 최신 평가 ${instantKo(loopCounts.latestEvaluatedAt)}`
+        + ` · 동결 연구 원장 전망 ${ko(forecastCount)}건 (평가 ${ko(evaluatedForecasts)}건`
+        + ` · 대기 ${ko(pendingForecasts)}건 · 기한 경과 ${ko(dueForecasts)}건)`
+        + ` · 가설 ${ko(n(forecast.hypotheses))}건 · 경험 기록 ${ko(n(forecast.experience))}건`
+        + ` (실패 계열 ${ko(n(forecast.failure_experience))}건)`,
+      reasonKo: loopCounts.evaluated > 0
+        ? "시스템 규칙 예측이 매주 발행되고 기한 뒤 저장값으로 자동 평가·채점됩니다. 빗나간 예측은 실패 원인 검토가 닫혀야 루프가 완성됩니다."
+        : loopCounts.total > 0
+          ? "예측은 발행됐지만 첫 기한이 아직 오지 않아 평가·채점이 시작되지 않았습니다. 사후 전망은 만들지 않습니다. 평가를 앞당기지도 않습니다."
+          : "아직 발행된 운영 예측이 없습니다. 루프를 실행하면 규칙 예측이 발행되고, 수동 판단 예측도 기한 전에 고정할 수 있습니다.",
+      activationKo: loopCounts.evaluated > 0
+        ? "주간 발행과 일일 평가가 예약 실행으로 이어집니다. 검토 대기 건의 실패 원인·대안 설명·교훈을 기록하세요."
+        : loopCounts.total > 0
+          ? "첫 기한이 지나면 저장값으로 자동 평가됩니다. 그전까지 수동 판단 예측을 추가로 고정할 수 있습니다."
+          : "예측 화면에서 루프를 실행하거나 예약 실행이 돌면 규칙 예측이 발행됩니다.",
+      surfaceKo: "분석하기 · 예측 기록·평가",
     }),
     loop({
       key: "option-chain",

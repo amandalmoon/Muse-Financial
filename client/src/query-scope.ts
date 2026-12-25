@@ -9,6 +9,10 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { api } from "./api";
 import type { AlertsData, Dashboard } from "./lib";
+import type { ApiResponse } from "./api";
+
+export type OperationsData = Extract<
+  ApiResponse<typeof api, "getOperations">, { unchanged: false }>;
 
 export const NEWS_KEYS = [
   "dashboard", "alerts", "news-archive", "news-detail",
@@ -50,20 +54,49 @@ export function invalidateKeys(
 let dashboardCache: Dashboard | null = null;
 let alertsCache: AlertsData | null = null;
 
+// Stage 3 first-load split: the shell first renders from the lite
+// payload (top news, indicator summaries without sparklines, fewer
+// policy rows — a fraction of the ~213KB full payload on a phone),
+// then the full payload loads deferred and takes over. Polling runs
+// on the full query with the version token.
+export async function fetchDashboardLite(): Promise<Dashboard> {
+  const result = await api.getDashboard({ detail: "lite" });
+  if (result.unchanged) throw new Error("대시보드 응답이 비어 있습니다.");
+  return result;
+}
+
 export async function fetchDashboard(): Promise<Dashboard> {
   const result = await api.getDashboard(
-    dashboardCache ? { ifVersion: dashboardCache.version } : {},
+    dashboardCache
+      ? { ifVersion: dashboardCache.version, detail: "full" }
+      : { detail: "full" },
   );
   if (result.unchanged) {
     if (dashboardCache) return dashboardCache;
-    // No cache to reuse (should not happen: ifVersion is only sent
-    // with a cache); fall back to a full read.
-    const full = await api.getDashboard({});
+    const full = await api.getDashboard({ detail: "full" });
     if (full.unchanged) throw new Error("대시보드 응답이 비어 있습니다.");
     dashboardCache = full;
     return full;
   }
   dashboardCache = result;
+  return result;
+}
+
+let operationsCache: OperationsData | null = null;
+
+/** Operations poll with version token (stage 3): unchanged = tiny. */
+export async function fetchOperations(): Promise<OperationsData> {
+  const result = await api.getOperations(
+    operationsCache ? { ifVersion: operationsCache.version } : {},
+  );
+  if (result.unchanged) {
+    if (operationsCache) return operationsCache;
+    const full = await api.getOperations({});
+    if (full.unchanged) throw new Error("운영 응답이 비어 있습니다.");
+    operationsCache = full;
+    return full;
+  }
+  operationsCache = result;
   return result;
 }
 

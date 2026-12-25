@@ -24,6 +24,7 @@ export type ScreenId =
   | "terminal"
   | "roadmap"
   | "freedata"
+  | "forecast"
   | "archive"
   | "alerts"
   | "sources";
@@ -31,7 +32,7 @@ export type ScreenId =
 export const SCREEN_IDS: ScreenId[] = [
   "home", "markets", "indicators", "regimes", "connect", "politics",
   "companies", "reports", "institute", "calendar", "terminal",
-  "roadmap", "freedata", "archive", "alerts", "sources",
+  "roadmap", "freedata", "forecast", "archive", "alerts", "sources",
 ];
 
 // Mirrors TerminalTab in terminal.tsx (lazy-loaded, so not imported

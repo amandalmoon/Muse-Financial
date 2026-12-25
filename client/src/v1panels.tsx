@@ -154,6 +154,9 @@ export function BillsPanel({ onOpenNews }: { onOpenNews: (id: number) => void })
       >
         의회 법안 (입법 단계 구분)
       </SectionTitle>
+      {bills.data?.snapshot && (
+        <p className="mb-2 text-[12px] leading-relaxed text-[var(--dim)]">{bills.data.snapshot.freshnessKo}</p>
+      )}
       <div className="flex flex-wrap gap-2">
         <input
           {...FIELDS.getBills.query}

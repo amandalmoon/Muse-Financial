@@ -2447,7 +2447,11 @@ async function coverageResponse(ctx: Ctx) {
     const rows = await db.all<{ n: number }>(sql.raw(`SELECT count(*) AS n FROM ${tableName}`));
     return Number(rows[0]?.n ?? 0);
   };
+  const auditedAtMs = items.length
+    ? Math.max(...items.map((r) => r.auditedAt.getTime())) : null;
   return {
+    auditedAt: auditedAtMs === null ? null : new Date(auditedAtMs).toISOString(),
+    auditStale: auditedAtMs === null || Date.now() - auditedAtMs >= 24 * 3600_000,
     items: items.map((r) => ({
       seriesPk: r.seriesPk,
       provider: r.provider,
@@ -2605,9 +2609,11 @@ export function createHistoryActions(deps: HistoryDeps) {
 
     getCoverage: defineAction({
       description:
-        "Data Coverage: per-series source range vs stored range, observation counts, coverage percent, missing segments, duplicates, revision preservation, limitation and shortfall cause, plus backfill job progress and totals. Reads the stored audit (auditedAt shows its age); pass refresh=true to recompute it from stored rows, preserving source ranges from the last connector audit. It also recomputes automatically when no audit exists or the stored audit is over 24 hours old.",
-      request: z.object({ refresh: z.boolean().default(false) }),
+        "Data Coverage: per-series source range vs stored range, observation counts, coverage percent, missing segments, duplicates, revision preservation, limitation and shortfall cause, plus backfill job progress and totals. Read-only: serves the stored audit with auditedAt/auditStale freshness; recomputation is the separate refreshCoverageAudit write action (stage 1 read purity).",
+      request: z.object({}),
       response: z.object({
+        auditedAt: z.string().nullable(),
+        auditStale: z.boolean(),
         items: z.array(
           z.object({
             seriesPk: z.string(),
@@ -2657,32 +2663,59 @@ export function createHistoryActions(deps: HistoryDeps) {
           needsBackfill: z.number(),
         }),
       }),
-      async handler(ctx, args) {
+      async handler(ctx) {
+        return coverageResponse(ctx);
+      },
+    }),
+
+    refreshCoverageAudit: defineAction({
+      description:
+        "Recomputes the coverage audit from stored rows (preserving source ranges from the last connector audit), reaps stale backfill jobs, and returns the refreshed coverage. Write action split out of getCoverage so screen opens never recompute or write.",
+      request: z.object({}),
+      response: z.object({
+        auditedAt: z.string().nullable(),
+        auditStale: z.boolean(),
+        items: z.array(z.object({
+          seriesPk: z.string(), provider: z.string(), titleKo: z.string(),
+          definitionKo: z.string().nullable(), unit: z.string().nullable(),
+          frequency: z.string().nullable(), sourceFirst: z.string().nullable(),
+          sourceLast: z.string().nullable(), sourceCount: z.number().nullable(),
+          storedFirst: z.string().nullable(), storedLast: z.string().nullable(),
+          storedCount: z.number(), coveragePct: z.number().nullable(),
+          missing: z.array(z.object({ from: z.string(), to: z.string(), gapDays: z.number() })),
+          duplicateCount: z.number(), revisionPreserved: z.boolean(),
+          limitation: z.string().nullable(), cause: z.string().nullable(),
+          canBackfill: z.boolean(), auditedAt: z.string(),
+        })),
+        jobs: z.array(z.object({
+          jobKey: z.string(), provider: z.string(), status: z.string(),
+          checkpoint: z.string().nullable(), detailJson: z.string().nullable(),
+          countsJson: z.string().nullable(), startedAt: z.string().nullable(),
+          finishedAt: z.string().nullable(), updatedAt: z.string(),
+          error: z.string().nullable(),
+        })),
+        totals: z.object({
+          indicatorObservations: z.number(), priceRows: z.number(),
+          filings: z.number(), financialFacts: z.number(),
+          vintages: z.number(), events: z.number(),
+          seriesTracked: z.number(), needsBackfill: z.number(),
+        }),
+      }),
+      async handler(ctx) {
         const db = ctx.db<typeof schema>();
         const priorAudit = await db.select().from(schema.coverageAudit);
-        const auditAgeMs = priorAudit.length
-          ? Date.now() - Math.max(...priorAudit.map((r) => r.auditedAt.getTime()))
-          : Number.POSITIVE_INFINITY;
-        if (!args.refresh && auditAgeMs < 24 * 3600_000) {
-          await reapStaleBackfillJobs(ctx);
-          return coverageResponse(ctx);
-        }
-        // Recompute stored-side numbers; source ranges from the last
-        // connector audit are preserved.
         const fredSource = new Map<string, { first: string | null; last: string | null; count: number | null; notes: string | null }>();
         for (const row of priorAudit) {
           if (row.provider === "fred" && row.sourceFirst) {
             fredSource.set(row.seriesPk.replace("fred:", ""), {
-              first: row.sourceFirst,
-              last: row.sourceLast,
-              count: row.sourceCount,
-              notes: null,
+              first: row.sourceFirst, last: row.sourceLast,
+              count: row.sourceCount, notes: null,
             });
           }
         }
         await computeCoverageAudit(ctx, fredSource);
-        // Never present a days-old "running" backfill as in progress.
         await reapStaleBackfillJobs(ctx);
+        invalidate(ctx, "coverage", "operations");
         return coverageResponse(ctx);
       },
     }),

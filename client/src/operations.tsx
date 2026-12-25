@@ -11,8 +11,9 @@ import type { Actions } from "../../server/src/actions";
 const FIELDS = actionFields<typeof Actions>();
 import { SectionTitle, StaleBadge } from "./components";
 import { fmtKst, fmtKstFull, relativeTime } from "./lib";
+import { fetchOperations } from "./query-scope";
 
-type Operations = ApiResponse<typeof api, "getOperations">;
+type Operations = Extract<ApiResponse<typeof api, "getOperations">, { unchanged: false }>;
 type Job = Operations["jobs"][number];
 
 const STATUS_LABELS: Record<string, string> = {
@@ -163,7 +164,7 @@ function JobRow({ job, setNotice }: { job: Job; setNotice: (m: string) => void }
 export function OperationsPanel({ setNotice }: { setNotice: (m: string) => void }) {
   const operations = useQuery({
     queryKey: ["operations"],
-    queryFn: () => api.getOperations({}),
+    queryFn: fetchOperations,
     refetchInterval: 60_000,
     refetchIntervalInBackground: false,
   });
@@ -397,8 +398,9 @@ function PersistenceSection({ persistence, setNotice }: {
     <>
       <h3 className="mt-5 text-sm font-black">저장 상태 검증 (스냅샷 캐시·서버 정본)</h3>
       <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">
-        아래는 실제 저장소의 행을 읽은 값입니다. 스냅샷이 없으면 해당 화면을 열 때마다
-        전종목 재계산이 일어나고, 입력이 바뀐 뒤에는 다음 열기에서 한 번 재계산됩니다.
+        아래는 실제 저장소의 행을 읽은 값입니다. 화면 열기는 저장본만 읽습니다.
+        입력이 바뀌면 마지막 정상본을 기준시점과 함께 표시하고, 재계산은 수집
+        파이프라인(수집 후 워밍·예약 운영)에서 일어납니다.
       </p>
       <ul className="mt-2 divide-y divide-[var(--border)] border border-[var(--border)] bg-[var(--surface)]">
         {persistence.snapshots.map((snap) => (
@@ -413,7 +415,9 @@ function PersistenceSection({ persistence, setNotice }: {
                   ? ` · ${(snap.payloadBytes / 1024).toFixed(0)}KB` : ""}
                 {" · "}
                 <span className={snap.fingerprintMatches ? "font-bold text-[var(--ok)]" : "font-bold text-[var(--warn)]"}>
-                  {snap.fingerprintMatches ? "현재 입력과 일치 (캐시 사용)" : "입력 변경됨 (다음 열기에서 재계산)"}
+                  {snap.fingerprintMatches ? "현재 입력과 일치 (최신)" : "입력 변경됨 (마지막 정상본 표시 중)"}
+                  {snap.ageMinutes !== null ? ` · 나이 ${snap.ageMinutes}분 / SLA ${snap.slaMinutes}분` : ""}
+                  {snap.slaBreached ? " · SLA 초과" : ""}
                 </span>
               </span>
             ) : (
@@ -1554,6 +1558,41 @@ function ObservabilitySection({ setNotice }: { setNotice: (m: string) => void })
       )}
       {data && (
         <>
+          <h4 className="mt-3 text-xs font-black">SLO (단계 5 · 실측만)</h4>
+          <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">{data.slo.baselineKo}</p>
+          {data.slo.alerts.length === 0 ? (
+            <p className="mt-1 text-xs font-bold text-[var(--ok)]">임계 초과 없음 (스냅샷 나이·수집 실패·오류율 기준)</p>
+          ) : (
+            <ul className="mt-1 divide-y divide-[var(--border)] border border-[var(--border)] bg-[var(--surface)]">
+              {data.slo.alerts.map((alert, index) => (
+                <li key={`${alert.kind}-${index}`} className="px-3 py-2 text-xs leading-relaxed">
+                  <span className="font-bold text-[var(--warn)]">{alert.labelKo}</span>{" "}
+                  <span className="text-[var(--dim)]">{alert.detailKo}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+            최근 24시간 액션 표본 {data.slo.telemetry24h.samples.toLocaleString()}건
+            {data.slo.telemetry24h.p95Ms !== null ? ` · p95 ${data.slo.telemetry24h.p95Ms.toLocaleString()}ms` : " · p95 표본 없음"}
+            {data.slo.telemetry24h.errorRatePct !== null ? ` · 오류율 ${data.slo.telemetry24h.errorRatePct}%` : ""}
+            {data.slo.clientErrors24h.length > 0
+              ? ` · 클라이언트 오류 ${data.slo.clientErrors24h.map((e) => `${e.screen} ${e.occurrences}회`).join(", ")}`
+              : " · 클라이언트 오류 0건"}
+          </p>
+          <ul className="mt-1 divide-y divide-[var(--border)] border border-[var(--border)] bg-[var(--surface)]">
+            {data.slo.snapshots.map((snap) => (
+              <li key={snap.cacheKey} className="flex flex-wrap items-baseline gap-x-3 px-3 py-1.5 text-xs leading-relaxed">
+                <span className="font-bold">{snap.labelKo}</span>
+                <span className={snap.slaBreached ? "font-bold text-[var(--warn)]" : "text-[var(--dim)]"}>
+                  {snap.exists
+                    ? `나이 ${snap.ageMinutes}분 / SLA ${snap.slaMinutes}분${snap.fingerprintMatches ? " · 최신" : " · 마지막 정상본"}`
+                    : "미물질화"}
+                </span>
+              </li>
+            ))}
+          </ul>
+
           <h4 className="mt-3 text-xs font-black">
             액션 지연 (최근 7일, 표본 {data.telemetryTotal7d.toLocaleString()}건)
           </h4>

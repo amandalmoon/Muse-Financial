@@ -82,7 +82,7 @@ export const ACTION_CATALOG: Record<string, ActionCatalogEntry> = {
   getTickerFreeData: read(),
   getCotHistory: read(),
   get13FManager: read(),
-  getCoverage: read("refresh=true면 감사 재계산(쓰기 수반)"),
+  getCoverage: read("저장 감사만 읽음, 신선도 표시"),
   getHistoricalEvents: read(),
   getHistoricalStats: read(),
   getPricePanel: read(),
@@ -136,6 +136,7 @@ export const ACTION_CATALOG: Record<string, ActionCatalogEntry> = {
   syncConsensusSnapshots: write("값 변경 시에만 개정 스냅샷 추가(P0-4)"),
   saveTerminalState: write("baseVersion 불일치 시 거부(P1-4)"),
   saveShellState: write("마지막 이동 우선, 버전 증가(P1-4)"),
+  refreshCoverageAudit: write("커버리지 감사 재계산·저장 (getCoverage에서 분리)"),
   warmAnalysisSnapshots: write("스냅샷 캐시 채우기·실제 저장 상태 보고(회귀 수정)"),
   syncSecurityMaster: write("보안 ID 발급·동기화, 멱등(P2-2b)"),
   recordGradeUniverseHistory: write("등급·유니버스 이력 기록, 멱등(P2-2c)"),
@@ -220,6 +221,10 @@ export const ACTION_CATALOG: Record<string, ActionCatalogEntry> = {
   getOperationsVerification: read("운영 검증 최근 기록·판정 기준(읽기 전용)"),
   getCompletenessMatrix: read("도메인×등급 완결성 매트릭스·출처 가격 대조(1단계, 읽기 전용)"),
   getEmptyLoopStatus: read("빈 루프 가동·대기·비활성 상태와 사유(5단계, 읽기 전용)"),
+  getForecastLoop: read("예측 기록·평가 루프 상태·채점·보정(읽기 전용)"),
+  runForecastLoop: write("예측 평가 + 주간 시스템 예측 발행(저장 데이터만, 멱등)"),
+  addManualForecast: write("수동 판단 예측 사전 고정(수정 불가)"),
+  reviewForecast: write("평가된 예측의 실패 원인·대안 설명·교훈 기록(1회)"),
   runOperationsVerification: expensiveCollect("실제 저장소 운영 검증 + 범위 확장(CUSIP·컨센서스·게이트 미러 정리), 멱등 키"),
 };
 

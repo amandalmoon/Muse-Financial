@@ -867,7 +867,7 @@ export function CoveragePanel({ setNotice }: { setNotice: (message: string) => v
     onError: (error) => setNotice(`소급 수집 시작 실패: ${error instanceof Error ? error.message : String(error)}`),
   });
   const recompute = useMutation({
-    mutationFn: () => api.getCoverage({ refresh: true }),
+    mutationFn: () => api.refreshCoverageAudit({}),
     onSuccess: (result) => {
       queryClient.setQueryData(["coverage"], result);
       setNotice("커버리지 감사를 현재 저장 데이터로 다시 계산했습니다.");

@@ -346,6 +346,7 @@ export function createTerminalActions() {
           computedAt: z.string(),
           fromCache: z.boolean(),
           persisted: z.boolean(),
+          stale: z.boolean(),
         }),
       }),
       async handler(ctx, args) {
@@ -658,7 +659,7 @@ export function createTerminalActions() {
           },
           limit: args.limit,
           offset: args.offset,
-          snapshot: { computedAt: snap.computedAt, fromCache: snap.fromCache, persisted: snap.persisted },
+          snapshot: { computedAt: snap.computedAt, fromCache: snap.fromCache, persisted: snap.persisted, stale: snap.stale },
         };
       },
     }),

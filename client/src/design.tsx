@@ -90,6 +90,9 @@ const CompanyFinancialsPanel = lazy(() =>
 const BillsPanel = lazy(() =>
   import("./v1panels").then((m) => ({ default: m.BillsPanel })),
 );
+const ForecastScreen = lazy(() =>
+  import("./forecast").then((m) => ({ default: m.ForecastScreen })),
+);
 const screenFallback = (
   <p className="py-12 text-sm text-[var(--dim)]">화면을 불러오는 중입니다…</p>
 );
@@ -123,6 +126,7 @@ const GROUPS: {
       { id: "roadmap", label: "워크스페이스", desc: "총수익률 · 원장 · 정책/유동성 · 격리 큐 · 멀티패널" },
       { id: "freedata", label: "공매도·내부자·포지션", desc: "FINRA · Form 4 · 13F · COT · VIX 기간구조 · SOFR · 재고 · 의원 공시" },
       { id: "calendar", label: "경제 일정", desc: "경제지표 · FOMC · 기업 실적 일정" },
+      { id: "forecast", label: "예측 기록·평가", desc: "규칙·판단 예측 사전 고정 · 자동 평가 · 실패 기억" },
     ],
   },
   {
@@ -155,6 +159,7 @@ const SCREEN_LABEL: Record<ScreenId, string> = {
   terminal: "분석 도구",
   roadmap: "워크스페이스",
   freedata: "공매도·내부자·포지션",
+  forecast: "예측 기록·평가",
   alerts: "알림",
   archive: "아카이브 · 뉴스 검색",
   sources: "출처 · 설정 · 운영",
@@ -458,7 +463,9 @@ function HomeScreen(props: ShellProps & { go: (s: ScreenId) => void; openIndicat
             {data.newsLastRun
               ? ` · 최근 실행 신규 ${data.newsLastRun.inserted} · 갱신 ${data.newsLastRun.updated} · 제외 ${data.newsLastRun.excluded}`
               : ""}
-            {` · 서버 조립 ${data.timing.totalMs}ms${data.timing.fromSnapshot ? " (스냅샷)" : ""}`}
+            {` · 서버 조립 ${data.timing.totalMs}ms`}
+            <span className="block">{data.snapshot.freshnessKo}{data.detail === "lite" ? " · 경량 첫 화면 (상세 불러오는 중)" : ""}</span>
+            {calendar.data?.snapshot && <span className="block">캘린더 {calendar.data.snapshot.freshnessKo}</span>}
           </p>
         </aside>
       </div>
@@ -793,6 +800,9 @@ function PoliticsScreen(props: ShellProps) {
           <h3 className="headline border-t-2 border-[var(--text)] pt-2 text-[19px] font-black">
             공식 문서·정책 타임라인
           </h3>
+          {policy.data?.snapshot && (
+            <p className="mt-1 text-[12px] leading-relaxed text-[var(--dim)]">{policy.data.snapshot.freshnessKo}</p>
+          )}
           {visiblePolicy.length === 0 ? (
             <p className="py-4 text-sm text-[var(--dim)]">저장된 공식 문서가 없습니다.</p>
           ) : (
@@ -2220,6 +2230,18 @@ export function FinancialMonitorShell(props: ShellProps) {
               sub="FINRA 공매도 잔고와 일별 거래량, SEC 내부자 거래와 13F, CFTC COT, CBOE VIX 기간구조, EIA 재고, 뉴욕연준 SOFR과 유동성, 하원 의원 PTR 공시를 공식 무료 소스에서 수집합니다."
             />
             <Suspense fallback={screenFallback}><FreeDataScreen /></Suspense>
+          </div>
+        )}
+        {screen === "forecast" && (
+          <div>
+            <ScreenHead
+              eyebrow="EXPLORE · 예측 기록·평가 루프"
+              title="예측을 먼저 고정하고, 결과로 채점합니다"
+              sub="시스템 규칙 예측은 매주 발행되고 기한 뒤 저장값으로 자동 평가됩니다. 판단 예측도 기한 전에 고정하면 같은 원장에서 Brier·적중률·보정으로 채점되고, 빗나간 예측은 실패 원인 검토가 닫혀야 합니다."
+            />
+            <Suspense fallback={screenFallback}>
+              <ForecastScreen setNotice={props.setNotice} />
+            </Suspense>
           </div>
         )}
         {screen === "institute" && (

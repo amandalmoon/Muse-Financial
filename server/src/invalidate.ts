@@ -56,6 +56,7 @@ export const INVALIDATE_SCOPES = {
   quarantine: ["quarantineQueue", "screener", "practitionerStock"],
   consensus: ["consensus", "policyLiquidity", "optionChainStatus"],
   annotations: ["chartAnnotations"],
+  forecast: ["forecastLoop", "emptyLoopStatus"],
   adjusted: ["adjustedCoverage", "totalReturn", "portfolio", "priceChart"],
   coverage: ["coverage", "data-catalog", "financialCoverage"],
   history: ["historicalEvents", "regimes", "historicalStats"],
